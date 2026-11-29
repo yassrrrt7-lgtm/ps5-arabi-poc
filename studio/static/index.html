@@ -324,6 +324,12 @@
   .composer-box:focus-within { border-color: var(--border-hi); }
   .attach-preview { display: none; align-items: center; gap: 8px; font-size: 11.5px; color: #C4B5FD; overflow-wrap: anywhere; }
   .attach-preview.show { display: flex; }
+  .long-conv-banner {
+    display: none; align-items: center; justify-content: space-between; gap: 8px;
+    background: rgba(245, 158, 11, 0.12); border: 1px solid rgba(245, 158, 11, 0.35);
+    color: #FCD34D; border-radius: 12px; padding: 6px 10px; margin-bottom: 7px; font-size: 12px;
+  }
+  .long-conv-banner.show { display: flex; }
   .composer-box textarea {
     width: 100%; background: transparent; border: none; color: var(--text); outline: none;
     resize: none; font-family: inherit; font-size: 16px; line-height: 1.45;
@@ -564,6 +570,10 @@
       <button class="chip" onclick="quickSend('ابنِ اختبار العرض المبكر (10–60 سطراً مع دمج الخط وفحص FreeType) وادفعه إلى backports على السوني')">🧪 اختبار العرض</button>
       <button class="chip" onclick="quickSend('الاختبار نجح على الشاشة! عرّب اللعبة كاملة 100% وادفع الباتش النهائي إلى backports')">🎉 عرّب اللعبة كاملة</button>
     </div>
+    <div id="longConvBanner" class="long-conv-banner">
+      <span onclick="createNewConversation()" style="cursor:pointer;flex:1">💡 محادثة طويلة — افتح محادثة جديدة ✨ لتوفير الرصيد</span>
+      <button type="button" class="icon-btn" style="padding:2px 6px;font-size:11px" onclick="dismissLongConvBanner()">✕</button>
+    </div>
     <div class="composer-box">
       <div class="attach-preview" id="attachPreview">
         <span id="attachName"></span>
@@ -582,11 +592,11 @@
           </label>
           <select id="modelSel" class="mini-sel" title="النموذج">
             <option value="auto" data-effort="">auto (تلقائي)</option>
-            <option value="gemini-4-hydrogen-xhigh" data-effort="xhigh">Gemini 4 Hydrogen (XHigh) — الأقوى</option>
+            <option value="gemini-4-hydrogen-xhigh" data-effort="xhigh">Gemini 4 Hydrogen (XHigh) — الأقوى (⚠️ استهلاك عالٍ)</option>
             <option value="gemini-4-hydrogen-high" data-effort="high">Gemini 4 Hydrogen (High)</option>
-            <option value="gemini-4-hydrogen-medium" data-effort="medium">Gemini 4 Hydrogen (Medium) — موفّر للرصيد</option>
+            <option value="gemini-4-hydrogen-medium" data-effort="medium" selected>Gemini 4 Hydrogen (Medium) — موفّر للرصيد</option>
             <option value="gemini-3.8-flash-high" data-effort="high">Gemini 3.8 Flash (High) — سريع واقتصادي</option>
-            <option value="claude-opus-4-6-thinking" data-effort="">Claude Opus 4.6 (Thinking) — رصيد Claude المنفصل</option>
+            <option value="claude-opus-4-6-thinking" data-effort="">Claude Opus 4.6 (Thinking) — رصيد Claude المنفصل (⚠️ استهلاك عالٍ)</option>
             <option value="claude-sonnet-4-6" data-effort="">Claude Sonnet 4.6 (Thinking) — رصيد Claude المنفصل</option>
           </select>
           <select id="permSel" class="mini-sel" title="صلاحيات التنفيذ">
@@ -1228,8 +1238,27 @@ function addMsg(role, text, extra = {}) {
     wrap.appendChild(b);
   }
   timeline.appendChild(wrap);
+  updateLongConvBanner();
   smartScrollBottom(!!extra.forceScroll);
   return wrap;
+}
+
+let dismissedLongConvId = null;
+function dismissLongConvBanner() {
+  dismissedLongConvId = activeConvId || '__default__';
+  const el = document.getElementById('longConvBanner');
+  if (el) el.classList.remove('show');
+}
+function updateLongConvBanner() {
+  const el = document.getElementById('longConvBanner');
+  if (!el) return;
+  const curId = activeConvId || '__default__';
+  const msgCount = timeline.querySelectorAll('.msg.user, .msg.assistant').length;
+  if (msgCount > 6 && dismissedLongConvId !== curId) {
+    el.classList.add('show');
+  } else {
+    el.classList.remove('show');
+  }
 }
 
 const FILTER_BLOCK_LINE_RE = /^this request was blocked by gemini's filters(?:\b|[.!:\s]|$)/i;
@@ -1398,6 +1427,7 @@ function clearTimelineDOM() {
   promptsByMsgId.clear();
   currentAssistantBubble = null;
   timeline.querySelectorAll('.msg, .agy-tool').forEach(n => n.remove());
+  updateLongConvBanner();
 }
 
 function renderConversationsList(convs, activeId) {

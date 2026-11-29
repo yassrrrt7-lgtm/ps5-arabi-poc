@@ -1,0 +1,24 @@
+---
+name: ps5-arabi-core
+description: Compact core reference for PS5/PS4 FUSE paths, ps5_cli.py commands, quick_scan.py first-step rule, and quota-saving workflow.
+---
+
+# PS5 Arabi Core (Quota-Saving Workflow)
+
+## 1. Mandatory First-Step & Quota Rules
+- **ALWAYS run `python3 studio/quick_scan.py` first** when inspecting any game (reads cached `_tree.json` or `/mnt/ps5_game` in < 1s without wasting tokens).
+- **NEVER translate thousands of strings inside the agent**: extract texts to JSON and export via `ps5_send_file` to Telegram for external Gemini translation, then re-import from `workspace/exchange/`.
+- **NEVER run `studio/start_studio.sh`** or restart the running Studio server.
+
+## 2. PS5 / FUSE Paths
+- `/mnt/ps5_game/` — Live PS5 decrypted game files (FUSE + `/tmp/ps5_cache/<TITLE_ID>/`).
+- `/mnt/ps5_pkg/` — Mounted PS4 `.pkg` files (`app.pkg` / `patch.pkg`).
+- `/data/homebrew/backports/<PPSA>/` — PS5 `ShadowMountPlus 1.7` overlay target (PS5 only, no `.pkg`).
+- `/data/pkg/` — PS4 `.pkg` upload directory on PS5.
+
+## 3. Exact `studio/ps5_cli.py` Commands (on `PATH`)
+- `ps5_status` — Check PS5 bridge connection, `title_id`, tunnel & disk space.
+- `ps5_notify "<message>"` — Send live Arabic status update to Telegram + Studio UI.
+- `ps5_send_file <file_path> "<caption_ar>"` — Send JSON/report to Telegram & `workspace/exchange/`.
+- `ps5_push_backport <TITLE_ID> <local_file> <rel_dest_path>` — Push PS5 modified file to `/data/homebrew/backports/<TITLE_ID>/`.
+- `ps5_push_pkg <local_pkg_file> [remote_filename]` — Push PS4 `.pkg` to `/data/pkg/` on PS5.
