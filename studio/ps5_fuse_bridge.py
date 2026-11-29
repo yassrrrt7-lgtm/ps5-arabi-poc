@@ -4,6 +4,7 @@ PS5 Remote Range Bridge + FUSE Virtual Mount (/mnt/ps5_game/)
 Allows Antigravity CLI inside Codespaces to inspect and read ANY running PS5 game
 file on-demand with Smart 256KB Block Caching and ZERO full-game transfer.
 """
+import atexit
 import errno
 import hashlib
 import json
@@ -66,6 +67,9 @@ class PS5ReverseBridge:
         self.pkg_mount_active = False
         self._pkg_cache: OrderedDict[Tuple[str, int], bytes] = OrderedDict()
         self._pkg_cache_lock = threading.Lock()
+        self._mounted_title_id = ""
+        self._pkg_mounted_title_id = ""
+        atexit.register(self.cleanup_mounts)
         self._server_thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._server_thread.start()
         self._heartbeat_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
@@ -119,18 +123,24 @@ class PS5ReverseBridge:
                 line = self._read_line(conn)
                 hello = json.loads(line)
                 conn.settimeout(30.0)
+                new_title = hello.get("title_id", "UNKNOWN")
+                title_changed = False
                 with self._lock:
                     if self._sock:
                         try:
                             self._sock.close()
                         except Exception:
                             pass
+                    if self.title_id and self.title_id != new_title:
+                        title_changed = True
                     self._sock = conn
                     assigned = True
                     self.connected = True
-                    self.title_id = hello.get("title_id", "UNKNOWN")
+                    self.title_id = new_title
                     self.ps5_ip = hello.get("ip", addr[0])
                     self.last_seen = time.time()
+                if title_changed:
+                    self.cleanup_mounts()
                 self.refresh_tree()
                 try:
                     self.refresh_pkg_stat()
@@ -405,12 +415,23 @@ class PS5ReverseBridge:
             else:
                 raise
 
+    def cleanup_mounts(self):
+        self._cleanup_mount(MOUNT_POINT)
+        self._cleanup_mount(PKG_MOUNT_POINT)
+        self.mount_active = False
+        self.pkg_mount_active = False
+        self._mounted_title_id = ""
+        self._pkg_mounted_title_id = ""
+
     def ensure_mounted(self):
-        if self.mount_active or FUSE is None:
+        if FUSE is None:
+            return
+        if self.mount_active and self._mounted_title_id == self.title_id:
             return
         self._cleanup_mount(MOUNT_POINT)
         self._ensure_mount_dir(MOUNT_POINT)
         self.mount_active = True
+        self._mounted_title_id = self.title_id
 
         def _run_fuse():
             try:
@@ -423,11 +444,14 @@ class PS5ReverseBridge:
         threading.Thread(target=_run_fuse, daemon=True).start()
 
     def ensure_pkg_mounted(self):
-        if self.pkg_mount_active or FUSE is None:
+        if FUSE is None:
+            return
+        if self.pkg_mount_active and self._pkg_mounted_title_id == self.title_id:
             return
         self._cleanup_mount(PKG_MOUNT_POINT)
         self._ensure_mount_dir(PKG_MOUNT_POINT)
         self.pkg_mount_active = True
+        self._pkg_mounted_title_id = self.title_id
 
         def _run_pkg_fuse():
             try:

@@ -1,0 +1,16 @@
+# Python & virtual environment
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+
+# Packages, temporary build artifacts & test workspaces
+*.pkg
+*.tmp
+workspace/*_test/
+
+# Studio transient chat/session state & logs
+.studio_chat_state.json
+studio_chat_history.json
+*.log
+logs/

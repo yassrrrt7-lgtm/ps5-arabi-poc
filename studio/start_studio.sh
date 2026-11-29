@@ -7,6 +7,48 @@ if [ -z "${DBUS_SESSION_BUS_ADDRESS:-}" ] && command -v dbus-launch >/dev/null 2
   eval "$(dbus-launch --sh-syntax)"
 fi
 
+# Prevent simultaneous execution race between postStartCommand and postAttachCommand
+LOCK_FILE="/tmp/studio_start.lock"
+exec 9>"$LOCK_FILE"
+flock -w 30 9 || true
+
+SERVER_PID_FILE="/tmp/studio_server.pid"
+BORE_PID_FILE="/tmp/studio_bore.pid"
+MAX_LOG_BYTES=$((5 * 1024 * 1024))
+
+is_pid_alive() {
+  local pid_file="$1"
+  if [ -f "$pid_file" ]; then
+    local pid
+    pid=$(cat "$pid_file" 2>/dev/null || true)
+    if [ -n "${pid:-}" ] && kill -0 "$pid" 2>/dev/null; then
+      return 0
+    fi
+  fi
+  return 1
+}
+
+rotate_log_if_needed() {
+  local log_file="$1"
+  local max_bytes="$2"
+  if [ -f "$log_file" ]; then
+    local sz
+    sz=$(wc -c < "$log_file" 2>/dev/null || echo 0)
+    if [ "$sz" -gt "$max_bytes" ]; then
+      local keep_line=""
+      keep_line=$(grep -m1 "listening at bore\.pub:" "$log_file" 2>/dev/null || true)
+      tail -c $((1024 * 1024)) "$log_file" > "${log_file}.tmp" 2>/dev/null || : > "${log_file}.tmp"
+      if [ -n "$keep_line" ] && ! grep -q "listening at bore\.pub:" "${log_file}.tmp" 2>/dev/null; then
+        { printf '%s\n' "$keep_line"; cat "${log_file}.tmp"; } > "${log_file}.new"
+        mv -f "${log_file}.new" "$log_file"
+        rm -f "${log_file}.tmp"
+      else
+        mv -f "${log_file}.tmp" "$log_file"
+      fi
+    fi
+  fi
+}
+
 # استعادة جلسة Antigravity تلقائياً إذا كان AGY_AUTH_B64 مضبوطاً
 if [ -n "${AGY_AUTH_B64:-}" ]; then
   mkdir -p "$HOME/.gemini/antigravity-cli"
@@ -33,43 +75,84 @@ if [ -n "${AGY_AUTH_B64:-}" ]; then
   rm -f "$TMP_AUTH_BIN"
 fi
 
-# إيقاف أي نسخة سابقة للخادم أو حلقات المراقبة
-for pidfile in /tmp/bore_loop.pid /tmp/server_loop.pid; do
-  if [ -f "$pidfile" ]; then
-    old_pid=$(cat "$pidfile" 2>/dev/null || true)
-    if [ -n "${old_pid:-}" ] && [ "$old_pid" != "$$" ]; then
-      kill "$old_pid" 2>/dev/null || true
-    fi
-    rm -f "$pidfile"
-  fi
-done
-pkill -f "studio/server.py" 2>/dev/null || true
-pkill -f "bore local 9001" 2>/dev/null || true
-sleep 1
-
-# تشغيل نفق TCP العكسي (bore) بمنفذ ثابت 47855 داخل حلقة إعادة تشغيل تلقائية (مع fallback لمنفذ تلقائي فقط عند انشغال 47855)
+# 1. Start bore reverse TCP tunnel supervisor (only if not already alive via PID lock)
 if command -v bore >/dev/null 2>&1; then
-  nohup bash -c '
-    echo $$ > /tmp/bore_loop.pid
-    while true; do
-      : > /tmp/bore_tunnel.log
-      bore local 9001 --to bore.pub --port 47855 >> /tmp/bore_tunnel.log 2>&1 || true
-      if ! grep -q "listening at bore\.pub:47855" /tmp/bore_tunnel.log 2>/dev/null; then
+  if is_pid_alive "$BORE_PID_FILE"; then
+    echo "ℹ️ نفق bore يعمل مسبقاً (PID $(cat "$BORE_PID_FILE"))"
+  else
+    rm -f "$BORE_PID_FILE"
+    rotate_log_if_needed /tmp/bore_tunnel.log "$MAX_LOG_BYTES"
+    rotate_log_if_needed /tmp/bore_supervisor.log "$MAX_LOG_BYTES"
+    nohup bash -c '
+      echo $$ > /tmp/studio_bore.pid
+      rotate_fn() {
+        local lf="$1"
+        if [ -f "$lf" ] && [ "$(wc -c < "$lf" 2>/dev/null || echo 0)" -gt 5242880 ]; then
+          local ep
+          ep=$(grep -m1 "listening at bore\.pub:" "$lf" 2>/dev/null || true)
+          tail -c 1048576 "$lf" > "${lf}.tmp" 2>/dev/null || : > "${lf}.tmp"
+          if [ -n "$ep" ] && ! grep -q "listening at bore\.pub:" "${lf}.tmp" 2>/dev/null; then
+            { printf "%s\n" "$ep"; cat "${lf}.tmp"; } > "$lf"
+            rm -f "${lf}.tmp"
+          else
+            mv -f "${lf}.tmp" "$lf"
+          fi
+        fi
+      }
+      while true; do
+        rotate_fn /tmp/bore_tunnel.log
+        rotate_fn /tmp/bore_supervisor.log
         : > /tmp/bore_tunnel.log
-        bore local 9001 --to bore.pub >> /tmp/bore_tunnel.log 2>&1 || true
-      fi
-      sleep 2
-    done
-  ' > /tmp/bore_supervisor.log 2>&1 &
+        bore local 9001 --to bore.pub --port 47855 >> /tmp/bore_tunnel.log 2>&1 || true
+        if ! grep -q "listening at bore\.pub:47855" /tmp/bore_tunnel.log 2>/dev/null; then
+          : > /tmp/bore_tunnel.log
+          bore local 9001 --to bore.pub >> /tmp/bore_tunnel.log 2>&1 || true
+        fi
+        sleep 2
+      done
+    ' >> /tmp/bore_supervisor.log 2>&1 &
+  fi
 fi
 
-# تشغيل خادم واجهة PS5 Arabi Studio على المنفذ 3000 داخل حلقة إعادة تشغيل تلقائية
-nohup bash -c '
-  echo $$ > /tmp/server_loop.pid
-  while true; do
-    .venv/bin/python3 studio/server.py >> /tmp/studio_server.log 2>&1 || true
-    sleep 2
-  done
-' > /tmp/server_supervisor.log 2>&1 &
+# 2. Start PS5 Arabi Studio server supervisor (only if not already alive via PID lock)
+if is_pid_alive "$SERVER_PID_FILE"; then
+  echo "ℹ️ خادم PS5 Arabi Studio يعمل مسبقاً (PID $(cat "$SERVER_PID_FILE"))"
+else
+  rm -f "$SERVER_PID_FILE"
+  rotate_log_if_needed /tmp/studio_server.log "$MAX_LOG_BYTES"
+  rotate_log_if_needed /tmp/server_supervisor.log "$MAX_LOG_BYTES"
+  nohup bash -c '
+    echo $$ > /tmp/studio_server.pid
+    rotate_srv_log() {
+      local lf="$1"
+      if [ -f "$lf" ] && [ "$(wc -c < "$lf" 2>/dev/null || echo 0)" -gt 5242880 ]; then
+        tail -c 1048576 "$lf" > "${lf}.tmp" 2>/dev/null || : > "${lf}.tmp"
+        mv -f "${lf}.tmp" "$lf"
+      fi
+    }
+    while true; do
+      rotate_srv_log /tmp/studio_server.log
+      rotate_srv_log /tmp/server_supervisor.log
+      .venv/bin/python3 studio/server.py >> /tmp/studio_server.log 2>&1 || true
+      sleep 2
+    done
+  ' >> /tmp/server_supervisor.log 2>&1 &
+fi
 
-echo "✅ PS5 Arabi Studio يعمل الآن على المنفذ 3000 (مع مراقبة تلقائية للنفق والخادم)"
+# 3. Wait until http://127.0.0.1:3000/health responds 200 OK
+HEALTH_URL="http://127.0.0.1:3000/health"
+READY=0
+for _ in $(seq 1 60); do
+  if .venv/bin/python3 -c "import urllib.request, json; r=urllib.request.urlopen('$HEALTH_URL', timeout=2); d=json.loads(r.read()); assert r.status==200 and d.get('ok')" >/dev/null 2>&1; then
+    READY=1
+    break
+  fi
+  sleep 0.5
+done
+
+if [ "$READY" -ne 1 ]; then
+  echo "❌ تعذّر التحقق من جاهزية الخادم على $HEALTH_URL" >&2
+  exit 1
+fi
+
+echo "✅ PS5 Arabi Studio جاهز على المنفذ 3000 (اجتاز فحص /health بنجاح)"
