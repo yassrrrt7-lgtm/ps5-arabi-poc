@@ -4,6 +4,7 @@ CLI helpers on PATH for Antigravity CLI (agy):
   - ps5_notify "<message>"
   - ps5_send_file <file_path> "<caption_ar>"
   - ps5_push_backport <TITLE_ID> <local_file> <rel_dest_path>
+  - ps5_push_pkg <local_pkg_file> [remote_filename]
   - ps5_status
 """
 import json
@@ -73,6 +74,21 @@ def push_backport(title_id: str, local_file: str, rel_dest: str):
     print(json.dumps(data, ensure_ascii=False))
 
 
+def ps5_push_pkg(local_file: str, remote_filename: str = "") -> dict:
+    if not os.path.isfile(local_file):
+        raise FileNotFoundError(f"الملف غير موجود: {local_file}")
+    fname = remote_filename.strip() if remote_filename else os.path.basename(local_file)
+    r = requests.post(
+        f"{STUDIO_URL}/api/ps5/push_pkg",
+        json={"local_file": os.path.abspath(local_file), "filename": fname},
+        timeout=600,
+    )
+    data = r.json()
+    if r.status_code != 200 or not data.get("ok"):
+        raise RuntimeError(f"ERROR: {data}")
+    return data
+
+
 def status():
     r = requests.get(f"{STUDIO_URL}/api/status", timeout=10)
     print(json.dumps(r.json(), ensure_ascii=False, indent=2))
@@ -80,7 +96,7 @@ def status():
 
 def main():
     if len(sys.argv) < 2:
-        print("Usage: ps5_cli.py <ps5_notify|ps5_send_file|ps5_push_backport|ps5_status> [args...]")
+        print("Usage: ps5_cli.py <ps5_notify|ps5_send_file|ps5_push_backport|ps5_push_pkg|ps5_status> [args...]")
         sys.exit(1)
     cmd = sys.argv[1]
     if cmd == "ps5_notify":
@@ -89,6 +105,16 @@ def main():
         tg_send_file(sys.argv[2], " ".join(sys.argv[3:]) if len(sys.argv) > 3 else "")
     elif cmd == "ps5_push_backport":
         push_backport(sys.argv[2], sys.argv[3], sys.argv[4])
+    elif cmd == "ps5_push_pkg":
+        if len(sys.argv) < 3:
+            print("Usage: ps5_cli.py ps5_push_pkg <local_pkg_file> [remote_filename]", file=sys.stderr)
+            sys.exit(1)
+        try:
+            res = ps5_push_pkg(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "")
+            print(json.dumps(res, ensure_ascii=False))
+        except Exception as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            sys.exit(1)
     elif cmd == "ps5_status":
         status()
     else:

@@ -15,6 +15,7 @@ import struct
 import subprocess
 import threading
 import time
+from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple
 
 try:
@@ -28,6 +29,8 @@ except ImportError:
 BLOCK_SIZE = 256 * 1024  # 256 KB smart cache block
 CACHE_ROOT = "/tmp/ps5_cache"
 MOUNT_POINT = "/mnt/ps5_game"
+PKG_MOUNT_POINT = "/mnt/ps5_pkg"
+MAX_PKG_MEM_BLOCKS = 64  # Up to 16 MB RAM LRU cache; 0 bytes written to disk
 
 
 def recv_exact(sock: socket.socket, n: int) -> bytes:
@@ -53,10 +56,16 @@ class PS5ReverseBridge:
         self.ps5_ip = ""
         self.tree: Dict[str, int] = {}  # "/rel/path" -> size (bytes), -1 for dir
         self.dirs: Dict[str, List[str]] = {"/": []}
+        self.pkg_files: Dict[str, int] = {}  # "/app.pkg", "/patch.pkg" -> size (bytes)
+        self.pkg_stat: dict = {}
         self.bytes_pulled = 0
+        self.pkg_bytes_pulled = 0
         self.bytes_pushed = 0
         self.last_seen = 0.0
         self.mount_active = False
+        self.pkg_mount_active = False
+        self._pkg_cache: OrderedDict[Tuple[str, int], bytes] = OrderedDict()
+        self._pkg_cache_lock = threading.Lock()
         self._server_thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._server_thread.start()
         self._heartbeat_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
@@ -123,7 +132,12 @@ class PS5ReverseBridge:
                     self.ps5_ip = hello.get("ip", addr[0])
                     self.last_seen = time.time()
                 self.refresh_tree()
+                try:
+                    self.refresh_pkg_stat()
+                except Exception:
+                    pass
                 self.ensure_mounted()
+                self.ensure_pkg_mounted()
             except Exception:
                 if conn is not None and not assigned:
                     try:
@@ -264,9 +278,112 @@ class PS5ReverseBridge:
                 self.bytes_pushed += len(data)
         return {"ok": True, "title_id": title_id, "path": rel_dest, "bytes": sent}
 
+    def refresh_pkg_stat(self, title_id: str = "") -> dict:
+        cmd = {"cmd": "PKG_STAT"}
+        if title_id:
+            cmd["title_id"] = title_id
+        resp, _ = self._rpc(cmd)
+        new_files: Dict[str, int] = {}
+        if resp.get("app_exists"):
+            new_files["/app.pkg"] = int(resp.get("app_size", 0))
+        if resp.get("patch_exists"):
+            new_files["/patch.pkg"] = int(resp.get("patch_size", 0))
+        with self._pkg_cache_lock:
+            self.pkg_stat = resp
+            self.pkg_files = new_files
+            self._pkg_cache.clear()
+        return resp
+
+    def read_pkg_range(self, target: str, offset: int, length: int) -> bytes:
+        key = "/patch.pkg" if target == "patch" else "/app.pkg"
+        file_size = self.pkg_files.get(key, -1)
+        if file_size < 0 or offset < 0 or offset >= file_size or length <= 0:
+            return b""
+        end = min(offset + length, file_size)
+        out = bytearray()
+        cur = offset
+        while cur < end:
+            blk_idx = cur // BLOCK_SIZE
+            blk_start = blk_idx * BLOCK_SIZE
+            blk_len = min(BLOCK_SIZE, file_size - blk_start)
+            cache_key = (target, blk_idx)
+            with self._pkg_cache_lock:
+                blk_data = self._pkg_cache.get(cache_key)
+                if blk_data is not None:
+                    self._pkg_cache.move_to_end(cache_key)
+            if blk_data is None:
+                resp, blk_data = self._rpc({
+                    "cmd": "PKG_RANGE",
+                    "target": target,
+                    "title_id": self.title_id,
+                    "offset": blk_start,
+                    "length": blk_len,
+                })
+                if not resp.get("ok"):
+                    raise OSError("PKG_RANGE failed on PS5")
+                if blk_len > 0 and not blk_data:
+                    break
+                with self._pkg_cache_lock:
+                    self.pkg_bytes_pulled += len(blk_data)
+                    self._pkg_cache[cache_key] = blk_data
+                    self._pkg_cache.move_to_end(cache_key)
+                    while len(self._pkg_cache) > MAX_PKG_MEM_BLOCKS:
+                        self._pkg_cache.popitem(last=False)
+            slice_start = cur - blk_start
+            slice_end = min(len(blk_data), end - blk_start)
+            out.extend(blk_data[slice_start:slice_end])
+            cur += (slice_end - slice_start)
+            if slice_end <= slice_start:
+                break
+        return bytes(out)
+
+    def push_pkg(self, local_file: str, remote_filename: str = "") -> dict:
+        if not os.path.isfile(local_file):
+            raise FileNotFoundError(f"الملف غير موجود: {local_file}")
+        fname = (remote_filename or os.path.basename(local_file)).strip()
+        if not fname or ".." in fname or "/" in fname or "\\" in fname:
+            raise ValueError(f"اسم ملف غير صالح: {fname}")
+        if not fname.lower().endswith(".pkg"):
+            fname += ".pkg"
+
+        total = os.path.getsize(local_file)
+        chunk_size = 512 * 1024
+        sent = 0
+        remote_path = f"/data/pkg/{fname}"
+        with open(local_file, "rb") as f:
+            while True:
+                data = f.read(chunk_size)
+                if not data:
+                    if total == 0 and sent == 0:
+                        resp, _ = self._rpc({
+                            "cmd": "PUSH_PKG",
+                            "filename": fname,
+                            "offset": 0,
+                            "bin_len": 0,
+                            "final": 1,
+                        })
+                        if not resp.get("ok"):
+                            raise RuntimeError(resp.get("error", "فشل دفع ملف PKG إلى السوني"))
+                        remote_path = resp.get("path", remote_path)
+                    break
+                is_last = (sent + len(data) >= total)
+                resp, _ = self._rpc({
+                    "cmd": "PUSH_PKG",
+                    "filename": fname,
+                    "offset": sent,
+                    "bin_len": len(data),
+                    "final": 1 if is_last else 0,
+                }, payload=data)
+                if not resp.get("ok"):
+                    raise RuntimeError(resp.get("error", "فشل دفع ملف PKG إلى السوني"))
+                remote_path = resp.get("path", remote_path)
+                sent += len(data)
+                self.bytes_pushed += len(data)
+        return {"ok": True, "filename": fname, "remote_path": remote_path, "bytes": sent}
+
     @staticmethod
-    def _cleanup_mount():
-        for cmd in (["fusermount", "-uz", MOUNT_POINT], ["fusermount3", "-uz", MOUNT_POINT], ["umount", "-l", MOUNT_POINT]):
+    def _cleanup_mount(mount_point: str = MOUNT_POINT):
+        for cmd in (["fusermount", "-uz", mount_point], ["fusermount3", "-uz", mount_point], ["umount", "-l", mount_point]):
             if shutil.which(cmd[0]):
                 try:
                     subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
@@ -275,11 +392,24 @@ class PS5ReverseBridge:
                 except Exception:
                     pass
 
+    @staticmethod
+    def _ensure_mount_dir(mount_point: str):
+        if os.path.isdir(mount_point):
+            return
+        try:
+            os.makedirs(mount_point, exist_ok=True)
+        except PermissionError:
+            if shutil.which("sudo"):
+                subprocess.run(["sudo", "mkdir", "-p", mount_point], check=True)
+                subprocess.run(["sudo", "chmod", "777", mount_point], check=True)
+            else:
+                raise
+
     def ensure_mounted(self):
         if self.mount_active or FUSE is None:
             return
-        self._cleanup_mount()
-        os.makedirs(MOUNT_POINT, exist_ok=True)
+        self._cleanup_mount(MOUNT_POINT)
+        self._ensure_mount_dir(MOUNT_POINT)
         self.mount_active = True
 
         def _run_fuse():
@@ -292,6 +422,23 @@ class PS5ReverseBridge:
 
         threading.Thread(target=_run_fuse, daemon=True).start()
 
+    def ensure_pkg_mounted(self):
+        if self.pkg_mount_active or FUSE is None:
+            return
+        self._cleanup_mount(PKG_MOUNT_POINT)
+        self._ensure_mount_dir(PKG_MOUNT_POINT)
+        self.pkg_mount_active = True
+
+        def _run_pkg_fuse():
+            try:
+                FUSE(PS5PkgFS(self), PKG_MOUNT_POINT, nothreads=False, foreground=True, ro=True)
+            except Exception:
+                pass
+            finally:
+                self.pkg_mount_active = False
+
+        threading.Thread(target=_run_pkg_fuse, daemon=True).start()
+
     def status(self) -> dict:
         return {
             "connected": self.connected,
@@ -301,6 +448,10 @@ class PS5ReverseBridge:
             "bytes_pulled": self.bytes_pulled,
             "bytes_pushed": self.bytes_pushed,
             "mount_point": MOUNT_POINT if self.mount_active else None,
+            "pkg_mount_point": PKG_MOUNT_POINT if self.pkg_mount_active else None,
+            "pkg_files": {k.lstrip("/"): v for k, v in self.pkg_files.items()},
+            "pkg_bytes_pulled": self.pkg_bytes_pulled,
+            "pkg_bytes_pulled_mb": round(self.pkg_bytes_pulled / (1024 * 1024), 3),
             "last_seen": self.last_seen,
         }
 
@@ -347,5 +498,53 @@ class PS5GameFS(Operations):
     def read(self, path: str, size: int, offset: int, fh):
         try:
             return self.bridge.read_range(path, offset, size)
+        except Exception:
+            raise FuseOSError(errno.EIO)
+
+
+class PS5PkgFS(Operations):
+    """Zero-disk virtual FUSE filesystem exposing /mnt/ps5_pkg/app.pkg and patch.pkg."""
+
+    def __init__(self, bridge: PS5ReverseBridge):
+        self.bridge = bridge
+
+    def getattr(self, path: str, fh=None):
+        now = int(time.time())
+        if path == "/":
+            return {
+                "st_mode": stat.S_IFDIR | 0o555,
+                "st_nlink": 2,
+                "st_size": 4096,
+                "st_ctime": now,
+                "st_mtime": now,
+                "st_atime": now,
+            }
+        if path not in self.bridge.pkg_files:
+            raise FuseOSError(errno.ENOENT)
+        return {
+            "st_mode": stat.S_IFREG | 0o444,
+            "st_nlink": 1,
+            "st_size": self.bridge.pkg_files[path],
+            "st_ctime": now,
+            "st_mtime": now,
+            "st_atime": now,
+        }
+
+    def readdir(self, path: str, fh):
+        if path != "/":
+            raise FuseOSError(errno.ENOENT)
+        return [".", ".."] + sorted(k.lstrip("/") for k in self.bridge.pkg_files)
+
+    def open(self, path: str, flags):
+        if path not in self.bridge.pkg_files:
+            raise FuseOSError(errno.ENOENT)
+        return 0
+
+    def read(self, path: str, size: int, offset: int, fh):
+        if path not in self.bridge.pkg_files:
+            raise FuseOSError(errno.ENOENT)
+        target = "patch" if path == "/patch.pkg" else "app"
+        try:
+            return self.bridge.read_pkg_range(target, offset, size)
         except Exception:
             raise FuseOSError(errno.EIO)

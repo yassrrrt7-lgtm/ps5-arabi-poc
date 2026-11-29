@@ -8,8 +8,8 @@ sudo apt-get install -y -qq fuse3 libfuse2 dbus-x11 unzip jq curl ca-certificate
 if [ -f /etc/fuse.conf ]; then
   sudo sed -i 's/^#user_allow_other/user_allow_other/' /etc/fuse.conf || true
 fi
-sudo mkdir -p /mnt/ps5_game /tmp/ps5_cache
-sudo chmod 777 /mnt/ps5_game /tmp/ps5_cache
+sudo mkdir -p /mnt/ps5_game /mnt/ps5_pkg /tmp/ps5_cache
+sudo chmod 777 /mnt/ps5_game /mnt/ps5_pkg /tmp/ps5_cache
 
 echo "=== [2/6] تثبيت Google Antigravity CLI (agy) ==="
 curl -fsSL https://antigravity.google/cli/install.sh | bash || true
@@ -90,7 +90,7 @@ rm -rf /tmp/tool_dl
 
 echo "=== [5/6] ربط أوامر PS5 المساعدة مباشرة على PATH ==="
 chmod +x studio/ps5_cli.py studio/start_studio.sh
-for cmd in ps5_notify ps5_send_file ps5_push_backport ps5_status; do
+for cmd in ps5_notify ps5_send_file ps5_push_backport ps5_push_pkg ps5_status; do
   cat << EOF > "$HOME/.local/bin/$cmd"
 #!/usr/bin/env bash
 exec "$(pwd)/.venv/bin/python3" "$(pwd)/studio/ps5_cli.py" "$cmd" "\$@"

@@ -56,6 +56,13 @@ static void mkdir_p(const char *path) {
     mkdir(tmp, 0777);
 }
 
+static int is_safe_name(const char *s) {
+    if (!s || !s[0]) return 0;
+    if (strstr(s, "..") != NULL) return 0;
+    if (strchr(s, '/') != NULL || strchr(s, '\\') != NULL) return 0;
+    return 1;
+}
+
 static int detect_running_game(char *title_out, size_t tsz, char *app0_out, size_t asz) {
     DIR *d = opendir("/mnt/sandbox/pfsmnt");
     if (!d) return 0;
@@ -369,6 +376,109 @@ static void *bridge_thread_fn(void *arg) {
                     if (rename(tmp_path, final_path) != 0) ok = 0;
                 }
                 const char *resp = ok ? "{\"ok\":true}\n" : "{\"ok\":false,\"error\":\"write failed\"}\n";
+                send_all(sock, resp, strlen(resp));
+            } else if (strcmp(cmd, "PKG_STAT") == 0) {
+                char tid[64] = "";
+                json_get_str(line, "title_id", tid, sizeof(tid));
+                if (!tid[0]) snprintf(tid, sizeof(tid), "%s", g_active_title);
+
+                if (!is_safe_name(tid)) {
+                    const char *err = "{\"ok\":false,\"error\":\"invalid title_id\",\"app_exists\":false,\"app_size\":0,\"patch_exists\":false,\"patch_size\":0}\n";
+                    send_all(sock, err, strlen(err));
+                } else {
+                    char app_path[MAX_PATH_LEN], patch_path[MAX_PATH_LEN];
+                    struct stat st;
+                    int app_ok = 0, patch_ok = 0;
+                    long long app_sz = 0, patch_sz = 0;
+
+                    snprintf(app_path, sizeof(app_path), "/user/app/%s/app.pkg", tid);
+                    if (stat(app_path, &st) == 0 && S_ISREG(st.st_mode)) {
+                        app_ok = 1;
+                        app_sz = (long long)st.st_size;
+                    }
+                    snprintf(patch_path, sizeof(patch_path), "/user/patch/%s/patch.pkg", tid);
+                    if (stat(patch_path, &st) == 0 && S_ISREG(st.st_mode)) {
+                        patch_ok = 1;
+                        patch_sz = (long long)st.st_size;
+                    }
+                    char resp[512];
+                    snprintf(resp, sizeof(resp),
+                             "{\"ok\":true,\"title_id\":\"%s\",\"app_exists\":%s,\"app_size\":%lld,\"patch_exists\":%s,\"patch_size\":%lld}\n",
+                             tid,
+                             app_ok ? "true" : "false", app_sz,
+                             patch_ok ? "true" : "false", patch_sz);
+                    send_all(sock, resp, strlen(resp));
+                }
+            } else if (strcmp(cmd, "PKG_RANGE") == 0) {
+                char tid[64] = "", target[32] = "app";
+                json_get_str(line, "title_id", tid, sizeof(tid));
+                if (!tid[0]) snprintf(tid, sizeof(tid), "%s", g_active_title);
+                json_get_str(line, "target", target, sizeof(target));
+                long long off = json_get_ll(line, "offset", 0);
+                long long req_len = json_get_ll(line, "length", 0);
+                if (req_len > CHUNK_BUF_SIZE) req_len = CHUNK_BUF_SIZE;
+
+                ssize_t got = 0;
+                int open_ok = 0;
+                if (is_safe_name(tid) && off >= 0) {
+                    char full[MAX_PATH_LEN];
+                    if (strcmp(target, "patch") == 0) {
+                        snprintf(full, sizeof(full), "/user/patch/%s/patch.pkg", tid);
+                    } else {
+                        snprintf(full, sizeof(full), "/user/app/%s/app.pkg", tid);
+                    }
+                    int fd = open(full, O_RDONLY);
+                    if (fd >= 0) {
+                        open_ok = 1;
+                        if (req_len > 0) {
+                            got = pread(fd, io_buf, (size_t)req_len, (off_t)off);
+                            if (got < 0) got = 0;
+                        }
+                        close(fd);
+                    }
+                }
+                char hdr[128];
+                snprintf(hdr, sizeof(hdr), "{\"ok\":%s,\"bin_len\":%zd}\n", open_ok ? "true" : "false", got);
+                send_all(sock, hdr, strlen(hdr));
+                if (got > 0) send_all(sock, io_buf, (size_t)got);
+            } else if (strcmp(cmd, "PUSH_PKG") == 0) {
+                char fname[256] = "";
+                json_get_str(line, "filename", fname, sizeof(fname));
+                if (!fname[0]) json_get_str(line, "path", fname, sizeof(fname));
+                long long off = json_get_ll(line, "offset", 0);
+                long long blen = json_get_ll(line, "bin_len", 0);
+                long long is_final = json_get_ll(line, "final", 0);
+                if (blen < 0) blen = 0;
+                if (blen > CHUNK_BUF_SIZE) blen = CHUNK_BUF_SIZE;
+
+                if (blen > 0 && recv_exact(sock, io_buf, (size_t)blen) != 0) break;
+
+                int ok = 0;
+                char final_path[MAX_PATH_LEN] = "";
+                if (is_safe_name(fname) && off >= 0) {
+                    mkdir_p("/data/pkg");
+                    size_t flen = strlen(fname);
+                    int has_pkg = (flen >= 4 && (strcmp(fname + flen - 4, ".pkg") == 0 || strcmp(fname + flen - 4, ".PKG") == 0));
+                    snprintf(final_path, sizeof(final_path), "/data/pkg/%s%s", fname, has_pkg ? "" : ".pkg");
+                    char tmp_path[MAX_PATH_LEN];
+                    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", final_path);
+
+                    int flags = O_WRONLY | O_CREAT | (off == 0 ? O_TRUNC : 0);
+                    int fd = open(tmp_path, flags, 0666);
+                    if (fd >= 0) {
+                        if (blen == 0 || pwrite(fd, io_buf, (size_t)blen, (off_t)off) == blen) ok = 1;
+                        close(fd);
+                    }
+                    if (ok && is_final) {
+                        if (rename(tmp_path, final_path) != 0) ok = 0;
+                    }
+                }
+                char resp[MAX_PATH_LEN + 64];
+                if (ok) {
+                    snprintf(resp, sizeof(resp), "{\"ok\":true,\"path\":\"%s\"}\n", final_path);
+                } else {
+                    snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"invalid filename or write failed\"}\n");
+                }
                 send_all(sock, resp, strlen(resp));
             }
         }

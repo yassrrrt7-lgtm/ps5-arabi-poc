@@ -112,6 +112,24 @@ async def api_ps5_push(body: dict):
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@app.post("/api/ps5/push_pkg")
+async def api_ps5_push_pkg(body: dict):
+    try:
+        res = bridge.push_pkg(body["local_file"], body.get("filename", ""))
+        await broadcast({"type": "notify", "text": f"📦 تم دفع الحزمة إلى السوني: {res['remote_path']} ({res['bytes']:,} بايت)"})
+        return res
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/ps5/pkg_stat")
+async def api_ps5_pkg_stat(title_id: str = ""):
+    try:
+        return bridge.refresh_pkg_stat(title_id)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.post("/api/upload/screenshot")
 async def upload_screenshot(file: UploadFile = File(...)):
     """Converts any iPhone JPEG/HEIC/PNG TV photo into a clean PNG to avoid Antigravity JPEG INVALID_MEDIA bug."""
