@@ -409,12 +409,15 @@
   }
   .modal-backdrop.open { display: flex; }
   .modal-card {
-    width: min(460px, 100%); background: var(--surface); border: 1px solid var(--border-hi);
+    width: min(520px, 100%); background: var(--surface); border: 1px solid var(--border-hi);
     border-radius: 18px; padding: 16px; box-shadow: 0 18px 46px rgba(0,0,0,0.6);
-    display: flex; flex-direction: column; gap: 12px; max-height: 85dvh; overflow-y: auto;
+    display: flex; flex-direction: column; gap: 12px; max-height: 86dvh; overflow-y: auto;
+    -webkit-overflow-scrolling: touch;
   }
   .modal-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .modal-head h3 { margin: 0; font-size: 15.5px; }
+  .monitor-sec { display: flex; flex-direction: column; gap: 7px; }
+  .monitor-sec-title { font-size: 12px; font-weight: 700; color: var(--muted); display: flex; align-items: center; justify-content: space-between; margin-top: 4px; }
   .usage-card {
     background: var(--bg); border: 1px solid var(--border); border-radius: 13px;
     padding: 12px; display: flex; flex-direction: column; gap: 10px;
@@ -428,6 +431,22 @@
   .usage-fill.warn { background: var(--amber); }
   .usage-fill.low { background: var(--red); }
   .usage-reset { font-size: 11px; color: var(--muted); }
+  .monitor-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 8px; }
+  .monitor-chip { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 7px 9px; display: flex; flex-direction: column; gap: 2px; }
+  .monitor-chip-lbl { font-size: 10.5px; color: var(--muted); }
+  .monitor-chip-val { font-size: 12px; font-weight: 600; font-family: 'JetBrains Mono', monospace; }
+  .monitor-badge { display: inline-flex; align-items: center; gap: 5px; font-size: 11.5px; padding: 2px 8px; border-radius: 999px; font-weight: 600; }
+  .monitor-badge.online { background: rgba(16, 185, 129, 0.15); color: #34d399; border: 1px solid rgba(16, 185, 129, 0.3); }
+  .monitor-badge.offline { background: rgba(148, 163, 184, 0.15); color: #94a3b8; border: 1px solid rgba(148, 163, 184, 0.3); }
+  .tunnel-box { display: flex; align-items: center; justify-content: space-between; gap: 6px; background: var(--surface-2); border: 1px solid var(--border); border-radius: 9px; padding: 6px 10px; margin-top: 2px; }
+  .tunnel-code { font-family: 'JetBrains Mono', monospace; font-size: 12px; color: var(--accent); direction: ltr; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mini-copy-btn { background: var(--surface); border: 1px solid var(--border-hi); border-radius: 6px; font-size: 11px; padding: 3px 8px; color: var(--text); cursor: pointer; }
+  .mini-copy-btn:active { transform: scale(0.95); }
+  .quick-act-btn { display: flex; align-items: center; justify-content: center; gap: 6px; padding: 10px 12px; border-radius: 12px; font-size: 12px; font-weight: 600; text-decoration: none; color: var(--text); background: var(--surface-2); border: 1px solid var(--border-hi); cursor: pointer; text-align: center; transition: all 0.2s ease; }
+  .quick-act-btn:active { transform: scale(0.98); }
+  .quick-act-btn:hover { border-color: var(--accent); }
+  .quick-act-btn.warn { background: rgba(239, 68, 68, 0.1); border-color: rgba(239, 68, 68, 0.3); color: #f87171; }
+  .quick-act-btn.warn:hover { border-color: var(--red); }
   @media (max-width: 520px) {
     .topbar { padding: calc(8px + var(--safe-t)) 8px 8px; gap: 6px; }
     .brand-title { font-size: 13px; }
@@ -608,18 +627,18 @@
   <div class="file-list" id="fileList"></div>
 </aside>
 
-<!-- Usage / Quota Modal -->
+<!-- Usage / Monitoring Center Modal -->
 <div class="modal-backdrop" id="usageModalBg" onclick="if (event.target === this) closeUsageModal()">
   <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="usageModalTitle">
     <div class="modal-head">
-      <h3 id="usageModalTitle">📊 رصيد النماذج المتبقي</h3>
+      <h3 id="usageModalTitle">📊 مركز المراقبة والرصيد</h3>
       <div style="display:flex;gap:6px">
         <button class="icon-btn" id="usageRefreshBtn" onclick="loadUsage()">🔄 تحديث</button>
         <button class="icon-btn" onclick="closeUsageModal()">✕</button>
       </div>
     </div>
-    <div id="usageBody" style="display:flex;flex-direction:column;gap:10px">
-      <div style="color:var(--muted);font-size:12.5px;text-align:center;padding:18px 0">جاري قراءة الرصيد من agy...</div>
+    <div id="usageBody" style="display:flex;flex-direction:column;gap:12px">
+      <div style="color:var(--muted);font-size:12.5px;text-align:center;padding:18px 0">جاري قراءة بيانات المركز والرصيد...</div>
     </div>
   </div>
 </div>
@@ -2040,21 +2059,41 @@ function formatLocalReset(isoStr, fallbackUtc) {
   if (!isoStr) return fallbackUtc || 'غير محدد';
   const d = new Date(isoStr);
   if (Number.isNaN(d.getTime())) return fallbackUtc || isoStr;
-  const localStr = d.toLocaleString('ar-SA', {
-    month: 'short',
-    day: 'numeric',
-    hour: '2-digit',
-    minute: '2-digit',
-    hour12: true,
-  });
-  const diffMin = Math.round((d.getTime() - Date.now()) / 60000);
-  if (diffMin <= 0) return `${localStr} (الآن)`;
+  const now = new Date();
+  const timeStr = d.toLocaleTimeString('ar-SA', { hour: 'numeric', minute: '2-digit', hour12: true });
+  const isToday = d.toDateString() === now.toDateString();
+  const tmr = new Date(now);
+  tmr.setDate(tmr.getDate() + 1);
+  const isTomorrow = d.toDateString() === tmr.toDateString();
+  const dayLabel = isToday ? 'اليوم' : (isTomorrow ? 'غداً' : d.toLocaleDateString('ar-SA', { month: 'short', day: 'numeric' }));
+  const diffMin = Math.round((d.getTime() - now.getTime()) / 60000);
+  if (diffMin <= 0) return `يتجدد الآن (${timeStr})`;
   const hrs = Math.floor(diffMin / 60);
   const mins = diffMin % 60;
   const rel = hrs >= 24
     ? `بعد ${Math.floor(hrs / 24)}ي ${hrs % 24}س`
     : (hrs > 0 ? `بعد ${hrs}س ${mins}د` : `بعد ${mins}د`);
-  return `${localStr} (${rel})`;
+  return `يتجدد ${dayLabel} ${timeStr} (${rel})`;
+}
+
+function formatUptime(totalSec) {
+  const s = Math.max(0, Math.floor(Number(totalSec) || 0));
+  const days = Math.floor(s / 86400);
+  const hrs = Math.floor((s % 86400) / 3600);
+  const mins = Math.floor((s % 3600) / 60);
+  if (days > 0) return `${days}ي ${hrs}س ${mins}د`;
+  if (hrs > 0) return `${hrs}س ${mins}د`;
+  return `${mins} دقيقة`;
+}
+
+function copyTunnelText(text, btn) {
+  if (!text || text === 'غير متصل') return;
+  copyTextSafe(text);
+  if (btn) {
+    const old = btn.textContent;
+    btn.textContent = 'تم ✓';
+    setTimeout(() => { btn.textContent = old; }, 1400);
+  }
 }
 
 function renderUsageRow(title, info) {
@@ -2062,46 +2101,196 @@ function renderUsageRow(title, info) {
     return `<div class="usage-row"><div class="usage-row-head"><span>${escapeHtml(title)}</span><span style="color:var(--muted)">غير متاح</span></div></div>`;
   }
   const pct = Math.max(0, Math.min(100, Number(info.remaining_pct ?? 0)));
-  const fillCls = pct < 20 ? 'low' : (pct < 50 ? 'warn' : '');
+  const fillCls = pct < 20 ? 'low' : (pct <= 50 ? 'warn' : '');
   const resetTxt = formatLocalReset(info.reset_iso, info.reset_utc);
   return (
     `<div class="usage-row">` +
       `<div class="usage-row-head"><span>${escapeHtml(title)}</span><span class="usage-pct">${pct}%</span></div>` +
       `<div class="usage-track"><div class="usage-fill ${fillCls}" style="width:${pct}%"></div></div>` +
-      `<div class="usage-reset">🕒 التجديد: ${escapeHtml(resetTxt)}</div>` +
+      `<div class="usage-reset">🕒 ${escapeHtml(resetTxt)}</div>` +
     `</div>`
   );
+}
+
+async function cleanupCacheFromUsage() {
+  const btn = document.getElementById('cleanupFromUsageBtn');
+  if (btn) {
+    btn.disabled = true;
+    btn.innerHTML = '⏳ جاري التنظيف...';
+  }
+  try {
+    const r = await fetch('/api/cleanup_cache', { method: 'POST' });
+    const d = await r.json().catch(() => ({}));
+    if (d.ok) {
+      if (btn) btn.innerHTML = `✅ تم تنظيف ${d.freed_mb || 0} MB`;
+      await loadUsage();
+    } else {
+      if (btn) btn.innerHTML = '❌ فشل التنظيف';
+    }
+  } catch (_) {
+    if (btn) btn.innerHTML = '❌ خطأ بالاتصال';
+  } finally {
+    setTimeout(() => {
+      const b = document.getElementById('cleanupFromUsageBtn');
+      if (b) {
+        b.disabled = false;
+        b.innerHTML = '🧹 تنظيف الكاش المؤقت الآن';
+      }
+    }, 2500);
+  }
 }
 
 async function loadUsage() {
   const body = document.getElementById('usageBody');
   const btn = document.getElementById('usageRefreshBtn');
   if (btn) btn.disabled = true;
-  if (body) {
-    body.innerHTML = '<div style="color:var(--muted);font-size:12.5px;text-align:center;padding:18px 0">⏳ جاري قراءة الرصيد من agy...</div>';
+  if (body && !body.querySelector('.usage-card')) {
+    body.innerHTML = '<div style="color:var(--muted);font-size:12.5px;text-align:center;padding:24px 0">⏳ جاري قراءة بيانات المركز والرصيد...</div>';
   }
   try {
     const r = await fetch('/api/usage');
     const d = await r.json().catch(() => ({}));
     if (!r.ok || !d.ok) {
-      if (body) body.innerHTML = `<div style="color:var(--red);font-size:12.5px;text-align:center;padding:14px 0">❌ ${escapeHtml(d.detail || 'تعذر قراءة الرصيد')}</div>`;
+      if (body) body.innerHTML = `<div style="color:var(--red);font-size:12.5px;text-align:center;padding:16px 0">❌ ${escapeHtml(d.detail || 'تعذر الاتصال بمركز المراقبة')}</div>`;
       return;
     }
+
     const g = d.groups?.gemini;
     const c = d.groups?.claude;
-    const cards = [
-      { icon: '✨', title: 'مجموعة Gemini', data: g },
-      { icon: '🧠', title: 'مجموعة Claude و GPT', data: c },
-    ].map(item => (
-      `<div class="usage-card">` +
-        `<div class="usage-card-title"><span>${item.icon} ${escapeHtml(item.title)}</span><span style="font-size:11px;color:var(--muted)">${escapeHtml(item.data?.raw_name || '')}</span></div>` +
-        renderUsageRow('⏱️ حد الـ 5 ساعات', item.data?.five_hour) +
-        renderUsageRow('📅 الحد الأسبوعي', item.data?.weekly) +
+    const sys = d.system || {};
+    const ps5 = d.ps5 || {};
+    const gh = d.github || {};
+
+    let html = '';
+
+    // --- Section 1: Antigravity Quotas ---
+    html += '<div class="monitor-sec">';
+    html += '<div class="monitor-sec-title"><span>🤖 رصيد الذكاء الاصطناعي (Antigravity)</span></div>';
+    if (d.agy_error) {
+      html += `<div style="background:rgba(239,68,68,0.1);border:1px solid rgba(239,68,68,0.3);border-radius:10px;padding:10px;font-size:12px;color:var(--red);text-align:center">⚠️ ${escapeHtml(d.agy_error)}</div>`;
+    } else {
+      html += [
+        { icon: '✨', title: 'مجموعة Gemini', data: g },
+        { icon: '🧠', title: 'مجموعة Claude و GPT', data: c },
+      ].map(item => (
+        `<div class="usage-card">` +
+          `<div class="usage-card-title"><span>${item.icon} ${escapeHtml(item.title)}</span><span style="font-size:11px;color:var(--muted)">${escapeHtml(item.data?.raw_name || '')}</span></div>` +
+          renderUsageRow('⏱️ حد الـ 5 ساعات', item.data?.five_hour) +
+          renderUsageRow('📅 الحد الأسبوعي', item.data?.weekly) +
+        `</div>`
+      )).join('');
+    }
+    html += '</div>';
+
+    // --- Section 2: Codespaces Resources ---
+    const disk = sys.disk || {};
+    const ram = sys.ram || {};
+    const cpu = sys.cpu || {};
+    const diskPct = Math.max(0, Math.min(100, Number(disk.used_pct || 0)));
+    const diskFillCls = diskPct > 85 ? 'low' : (diskPct > 70 ? 'warn' : '');
+    const ramPct = Math.max(0, Math.min(100, Number(ram.used_pct || 0)));
+    const ramFillCls = ramPct > 90 ? 'low' : (ramPct > 75 ? 'warn' : '');
+
+    html += '<div class="monitor-sec">';
+    html += '<div class="monitor-sec-title"><span>⚡ موارد خادم GitHub Codespaces</span></div>';
+    html += '<div class="usage-card">';
+    html += (
+      `<div class="usage-row">` +
+        `<div class="usage-row-head">` +
+          `<span>💾 القرص الصلب (SSD)</span>` +
+          `<span class="usage-pct">${disk.used_gb || 0} / ${disk.total_gb || 0} GB <small style="font-weight:normal;color:var(--muted)">(متبقي ${disk.free_gb || 0} GB)</small></span>` +
+        `</div>` +
+        `<div class="usage-track"><div class="usage-fill ${diskFillCls}" style="width:${diskPct}%"></div></div>` +
       `</div>`
-    )).join('');
-    if (body) body.innerHTML = cards;
+    );
+    html += (
+      `<div class="usage-row">` +
+        `<div class="usage-row-head">` +
+          `<span>🧠 الذاكرة (RAM)</span>` +
+          `<span class="usage-pct">${ram.used_gb || 0} / ${ram.total_gb || 0} GB <small style="font-weight:normal;color:var(--muted)">(${ramPct}%)</small></span>` +
+        `</div>` +
+        `<div class="usage-track"><div class="usage-fill ${ramFillCls}" style="width:${ramPct}%"></div></div>` +
+      `</div>`
+    );
+    html += (
+      `<div class="monitor-grid" style="margin-top:4px">` +
+        `<div class="monitor-chip">` +
+          `<span class="monitor-chip-lbl">⚡ المعالج (CPU)</span>` +
+          `<span class="monitor-chip-val">${cpu.count || 1} Cores <span style="font-size:11px;color:var(--muted)">(${cpu.load_1m || 0})</span></span>` +
+        `</div>` +
+        `<div class="monitor-chip">` +
+          `<span class="monitor-chip-lbl">⏱️ مدة التشغيل (Uptime)</span>` +
+          `<span class="monitor-chip-val">${formatUptime(sys.uptime_sec)}</span>` +
+        `</div>` +
+        `<div class="monitor-chip">` +
+          `<span class="monitor-chip-lbl">📦 كاش مؤقت /tmp</span>` +
+          `<span class="monitor-chip-val">${sys.tmp_mb || 0} MB</span>` +
+        `</div>` +
+        `<div class="monitor-chip">` +
+          `<span class="monitor-chip-lbl">🎮 كاش ألعاب السوني</span>` +
+          `<span class="monitor-chip-val">${sys.cache_mb || 0} MB</span>` +
+        `</div>` +
+      `</div>`
+    );
+    html += '</div>';
+    html += '</div>';
+
+    // --- Section 3: PS5 Status & Bridge ---
+    const ps5Connected = !!ps5.connected;
+    const ps5Badge = ps5Connected
+      ? '<span class="monitor-badge online">🟢 متصل بالسوني</span>'
+      : '<span class="monitor-badge offline">⚪ غير متصل</span>';
+    const runningGame = ps5.title_id
+      ? `<b style="font-family:'JetBrains Mono',monospace;color:var(--accent)">${escapeHtml(ps5.title_id)}</b>`
+      : '<span style="color:var(--muted)">لا توجد لعبة مفتوحة</span>';
+    const tgStatus = ps5.telegram_configured
+      ? '<span style="color:var(--green);font-weight:600">🟢 مفعّل وشغّال</span>'
+      : '<span style="color:var(--muted)">⚪ غير مضبوط (بدون TG_BOT_TOKEN)</span>';
+
+    html += '<div class="monitor-sec">';
+    html += '<div class="monitor-sec-title"><span>🎮 حالة السوني ونفق الربط</span></div>';
+    html += '<div class="usage-card">';
+    html += `<div style="display:flex;align-items:center;justify-content:space-between">${ps5Badge}${ps5.ps5_ip ? `<span style="font-size:11.5px;color:var(--muted);font-family:'JetBrains Mono',monospace">${escapeHtml(ps5.ps5_ip)}</span>` : ''}</div>`;
+    html += `<div style="font-size:12.5px;display:flex;align-items:center;justify-content:space-between;padding:3px 0"><span>🎮 اللعبة الحالية:</span><span>${runningGame}</span></div>`;
+    html += (
+      `<div style="display:flex;flex-direction:column;gap:4px">` +
+        `<div style="font-size:12px;color:var(--muted)">🌐 عنوان نفق الربط الفعلي (bore.pub):</div>` +
+        `<div class="tunnel-box">` +
+          `<span class="tunnel-code">${escapeHtml(ps5.tunnel_addr || 'غير متصل')}</span>` +
+          `${ps5.tunnel_port ? `<button class="mini-copy-btn" onclick="copyTunnelText('${escapeHtml(ps5.tunnel_addr)}', this)">نسخ</button>` : ''}` +
+        `</div>` +
+      `</div>`
+    );
+    html += `<div style="font-size:12px;display:flex;align-items:center;justify-content:space-between;padding-top:4px"><span>💬 إشعارات تيليجرام:</span><span>${tgStatus}</span></div>`;
+    html += '</div>';
+    html += '</div>';
+
+    // --- Section 4: Quick Actions & Shortcuts ---
+    html += '<div class="monitor-sec">';
+    html += '<div class="monitor-sec-title"><span>🔗 اختصارات سريعة</span></div>';
+    html += '<div class="usage-card">';
+    html += (
+      `<div class="monitor-grid">` +
+        `<a href="${escapeHtml(gh.billing_url || 'https://github.com/settings/billing/summary')}" target="_blank" rel="noopener" class="quick-act-btn">` +
+          `💳 ساعات GitHub` +
+        `</a>` +
+        `<a href="${escapeHtml(gh.actions_url || 'https://github.com/yassrrrt7-lgtm/ps5-arabi-poc/actions')}" target="_blank" rel="noopener" class="quick-act-btn">` +
+          `⚙️ بناءات Actions` +
+        `</a>` +
+      `</div>` +
+      `<button id="cleanupFromUsageBtn" class="quick-act-btn warn" onclick="cleanupCacheFromUsage()" style="width:100%;margin-top:6px">` +
+        `🧹 تنظيف الكاش المؤقت الآن` +
+      `</button>`
+    );
+    if (gh.billing) {
+      html += `<div style="font-size:11.5px;color:var(--muted);text-align:center;margin-top:4px">استهلاك الشهر: $${escapeHtml(String(gh.billing.total_spend_per_month ?? '0'))}</div>`;
+    }
+    html += '</div>';
+    html += '</div>';
+
+    if (body) body.innerHTML = html;
   } catch (_) {
-    if (body) body.innerHTML = '<div style="color:var(--red);font-size:12.5px;text-align:center;padding:14px 0">❌ تعذر الاتصال بالخادم لقراءة الرصيد</div>';
+    if (body) body.innerHTML = '<div style="color:var(--red);font-size:12.5px;text-align:center;padding:16px 0">❌ تعذر الاتصال بالخادم لقراءة الرصيد</div>';
   } finally {
     if (btn) btn.disabled = false;
   }

@@ -16,6 +16,7 @@ import shutil
 import signal
 import subprocess
 import time
+import urllib.request
 import uuid
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -433,6 +434,121 @@ def get_bore_endpoint() -> str:
     return ep
 
 
+def _get_system_metrics() -> dict:
+    target = "/workspaces" if os.path.exists("/workspaces") else str(REPO_ROOT)
+    du = shutil.disk_usage(target)
+    disk_total_gb = round(du.total / (1024 ** 3), 1)
+    disk_used_gb = round(du.used / (1024 ** 3), 1)
+    disk_free_gb = round(du.free / (1024 ** 3), 1)
+    disk_pct = round((du.used / du.total) * 100, 1) if du.total else 0.0
+
+    mem_total, mem_avail = 0, 0
+    if os.path.exists("/proc/meminfo"):
+        try:
+            with open("/proc/meminfo", "r", encoding="utf-8") as f:
+                for line in f:
+                    parts = line.split(":")
+                    if len(parts) == 2:
+                        k = parts[0].strip()
+                        v = parts[1].strip().split()[0]
+                        if k == "MemTotal":
+                            mem_total = int(v) * 1024
+                        elif k == "MemAvailable":
+                            mem_avail = int(v) * 1024
+        except Exception:
+            pass
+    mem_used = max(0, mem_total - mem_avail)
+    ram_total_gb = round(mem_total / (1024 ** 3), 1)
+    ram_used_gb = round(mem_used / (1024 ** 3), 1)
+    ram_pct = round((mem_used / mem_total) * 100, 1) if mem_total else 0.0
+
+    cpu_count = os.cpu_count() or 1
+    load1, load5, load15 = (0.0, 0.0, 0.0)
+    if hasattr(os, "getloadavg"):
+        try:
+            load1, load5, load15 = os.getloadavg()
+        except Exception:
+            pass
+
+    uptime_sec = 0.0
+    if os.path.exists("/proc/uptime"):
+        try:
+            with open("/proc/uptime", "r", encoding="utf-8") as f:
+                uptime_sec = float(f.read().split()[0])
+        except Exception:
+            pass
+
+    tmp_bytes = 0
+    try:
+        for entry in os.scandir("/tmp"):
+            try:
+                if entry.is_file(follow_symlinks=False):
+                    tmp_bytes += entry.stat().st_size
+                elif entry.is_dir(follow_symlinks=False):
+                    for sub in os.scandir(entry.path):
+                        try:
+                            if sub.is_file(follow_symlinks=False):
+                                tmp_bytes += sub.stat().st_size
+                        except OSError:
+                            pass
+            except OSError:
+                pass
+    except Exception:
+        pass
+    tmp_mb = round(tmp_bytes / (1024 * 1024), 1)
+    cache_bytes = _dir_size_bytes(Path(CACHE_ROOT))
+    cache_mb = round(cache_bytes / (1024 * 1024), 1)
+
+    return {
+        "disk": {
+            "total_gb": disk_total_gb,
+            "used_gb": disk_used_gb,
+            "free_gb": disk_free_gb,
+            "used_pct": disk_pct,
+        },
+        "ram": {
+            "total_gb": ram_total_gb,
+            "used_gb": ram_used_gb,
+            "used_pct": ram_pct,
+        },
+        "cpu": {
+            "count": cpu_count,
+            "load_1m": round(load1, 2),
+            "load_5m": round(load5, 2),
+            "load_15m": round(load15, 2),
+        },
+        "uptime_sec": int(uptime_sec),
+        "tmp_mb": tmp_mb,
+        "cache_mb": cache_mb,
+    }
+
+
+def _fetch_gh_billing_sync(token: str) -> Optional[dict]:
+    try:
+        req = urllib.request.Request(
+            "https://api.github.com/user/billing/codespaces",
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/vnd.github+json",
+                "User-Agent": "ps5-arabi-studio",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=3.0) as resp:
+            if resp.status == 200:
+                return json.loads(resp.read().decode("utf-8"))
+    except Exception:
+        pass
+    return None
+
+
+async def _fetch_gh_billing() -> Optional[dict]:
+    token = os.environ.get("GH_BILLING_TOKEN", "").strip()
+    if not token:
+        return None
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(None, _fetch_gh_billing_sync, token)
+
+
 async def broadcast(event: dict):
     global event_seq
     event_seq += 1
@@ -655,37 +771,67 @@ async def health():
 @app.get("/api/usage")
 async def api_usage():
     agy_info = check_agy_installed()
+    groups = {
+        "gemini": {"label": "مجموعة Gemini", "raw_name": "Gemini Models", "five_hour": None, "weekly": None},
+        "claude": {"label": "مجموعة Claude و GPT", "raw_name": "Claude and GPT models", "five_hour": None, "weekly": None},
+    }
+    raw_out = ""
+    agy_error = None
     if not agy_info["installed"]:
-        raise HTTPException(status_code=500, detail="أداة Antigravity CLI (agy) غير مثبتة بعد.")
-    env = os.environ.copy()
-    env["PATH"] = f"{Path.home() / '.local/bin'}:{REPO_ROOT / '.venv/bin'}:{env.get('PATH', '')}"
-    try:
-        proc = await asyncio.create_subprocess_exec(
-            agy_info["path"],
-            "-p",
-            "/usage",
-            cwd=str(REPO_ROOT),
-            stdout=asyncio.subprocess.PIPE,
-            stderr=asyncio.subprocess.PIPE,
-            env=env,
-        )
-        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=20.0)
-    except asyncio.TimeoutError:
-        raise HTTPException(status_code=504, detail="انتهت مهلة قراءة الرصيد من agy.")
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"تعذر تشغيل agy /usage: {e}")
+        agy_error = "أداة Antigravity CLI (agy) غير مثبتة بعد."
+    else:
+        env = os.environ.copy()
+        env["PATH"] = f"{Path.home() / '.local/bin'}:{REPO_ROOT / '.venv/bin'}:{env.get('PATH', '')}"
+        try:
+            proc = await asyncio.create_subprocess_exec(
+                agy_info["path"],
+                "-p",
+                "/usage",
+                cwd=str(REPO_ROOT),
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+                env=env,
+            )
+            stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=20.0)
+            raw_out = stdout_b.decode("utf-8", errors="replace").strip()
+            raw_err = stderr_b.decode("utf-8", errors="replace").strip()
+            if proc.returncode != 0 and not raw_out:
+                agy_error = raw_err or f"فشل agy /usage برمز {proc.returncode}"
+            else:
+                groups = _parse_agy_usage(raw_out)
+        except asyncio.TimeoutError:
+            agy_error = "انتهت مهلة قراءة الرصيد من agy (20 ثانية)."
+        except Exception as e:
+            agy_error = f"تعذر تشغيل agy /usage: {e}"
 
-    raw_out = stdout_b.decode("utf-8", errors="replace").strip()
-    raw_err = stderr_b.decode("utf-8", errors="replace").strip()
-    if proc.returncode != 0 and not raw_out:
-        raise HTTPException(status_code=500, detail=raw_err or f"فشل agy /usage برمز {proc.returncode}")
+    system_metrics = _get_system_metrics()
+    tunnel_ep, tunnel_port = get_bore_info()
+    ps5_stat = bridge.status()
+    ps5_info = {
+        "connected": bool(ps5_stat.get("connected")),
+        "title_id": ps5_stat.get("title_id") or "",
+        "ps5_ip": ps5_stat.get("ps5_ip") or "",
+        "files_indexed": ps5_stat.get("files_indexed", 0),
+        "tunnel": tunnel_ep or "",
+        "tunnel_port": tunnel_port or 0,
+        "tunnel_addr": tunnel_ep or "غير متصل",
+        "telegram_configured": bool(os.environ.get("TG_BOT_TOKEN") and os.environ.get("TG_CHAT_ID")),
+    }
+    gh_billing = await _fetch_gh_billing()
 
-    groups = _parse_agy_usage(raw_out)
     return {
         "ok": True,
         "raw": raw_out,
+        "agy_error": agy_error,
         "fetched_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "groups": groups,
+        "system": system_metrics,
+        "ps5": ps5_info,
+        "github": {
+            "billing": gh_billing,
+            "actions_url": "https://github.com/yassrrrt7-lgtm/ps5-arabi-poc/actions",
+            "billing_url": "https://github.com/settings/billing/summary",
+        },
     }
 
 
