@@ -1,125 +1,122 @@
 ---
 name: ps5-arabi-playbook
-version: "1.0.0"
-description: Verified First-Try PS5 (PPSA*) Arabic Localization Playbook for PS5 5.50 + ShadowMountPlus 1.7 + Remote Range Bridge (/mnt/ps5_game/). Use automatically for every PS5 game localization project alongside arabic-game-localization-v4 to avoid trial-and-error and ship clean Arabic patches on the first try.
+version: "2.0.0"
+description: Unified First-Try PS5 (PPSA*) Arabic Localization Playbook combining arabic-game-localization-v4, arabi_hub_engine/hub_pipeline.py, hardened toolkit scripts, and PS5 5.50 ShadowMountPlus 1.7 + Remote Range Bridge (/mnt/ps5_game/). Always use alongside arabic-game-localization-v4 for every PS5 game localization.
 ---
 
-# PS5 Arabi First-Try Playbook (`PPSA*` — Firmware 5.50 + ShadowMountPlus 1.7)
+# الدليل الموحّد لتعريب ألعاب PS5 (`PPSA*`) من أول محاولة (`ps5-arabi-playbook`)
 
-هذه الطريقة الموحّدة والمثبتة عملياً لتعريب **أي لعبة PlayStation 5 (`PPSA*`)** من **أول محاولة** وبأقل نقل بيانات ممكن عبر جسر `/mnt/ps5_game/` و`ShadowMountPlus 1.7`.
+يدمج هذا الدليل **كامل منهجية وأدوات `arabic-game-localization-v4`** (`.agents/skills/arabic-game-localization-v4/`) مع **محرك `PS5 Arabi Hub`** (`arabi_hub_engine/hub_pipeline.py`) و**الأدوات المُحصّنة** (`cloud_worker/toolkit/`) و**أوامر جسر PS5 5.50** (`studio/ps5_cli.py` + `ShadowMountPlus 1.7`) في مسار واحد متكامل لتعريب أي لعبة PS5 من أول محاولة.
 
 > [!IMPORTANT]
-> **نطاق التطبيق (PS5 `PPSA*` فقط):**
-> طبقة إعادة التوجيه الفوري (`/data/homebrew/backports/<TITLE_ID>/...` عبر `ShadowMountPlus 1.7` + `ps5_push_backport`) تعمل مباشرة على **ألعاب PS5 (`PPSA*`)**، ولا تعيد توجيه حزم PS4 `.pkg` (`CUSA*`) المثبتة.
+> **نطاق التطبيق على PS5 (`PPSA*`):**
+> - طبقة إعادة التوجيه الفوري (`/data/homebrew/backports/<TITLE_ID>/...` عبر `ShadowMountPlus 1.7` + `ps5_push_backport`) مخصصة لألعاب **PS5 (`PPSA*`)** ولا تعيد توجيه حزم PS4 `.pkg` (`CUSA*`) المثبتة.
+> - يُمنع الاستخدام التجاري للنظام أو أدواته دون اتفاق مسبق مع `V7dt / axxx503` (`https://bio.site/V7dt1` | `v7dtads@gmail.com`)، وعند النشر المجاني يجب ذكر الحقوق وإرفاق `OFL.txt` عند استخدام خط `Tajawal` (راجع `arabic-game-localization-v4/references/licensing-and-attribution.md`).
 
 ---
 
-## 0. التحقق الأولي والتفاعل (قبل لمس أي ملف)
+## المرحلة 0: الفحص الأولي والأسئلة التفاعلية الأربعة (قبل لمس أي ملف)
 
-1. تحقّق من اتصال السوني عبر `ps5_status` (يجب أن يكون `connected: true` و`title_id` يبدأ بـ `PPSA`).
-2. أرسل فوراً إشعار البدء:
+1. افحص حالة السوني عبر `ps5_status` (تأكد أن `connected: true` و`title_id` يبدأ بـ `PPSA`).
+2. أرسل إشعار البدء عبر البوت:
    ```bash
    ps5_notify "🔍 بدأ فحص لعبة PS5 واكتشاف المحرك..."
    ```
-3. أكمل الأسئلة التفاعلية الأربعة من `arabic-game-localization-v4` بالعربية باختصار (ما لم يذكرها المستخدم مسبقاً):
-   - تأكيد اللعبة / المسار (`/mnt/ps5_game/`).
-   - الخط العربي (خط مخصص `.ttf`/`.otf` يرفعه المستخدم، أو الافتراضي الموثّق `Tajawal` / `ArabicGameFont.ttf`).
-   - أسلوب الترجمة (ترجمة مباشرة متكاملة هنا أم استخراج ملفات JSON وإرسالها عبر `ps5_send_file` لترجمتها في تطبيق Gemini).
-   - مستوى التشغيل (`Pro Mode` أو `Standard Mode`).
+3. ابدأ بالأسئلة الأربعة التفاعلية من `arabic-game-localization-v4` بالعربية باختصار (أكّد ما ذكره المستخدم مسبقاً واسأل عن الناقص فقط، **دون أي أسئلة تقنية عن المحرك أو الصيغ**):
+   1) **مسار اللعبة:** تأكيد قراءة اللعبة من `/mnt/ps5_game/` (أو المسار المحدد).
+   2) **الخط العربي:** خط مخصص (`.ttf`/`.otf`) يرفعه المستخدم (مع مسؤوليته الكاملة عن ترخيصه) أو الخط الافتراضي الموثّق (`assets/fonts/Tajawal-Regular.ttf` / `arabi_hub_engine/assets/ArabicGameFont.ttf`).
+   3) **بنية التشغيل والترجمة:** نموذج واحد متكامل، أم تعدد نماذج (`multi-ai-orchestration.md`)، أم تقسيم النصوص عبر `ps5_send_file` لترجمتها في تطبيق Gemini وإعادتها إلى `workspace/exchange/`.
+   4) **مستوى التشغيل:** **الوضع الاحترافي (Pro Mode)** أو **الوضع العادي (Standard Mode)** وفق `references/modes-standard-vs-pro.md`.
 
 ---
 
-## 1. الاستكشاف الانتقائي والنسخ الاحتياطي السريع (`/mnt/ps5_game/`)
+## المرحلة 1: الاستكشاف القرائي فقط، الحفظ العزلي، وSHA-256 (`/mnt/ps5_game/`)
 
-- **قاعدة السرعة (Zero Full-Game Transfer):**
-  - افحص شجرة `/mnt/ps5_game/` (أو الكاش `/tmp/ps5_cache/<TITLE_ID>/_tree.json`) لتحديد المحرك وبنية الملفات.
-  - **ممنوع** قراءة ملفات الفيديو (`.mp4`, `.bk2`), الصوتيات (`.bank`, `.wem`, `.wav`, `.ogg`), أو الحزم الرسومية الضخمة التي لا تحتوي نصوصاً أو خطوطاً.
-- **اكتشاف المحرك من الأدلة:**
-  - **Unity (`IL2CPP` / `Mono`):** وجود `Media/globalgamemanagers` أو `globalgamemanagers.assets`، و`Media/StreamingAssets/aa/catalog.json` + حزم `Media/StreamingAssets/aa/PS5/*.bundle`، أو `Media/resources.assets` / `sharedassets*.assets`.
-  - **Unreal Engine 4/5:** وجود `*/Content/Paks/*.pak` (أو `.ucas` / `.utoc` لـ IoStore) وملفات `.locres`.
-  - **محركات أخرى:** `.fmg` (FromSoftware)، `.msg.*` (Capcom RE Engine)، أو ملفات `JSON` / `XML` / `PO` / `CSV` / `INI` / `SRT` مباشرة.
-- **حفظ النسخ الأصلية + SHA-256:**
-  - أنشئ مساحة عمل معزولة: `workspace/<TITLE_ID>_arabic/` (`backups/originals/`, `extracted/`, `work/`, `out/`, `reports/`).
-  - انسخ **الملفات المستهدفة فقط** من `/mnt/ps5_game/` إلى `backups/originals/` وسجّل بصماتها في `backups/original_hashes.json` (عبر `.agents/skills/arabic-game-localization-v4/scripts/backup_and_hash.py` أو `sha256_file`).
-  - بمجرد اكتمال سحب النسخ الأصلية، أرسل فوراً:
+- **بروتوكول Zero-Waste:** حمّل فقط ملف المرجع المناسب للمحرك/الوضع عند الحاجة من `.agents/skills/arabic-game-localization-v4/references/`. وإذا احتجت محركاً أو أداة حديثة، تحقق/زامن من المستودع المرجعي `https://github.com/axxx503/Arabic-localization-game`.
+- **الاستكشاف السريع على `/mnt/ps5_game/` (أو `/tmp/ps5_cache/<TITLE_ID>/_tree.json`):**
+  - شغّل `python3 .agents/skills/arabic-game-localization-v4/scripts/game_scanner.py /mnt/ps5_game` وافحص الشجرة بالبراهين، وافصل **الحقائق المؤكدة** عن **الفرضيات** وتحقق من وجود أي تعريب أو عمل سابق.
+  - **تجنّب** قراءة ملفات الفيديو (`.mp4`, `.bk2`) والصوتيات الضخمة (`.bank`, `.wem`, `.wav`, `.ogg`) حتى لا يضيع وقت النقل عبر الجسر.
+- **مساحة العمل والعزل + النسخ الاحتياطي:**
+  - أنشئ `workspace/<TITLE_ID>_arabic/` بترميز UTF-8 وبداخلها: `backups/originals/`, `extracted/`, `work/`, `out/`, `reports/`, `package/`, وملفات الحالة: `progress.md`, `glossary.json`, `extracted/master_inventory.json`.
+  - انسخ **الملفات المستهدفة فقط** إلى `backups/originals/` وسجّل بصمات `SHA-256` في `backups/original_hashes.json` عبر `.agents/skills/arabic-game-localization-v4/scripts/backup_and_hash.py` (ولا تمس ملفات حفظ اللاعب أبداً).
+  - فور انتهاء سحب النسخ الأصلية، أرسل فوراً:
     ```bash
     ps5_notify "✅ تم سحب الملفات المستهدفة وحفظ النسخ الأصلية — تقدر تفصل النت عن السوني الآن!"
     ```
 
 ---
 
-## 2. قواعد التشكيل والخطوط المانعة للعيوب (Zero-Defect Arabic Rules)
+## المرحلة 2: هندسة الخط العربي والتشكيل المانع للأخطاء
 
-### أ. هندسة الخط وفحصه بـ FreeType
-- استخدم `cloud_worker/toolkit/arabic_font_merger_fixed.py` (وليس النسخة القديمة، لأنه يتعامل بأمان مع خطوط `.otf` CFF دون خطأ `KeyError: 'glyf'`) أو `.agents/skills/arabic-game-localization-v4/scripts/arabic_font_merger.py` للخطوط `.ttf`.
-- **إصلاح الـ 36 حرفاً المعزولاً (`U+FE80..U+FEF1`):** تأكد أن كل الحروف المعزولة في Presentation Forms-B التي يخرجها `arabic_reshaper` موجودة في `cmap` (وإلا اربطها بـ `U+0621..U+064A`).
-- **الفحص الإلزامي بـ `freetype-py`:** تحقّق من وجود `0` محارف مفقودة لجميع الأشكال (منفصل، ابتدائي، وسطي، نهائي)، الهمزات (`أ إ آ ؤ ئ ء`), لام ألف (`لا لأ لإ لآ`), علامات الترقيم (`، ؛ ؟ ٪`), والأرقام والحروف اللاتينية.
-- الخط الافتراضي الموثّق: `assets/fonts/Tajawal-Regular.ttf` (مع إرفاق `assets/fonts/OFL.txt`) أو `arabi_hub_engine/assets/ArabicGameFont.ttf`.
+### أ. فحص الخط ودمجه (`arabic_font_merger_fixed.py` + `freetype-py`)
+- استخدم `cloud_worker/toolkit/arabic_font_merger_fixed.py` (يدعم `.ttf` ويتفادى انهيار `KeyError: 'glyf'` مع خطوط `.otf` CFF) أو `.agents/skills/arabic-game-localization-v4/scripts/arabic_font_merger.py` عند دمج `.ttf`.
+- **إصلاح الـ 36 حرفاً معزولاً (`U+FE80..U+FEF1`):** تأكد من وجود جميع المحارف المعزولة في Presentation Forms-B داخل `cmap` (وربط المفقود منها بـ `U+0621..U+064A`) وقياس الأبعاد والمقاييس (`unitsPerEm`, `hmtx`) تناسبياً.
+- **فحص FreeType الإلزامي:** تحقق من `0` محارف مفقودة عبر `freetype-py` لكل الأشكال (منفصل، ابتدائي، وسطي، نهائي)، الهمزات (`أ إ آ ؤ ئ ء`), لام ألف (`لا لأ لإ لآ`), علامات الترقيم (`، ؛ ؟ ٪`), والأرقام والحروف اللاتينية.
 
-### ب. التشكيل وحماية المتغيرات والتفاف الأسطر (BiDi + Token Safety)
-- استخدم `cloud_worker/toolkit/safe_arabic_shaper_fixed.py` أو `shape_arabic_text` في `arabi_hub_engine/hub_pipeline.py`:
-  1. **حماية غير محدودة للمتغيرات والوسوم:** استبدل جميع `%s`, `%d`, `%.1f`, `{0}`, `{name}`, `~b~`, `~s~`, `~n~`, `<color=...>`, `[BTN]` بحراس PUA (`\u200F` + `chr(0xE000 + idx)` + `\u200F`) قبل `arabic_reshaper` و`get_display(..., base_dir="R")` ثم أعدها كما هي.
-  2. **التفاف الأسطر قبل BiDi:** قسّم النص عند فواصل الأسطر الصريحة (`~n~`, `\r\n`, `\n`), واحسب عرض السطر (`wrap_width`, مثلاً `32–34` لصناديق الواجهة الضيقة) **بعد تجريد وسوم الألوان/التنسيق** (`TAG_STRIP_RE`), والتف على حدود الكلمات (`break_long_words=False`).
-  3. **عزل LRO/PDF لكل سطر (`\u202D...\u202C`):** عند الحاجة لتغليف بصري في محركات لا تدعم RTL أصلياً، غلّف **كل سطر بعد التقسيم والتشكيل** بـ `\u202D + shaped_line + \u202C` حتى لا ينعكس السطر الثاني داخل المربعات الضيقة أو القوائم.
-  4. **قاعدة محارف الطباعة (`printf` Zero-Crash):** لا يُسمح أبداً بتمرير سطر مترجم اختلفت فيه محارف `%s/%d/%f` عن الإنجليزي الأصلي — أصلحه أو ارجع للنص الأصلي تلقائياً لتجنّب كراش اللعبة.
-
----
-
-## 3. وصفات البناء المثبتة حسب المحرك على PS5
-
-### أ. محرك Unity (مثل `PPSA19015`)
-1. **فك فهرس Addressables أولاً:** شغّل `decode_unity_addressables_catalog` (في `arabi_hub_engine/hub_pipeline.py`) على `Media/StreamingAssets/aa/catalog.json` لتحديد حزم النصوص والخطوط الدقيقة فقط.
-2. **تعديل `catalog.json` إلزامي:** عند تعديل أي ملف `.bundle` في Addressables، يجب تعطيل فحص CRC في `catalog.json`:
-   - `"m_UseCrcForCachedBundles": false`
-   - `"m_Crc": 0` (لكل الإدخالات)
-   - وادفع `catalog.json` المعدّل مع حزم `.bundle` عبر `ps5_push_backport`.
-3. **الضغط بـ LZ4 عند الحفظ:** احفظ ملفات `.bundle` بضغط `LZ4` (`env.file.save(packer="lz4")`) وملفات `.assets` بـ `env.file.save()`، ثم تحقّق من إعادة الفتح: `len(UnityPy.load(str(out_file)).objects) > 0`.
-4. **استعادة TypeTree المحذوف (`Stripped TypeTree Recovery`):** إذا فشل `obj.read_typetree()` في `resources.assets`, استخرج `obj.serialized_type.nodes` من كائن `TMP_FontAsset` داخل إحدى حزم Addressables (`.bundle`) ومرّر `nodes` إلى `read_typetree(nodes)` و`save_typetree(tree, nodes)`.
-5. **الخطوط في TextMeshPro:** فعّل `m_IsMultiAtlasTexturesEnabled = 1` على `TMP_FontAsset` أو احقن بايتات الخط داخل كائنات `Font` (`m_FontData`).
-
-### ب. محرك Unreal Engine 4/5 (مثل `PPSA03524` GTA SA)
-1. **استخراج `.locres` والخطوط فقط:** استخرج ملفات `.locres` وجميع مسارات الخطوط (`.ufont`, `.ttf`, `.otf`) من `.pak` عبر `repak` (أو `.ucas`/`.utoc` عبر `retoc`).
-2. **إعادة بناء `.locres` بترميز UTF-16LE:** استخدم `rebuild_locres` في `hub_pipeline.py` (يُجبر `force_utf16=True` لكل سطر يحتوي حروفاً عربية) وتحقق من إعادة قراءته عبر `parse_locres`.
-3. **استبدال جميع خانات الخطوط (All Font Slots):** انسخ ملف الخط العربي+اللاتيني الموثّق مكان **كل** ملفات `.ufont` و`.ttf` في `Engine/Content/EngineFonts/Faces/`, `Engine/Content/Slate/Fonts/`, ومجلدات خطوط اللعبة (`Content/.../Fonts/`) حتى لا تظهر مربعات `□□□` في أي شاشة.
-4. **تغليف باتش خفيف بـ `repak V11`:** ضع فقط الملفات المعدّلة والخطوط داخل مجلد مرحلي بنفس المسارات النسبية، ثم ابنه بصيغة باتش أولوية عليا:
-   ```bash
-   repak pack --version V11 --mount-point "../../../" <stage_dir> pakchunk99-ps5_p.pak
-   repak info pakchunk99-ps5_p.pak
-   repak list pakchunk99-ps5_p.pak
-   ```
-   وادفعه إلى `<GameDir>/Content/Paks/pakchunk99-ps5_p.pak` عبر `ps5_push_backport`.
-5. **حماية القوائم المرسومة (Bitmap-Font UI Keys):** إذا أظهر اختبار الـ Canary أن تبويبات معينة (مثل `Start`, `Options`, `Back`, `Map`) تستخدم خط Bitmap إنجليزياً غير Unicode وتظهر كمربعات بيضاء فارغة عند ترجمتها، أضف مفاتيحها إلى `skip_keys` لتبقى إنجليزية نظيفة بدون مربعات فارغة.
+### ب. التشكيل، حماية المتغيرات، والتفاف الأسطر (`safe_arabic_shaper_fixed.py` / `hub_pipeline.py`)
+- تحقّق أولاً هل المحرك يشكّل العربية وRTL أصلياً (مثل Unreal Slate مع HarfBuzz في بعض الألعاب، أو Godot `TextServer`) أم يحتاج معالجة مسبقة (`arabic_reshaper` + `python-bidi`) — لا تعالج النص مرتين ولا تعكس الحروف عشوائياً، واحفظ `logical_ar` منفصلاً عن `display_ar`.
+- عند الحاجة للمعالجة المسبقة استخدم `cloud_worker/toolkit/safe_arabic_shaper_fixed.py` أو `shape_arabic_text` في `arabi_hub_engine/hub_pipeline.py`:
+  1. **حراس PUA غير محدودة:** حماية `%s`, `%d`, `%.1f`, `{0}`, `{name}`, `{var:plural:...}`, `~b~`, `~s~`, `~n~`, `<color=...>`, `[BTN]` بـ `\u200F + chr(0xE000 + idx) + \u200F` قبل التشكيل و`get_display(..., base_dir="R")`.
+  2. **التفاف الأسطر قبل BiDi:** قسّم على فواصل الأسطر الصريحة (`~n~`, `\r\n`, `\n`), واحسب `wrap_width` (مثل `32–34` لصناديق الواجهة الضيقة) **بعد تجريد الوسوم** (`TAG_STRIP_RE`), والتف على حدود الكلمات (`break_long_words=False`).
+  3. **عزل `\u202D...\u202C` (LRO/PDF) لكل سطر:** غلّف **كل سطر بعد التقسيم والتشكيل** بـ `\u202D + shaped_line + \u202C` عند العرض البصري لمنع انقلاب السطر الثاني في القوائم والمربعات الضيقة.
 
 ---
 
-## 4. بوابة إثبات العرض المبكر — Canary Gate (إلزامية قبل الترجمة الشاملة)
+## المرحلة 3: مسارات المحركات الستة على PS5 (`hub_pipeline.py` + V4)
 
-لا تبدأ الترجمة الكاملة أبداً قبل إثبات العرض على شاشة السوني الحقيقية:
-1. احقن **10–60 سطراً** نموذجياً تغطي: الحروف المتصلة، الهمزات (`أ إ آ ؤ ئ`), لام ألف (`لا لأ لإ لآ`), أرقام + إنجليزي + `%`, التفاف سطر طويل، وحفظ متغيرات `%s`/`{0}`/`~s~`.
-2. أبلغ المستخدم ثم ادفع الملفات المعدّلة فقط:
+1. **Unity (`IL2CPP` / `Mono`):**
+   - فك `Media/StreamingAssets/aa/catalog.json` عبر `decode_unity_addressables_catalog` لتحديد حزم النصوص والخطوط الدقيقة فقط.
+   - ادعم `Unity.Localization` (`m_TableData`), `I2.Loc` (`mSource`/`mTerms`), `TextAsset` (JSON/TXT/CSV), `TextMeshPro`/`UIText`, و`MonoBehaviour` المخصّصة.
+   - **إلزامي:** عطّل فحص CRC في `catalog.json` (`"m_UseCrcForCachedBundles": false` و`"m_Crc": 0`) وادفعه مع الحزم المعدّلة.
+   - **إلزامي:** احفظ حزم `.bundle` بضغط `LZ4` (`env.file.save(packer="lz4")`) و`.assets` بـ `env.file.save()`، وتحقق بإعادة الفتح (`len(UnityPy.load(out).objects) > 0`).
+   - **استعادة TypeTree المحذوف:** إذا فشل `read_typetree()` في `resources.assets`, استخرج `obj.serialized_type.nodes` من `TMP_FontAsset` في حزمة Addressables ومرّرها لـ `read_typetree(nodes)` و`save_typetree(tree, nodes)`.
+   - فعّل `m_IsMultiAtlasTexturesEnabled = 1` على `TMP_FontAsset` أو احقن `m_FontData` في كائنات `Font`.
+
+2. **Unreal Engine 4/5:**
+   - استخرج `.locres` والخطوط من `.pak` عبر `repak` (أو `.ucas`/`.utoc` عبر `retoc`).
+   - أعد بناء `.locres` v1/v2/v3 عبر `rebuild_locres` في `hub_pipeline.py` (بترميز `UTF-16LE` إجباري للعربية) وتحقق منه عبر `parse_locres`.
+   - استبدل **كل** خانات الخطوط (`.ufont`/`.ttf`/`.otf` في `Engine/Content/EngineFonts/Faces/`, `Engine/Content/Slate/Fonts/`, ومجلدات خطوط اللعبة).
+   - غلّف الباتش الخفيف باسم `pakchunk99-ps5_p.pak` عبر:
+     ```bash
+     repak pack --version V11 --mount-point "../../../" <stage_dir> pakchunk99-ps5_p.pak
+     repak info pakchunk99-ps5_p.pak && repak list pakchunk99-ps5_p.pak
+     ```
+     (أو `retoc` لـ IoStore)، وادفعه إلى `<GameDir>/Content/Paks/pakchunk99-ps5_p.pak`.
+   - أبقِ مفاتيح Bitmap الإنجليزية غير الـ Unicode (`skip_keys` في `render_config.json`) كما هي إذا ظهرت كمربعات بيضاء في الاختبار.
+
+3. **FromSoftware (`.fmg`):** استخدم `parse_fmg` و`rebuild_fmg` (v1/v2 UTF-16LE/BE) في `hub_pipeline.py`.
+4. **Capcom RE Engine (`.msg.*`):** استخدم `extract_re_msg` وترميز `GMSG` XOR UTF-16LE.
+5. **Direct / Godot / Ren'Py / RPG Maker / Indie:** `JSON`, `XML`, `CSV`, `TSV`, `PO/POT`, `INI`, `SRT/VTT`, `TXT`, `.rpy`.
+6. **المحركات الخاصة أو النادرة:** اكتب `custom_plugin.py` (`extract(raw_bytes)` و`rebuild(raw_bytes, translations, cfg)`) أو `custom_fix.py` (`transform_text(ar_text, orig_en, key, cfg)`).
+
+---
+
+## المرحلة 4: بوابة إثبات العرض المبكر — Canary Gate (10–60 سطراً قبل الترجمة الشاملة)
+
+1. احقن **10–60 سطراً** نموذجياً يختبر: الحروف المتصلة، الهمزات (`أ إ آ ؤ ئ`), لام ألف (`لا لأ لإ لآ`), العربية + اللاتينية + الأرقام + `%`, التفاف السطور الطويلة، `SmartFormat`, والوسوم والمتغيرات (`%s`, `{0}`, `~s~`).
+2. أبلغ المستخدم وادفع الملفات المعدّلة فقط إلى PS5:
    ```bash
    ps5_notify "🧪 اختبار العرض جاهز — اشبك السوني 30 ثانية لدفعه إلى backports"
    ps5_push_backport <TITLE_ID> <local_patched_file> <relative_path_inside_game>
    ps5_notify "🚀 تم تثبيت الاختبار على السوني — افصل النت وأعد تشغيل اللعبة وصوّر لي الشاشة"
    ```
-3. افحص صورة التلفزيون (`workspace/screenshots/*.png`):
-   - تأكد من عدم وجود `□□□`، تقطّع، عكس كلمات، انقلاب السطر الثاني، خروج عن المربع، أو اختفاء تبويبات Bitmap.
-   - اضبط `render_config.json` (`reshape`, `bidi`, `use_lro`, `wrap_width`, `skip_keys`) أو `scale_factor` للخط وأعد اختبار الـ Canary عند الحاجة حتى يصبح العرض 100%.
+3. افحص صورة الشاشة (`workspace/screenshots/*.png`) — أو عالجها عبر تعديل `render_config.json` (`reshape`, `bidi`, `use_lro`, `wrap_width`, `skip_keys`) ومعامل تحجيم الخط. إذا فشل التصيير بعد **محاولتين مختلفتين** في وضع تعدد النماذج، أوقف وصعّد للمخطّط حسب `multi-ai-orchestration.md`.
 
 ---
 
-## 5. الترجمة الشاملة، Auto-QA، والدفع النهائي
+## المرحلة 5: التعريب الشامل (نصوص + صور)، Auto-QA، والدفع النهائي
 
-1. **استخراج المخزون الكامل:** احفظ `master_en_map.json` / `extracted/master_inventory.json` وبنِ `glossary.json`.
-2. **الترجمة:**
-   - إذا طلب المستخدم الترجمة عبر تطبيق Gemini: قسّم النصوص إلى دفعات JSON نظيفة وأرسلها عبر `ps5_send_file` مع التعليمات الصارمة، ثم استقبل الملفات من `workspace/exchange/`.
-   - أو ترجم مباشرة بدفعات سياقية متصلة بالفصحى الطبيعية مع توحيد مصطلحات القوائم والأزرار.
-3. **بوابة التدقيق الصارم (Zero-Crash Auto-QA):**
-   - فحص `coverage_validator.py` + `qa_repair_and_validate`: 0 مفاتيح مفقودة، 0 قيم عربية فارغة، فك كيانات HTML (`&quot;`), إصلاح `[X0]`, ومطابقة 100% لمحارف `printf` والوسوم.
-   - فحص `freetype-py` (0 محارف مفقودة) وإعادة فتح الحزم الناتجة (`UnityPy.load` / `parse_locres` / `repak info` + `repak list`).
-4. **الدفع النهائي والتوثيق:**
+1. **التعريب الكامل (100% من النطاق):**
+   - احفظ المخزون الكامل (`master_en_map.json` / `extracted/master_inventory.json`) ومعجم المصطلحات (`glossary.json` / `glossary.csv`).
+   - ترجم كل القوائم والحوارات والنهايات والتعليمات برسائل فصحى طبيعية وسليمة، أو صدّر أجزاء JSON عبر `ps5_send_file` مع `GEMINI_MASTER_PROMPT` إذا اختار المستخدم الترجمة عبر تطبيق Gemini ثم اقرأ النتيجة من `workspace/exchange/`.
+   - **تعريب الصور واللافتات (`Texture2D` / `Pillow`):** في الوضع الاحترافي (أو عند وجود نصوص رسومية قابلة للتعديل)، عدّل اللافتات والقوائم المرسومة عبر `Pillow` وافحصها بصرياً بـ `read_file` قبل الحقن.
+2. **بوابة الجودة المانعة للكراش (Zero-Crash Auto-QA):**
+   - شغّل `coverage_validator.py` + `qa_repair_and_validate`: 0 مفاتيح مفقودة، 0 نصوص إنجليزية متروكة في خانات عربية، فك كيانات HTML (`&quot;`), إصلاح `[X0]`, ومطابقة 100% لمحارف `printf` والوسوم (مع إرجاع أي سطر مخالف للأصلي تلقائياً).
+   - فحص `freetype-py` (`0` محارف مفقودة) وإعادة فتح الحزم الناتجة للتحقق من سلامتها.
+3. **الدفع النهائي، الحزمة القابلة للعكس، والتقرير ذو الأبعاد الأربعة:**
    ```bash
    ps5_notify "🎉 اكتمل التعريب النهائي — اشبك السوني دقيقة للدفع النهائي"
    ps5_push_backport <TITLE_ID> <local_patched_file> <relative_path_inside_game>
    ```
-   - احفظ `progress.md`, `glossary.json`, `backups/original_hashes.json`, و`README_AR.txt` (مع ذكر حقوق `V7dt / axxx503` وإرفاق `OFL.txt` عند استخدام خط `Tajawal`).
+   - أنشئ في `workspace/<TITLE_ID>_arabic/package/` ملفات النسخة النهائية القابلة للعكس والتوثيق: `manifest.json` (`SHA-256` للأصل والباتش)، `README_AR.txt` (بذكر حقوق `V7dt / axxx503` وتعليمات التثبيت/الحذف من `backports`)، و`OFL.txt` عند استخدام `Tajawal`.
+   - قدّم التقرير النهائي الصادق مفصولاً على 4 محاور (`Translation Coverage`, `Editorial Review`, `Runtime Verification`, `Package/Backport Readiness`) مع الالتزام التام بعدم ادعاء أي فحص لم يتم فعلياً.
