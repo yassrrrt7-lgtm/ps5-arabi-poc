@@ -3,7 +3,15 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="PS5 Studio">
+<meta name="theme-color" content="#090C12">
 <title>Antigravity — PS5 Arabi Studio</title>
+<link rel="manifest" href="/manifest.json">
+<link rel="icon" type="image/svg+xml" href="/icon.svg">
+<link rel="apple-touch-icon" href="/icon.svg">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans+Arabic:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
@@ -37,42 +45,43 @@
 
   /* Fixed Top Header */
   .topbar {
-    display: flex; align-items: center; justify-content: space-between; gap: 10px;
-    padding: calc(10px + var(--safe-t)) 14px 10px;
+    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    padding: calc(10px + var(--safe-t)) 12px 10px;
     background: rgba(17,22,34,0.95); backdrop-filter: blur(14px); -webkit-backdrop-filter: blur(14px);
     border-bottom: 1px solid var(--border); flex-shrink: 0; z-index: 20;
   }
-  .brand { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .brand { display: flex; align-items: center; gap: 8px; min-width: 0; }
   .logo-box {
-    width: 34px; height: 34px; border-radius: 10px; background: #0E131F;
+    width: 32px; height: 32px; border-radius: 10px; background: #0E131F;
     border: 1px solid var(--border); display: grid; place-items: center; flex-shrink: 0;
     box-shadow: 0 0 18px rgba(66,133,244,0.22);
   }
   .brand-text { display: flex; flex-direction: column; min-width: 0; }
-  .brand-title { font-weight: 700; font-size: 14.5px; letter-spacing: -0.2px; display: flex; align-items: center; gap: 6px; }
+  .brand-title { font-weight: 700; font-size: 14px; letter-spacing: -0.2px; display: flex; align-items: center; gap: 5px; white-space: nowrap; }
   .brand-badge {
-    font-size: 10px; font-weight: 600; padding: 1px 6px; border-radius: 999px;
+    font-size: 9.5px; font-weight: 700; padding: 1px 6px; border-radius: 999px;
     background: var(--prism); color: #fff;
   }
   .ps5-pill {
-    display: inline-flex; align-items: center; gap: 5px; font-size: 11px; color: var(--muted);
+    display: inline-flex; align-items: center; gap: 5px; font-size: 10.5px; color: var(--muted);
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--amber); flex-shrink: 0; }
   .dot.online { background: var(--green); box-shadow: 0 0 8px var(--green); }
-  .top-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+  .top-actions { display: flex; align-items: center; gap: 5px; flex-shrink: 0; }
   .icon-btn {
     background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
-    border-radius: 10px; padding: 7px 10px; font-size: 12px; font-weight: 600;
-    cursor: pointer; display: inline-flex; align-items: center; gap: 5px; font-family: inherit;
+    border-radius: 10px; padding: 7px 9px; font-size: 12px; font-weight: 600;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 4px; font-family: inherit;
     transition: all 0.15s ease;
   }
-  .icon-btn:active { transform: scale(0.96); }
+  .icon-btn:active { transform: scale(0.95); }
+  .icon-btn:disabled { opacity: 0.55; cursor: not-allowed; }
   .icon-btn.primary { background: rgba(110,168,254,0.14); border-color: var(--border-hi); color: var(--accent); }
 
   /* Live Status Strip */
   .status-strip {
-    display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
     padding: 6px 14px; background: #0D111B; border-bottom: 1px solid var(--border);
     font-size: 11.5px; color: var(--muted); flex-shrink: 0; overflow-x: auto; scrollbar-width: none;
   }
@@ -81,6 +90,7 @@
     display: none; align-items: center; gap: 4px;
     background: rgba(251,191,36,0.14); border: 1px solid rgba(251,191,36,0.4);
     color: #FDE68A; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700;
+    white-space: nowrap;
   }
   .space-warn.show { display: inline-flex; }
   .ws-banner {
@@ -111,16 +121,19 @@
   /* Chat Timeline */
   .timeline {
     flex: 1; min-height: 0; overflow-y: auto; -webkit-overflow-scrolling: touch;
-    padding: 14px 14px 24px; display: flex; flex-direction: column; gap: 12px;
+    padding: 14px 14px 28px; display: flex; flex-direction: column; gap: 12px;
   }
   .scroll-down-btn {
-    position: absolute; left: 16px; bottom: calc(146px + var(--safe-b)); z-index: 18;
-    display: none; align-items: center; gap: 6px; padding: 7px 12px; border-radius: 999px;
-    background: rgba(23,30,46,0.94); border: 1px solid var(--border-hi); color: var(--accent);
+    position: absolute; left: 16px; bottom: calc(148px + var(--safe-b)); z-index: 18;
+    opacity: 0; pointer-events: none; transform: translateY(8px);
+    display: inline-flex; align-items: center; gap: 6px; padding: 8px 13px; border-radius: 999px;
+    background: rgba(23,30,46,0.94); backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px);
+    border: 1px solid var(--border-hi); color: var(--accent);
     font-size: 12px; font-weight: 700; cursor: pointer; font-family: inherit;
-    box-shadow: 0 6px 18px rgba(0,0,0,0.45);
+    box-shadow: 0 8px 22px rgba(0,0,0,0.5); transition: opacity 0.18s ease, transform 0.18s ease;
   }
-  .scroll-down-btn.show { display: inline-flex; }
+  .scroll-down-btn.show { opacity: 1; pointer-events: auto; transform: translateY(0); }
+  .scroll-down-btn:active { transform: scale(0.95); }
 
   /* Welcome / 4-Step Onboarding Card */
   .hero-card {
@@ -165,6 +178,62 @@
     border-radius: 4px 16px 16px 16px; padding: 13px 16px; font-size: 14px;
     line-height: 1.75; overflow-wrap: anywhere; word-break: break-word; max-width: 100%; min-width: 0;
   }
+  .msg.assistant .bubble.empty { display: none; }
+
+  /* Collapsible Execution Steps Box (Gemini Style) */
+  .steps-box {
+    background: rgba(17,22,34,0.85); border: 1px solid var(--border);
+    border-radius: 12px; overflow: hidden; max-width: 100%; display: none;
+  }
+  .steps-box.visible { display: block; }
+  .steps-box.running { border-color: rgba(110,168,254,0.34); background: rgba(110,168,254,0.06); }
+  .steps-head {
+    width: 100%; background: transparent; border: none; color: #CBD5E1;
+    padding: 8px 12px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    font-size: 12px; font-weight: 600; font-family: inherit; cursor: pointer; text-align: right;
+  }
+  .steps-head-left { display: inline-flex; align-items: center; gap: 8px; min-width: 0; overflow: hidden; }
+  .steps-summary { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .steps-chevron {
+    font-size: 12px; color: var(--muted); transition: transform 0.18s ease; flex-shrink: 0;
+  }
+  .steps-box.open .steps-chevron { transform: rotate(180deg); }
+  .steps-body {
+    display: none; border-top: 1px solid var(--border); padding: 8px 12px;
+    max-height: 220px; overflow-y: auto; font-size: 11.5px; color: var(--muted);
+    background: rgba(9,12,18,0.55);
+  }
+  .steps-box.open .steps-body { display: flex; flex-direction: column; gap: 5px; }
+  .step-item {
+    display: flex; align-items: flex-start; justify-content: space-between; gap: 8px;
+    line-height: 1.45; border-bottom: 1px dashed rgba(255,255,255,0.05); padding-bottom: 4px;
+  }
+  .step-item:last-child { border-bottom: none; padding-bottom: 0; }
+  .step-label { color: #CBD5E1; overflow-wrap: anywhere; }
+  .step-ts { font-family: 'JetBrains Mono', monospace; font-size: 10px; color: #64748B; flex-shrink: 0; }
+
+  .activity-dot {
+    width: 8px; height: 8px; border-radius: 50%; background: var(--accent);
+    box-shadow: 0 0 8px var(--accent); animation: wsPulse 1.1s ease-in-out infinite; flex-shrink: 0;
+    display: none;
+  }
+  .steps-box.running .activity-dot { display: inline-block; }
+
+  /* Assistant Action Bar (Copy Reply) */
+  .msg-actions {
+    display: none; align-items: center; gap: 6px; padding: 0 2px;
+  }
+  .msg-actions.visible { display: flex; }
+  .msg-action-btn {
+    background: transparent; color: var(--muted); border: 1px solid var(--border);
+    border-radius: 8px; padding: 4px 10px; font-size: 11.5px; font-weight: 600;
+    cursor: pointer; font-family: inherit; display: inline-flex; align-items: center; gap: 5px;
+    transition: all 0.15s ease;
+  }
+  .msg-action-btn:hover, .msg-action-btn:active {
+    background: var(--surface-2); color: var(--text); border-color: var(--border-hi);
+  }
+
   .md-body > *:first-child { margin-top: 0 !important; }
   .md-body > *:last-child { margin-bottom: 0 !important; }
   .md-body h1, .md-body h2, .md-body h3, .md-body h4 {
@@ -224,16 +293,6 @@
     border-radius: 8px; padding: 5px 12px; font-size: 12px; font-weight: 700;
     cursor: pointer; font-family: inherit;
   }
-  .activity-bar {
-    align-self: flex-end; display: inline-flex; align-items: center; gap: 8px;
-    background: rgba(110,168,254,0.10); border: 1px solid rgba(110,168,254,0.28);
-    color: #BFDBFE; padding: 6px 12px; border-radius: 12px; font-size: 12px; font-weight: 600;
-    margin-top: -4px; max-width: 100%; overflow-wrap: anywhere; animation: fadeIn 0.16s ease;
-  }
-  .activity-dot {
-    width: 8px; height: 8px; border-radius: 50%; background: var(--accent);
-    box-shadow: 0 0 8px var(--accent); animation: wsPulse 1.1s ease-in-out infinite; flex-shrink: 0;
-  }
   .img-chip {
     display: inline-flex; align-items: center; gap: 6px; font-size: 11.5px;
     background: rgba(155,114,203,0.16); border: 1px solid rgba(155,114,203,0.35);
@@ -267,7 +326,8 @@
   .attach-preview.show { display: flex; }
   .composer-box textarea {
     width: 100%; background: transparent; border: none; color: var(--text); outline: none;
-    resize: none; font-family: inherit; font-size: 16px; line-height: 1.45; max-height: 120px; min-height: 36px;
+    resize: none; font-family: inherit; font-size: 16px; line-height: 1.45;
+    min-height: 36px; max-height: 124px; overflow-y: hidden;
   }
   .composer-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
   .left-tools { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
@@ -283,11 +343,11 @@
   .send-btn {
     border: none; border-radius: 11px; padding: 8px 16px; font-weight: 700; font-size: 13.5px;
     background: var(--prism); color: #fff; cursor: pointer; font-family: inherit;
-    display: inline-flex; align-items: center; gap: 6px;
+    display: inline-flex; align-items: center; gap: 6px; flex-shrink: 0;
   }
   .send-btn.stop { background: #DC2626; }
 
-  /* Slide-Over Drawer */
+  /* Drawers (Files Left + Conversations Right) */
   .drawer-backdrop {
     position: fixed; inset: 0; background: rgba(0,0,0,0.62); z-index: 40; display: none;
   }
@@ -299,14 +359,42 @@
     display: flex; flex-direction: column; padding: calc(16px + var(--safe-t)) 16px calc(16px + var(--safe-b));
   }
   .drawer.open { transform: translateX(0); }
-  .drawer-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+  .drawer.right {
+    left: auto; right: 0; border-right: none; border-left: 1px solid var(--border);
+    transform: translateX(100%);
+  }
+  .drawer.right.open { transform: translateX(0); }
+  .drawer-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; gap: 8px; }
   .drawer-head h3 { margin: 0; font-size: 15px; }
-  .file-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+  .file-list, .conv-list { flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
   .file-row {
     background: var(--bg); border: 1px solid var(--border); border-radius: 10px;
     padding: 9px 11px; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px;
   }
   .file-row a { color: var(--accent); text-decoration: none; font-weight: 600; flex-shrink: 0; }
+
+  .conv-item {
+    background: var(--bg); border: 1px solid var(--border); border-radius: 12px;
+    padding: 10px 11px; display: flex; align-items: center; justify-content: space-between; gap: 8px;
+    cursor: pointer; transition: border-color 0.15s, background 0.15s;
+  }
+  .conv-item.active {
+    background: rgba(110,168,254,0.12); border-color: var(--border-hi);
+  }
+  .conv-meta { min-width: 0; flex: 1; }
+  .conv-title {
+    font-size: 13px; font-weight: 600; color: var(--text);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .conv-sub { font-size: 11px; color: var(--muted); margin-top: 2px; }
+  .conv-del-btn {
+    background: transparent; border: 1px solid transparent; color: var(--muted);
+    border-radius: 8px; padding: 5px 7px; font-size: 13px; cursor: pointer; flex-shrink: 0;
+  }
+  .conv-del-btn:hover, .conv-del-btn:active {
+    background: rgba(248,113,113,0.14); border-color: rgba(248,113,113,0.35); color: #FCA5A5;
+  }
+
   .spinner {
     width: 14px; height: 14px; border: 2px solid rgba(255,255,255,0.25);
     border-top-color: #fff; border-radius: 50%; animation: spin 0.7s linear infinite; display: inline-block;
@@ -319,8 +407,9 @@
   <!-- Top Bar -->
   <header class="topbar">
     <div class="brand">
+      <button class="icon-btn" onclick="openConvDrawer()" title="قائمة المحادثات">☰</button>
       <div class="logo-box" aria-hidden="true">
-        <svg width="22" height="22" viewBox="0 0 24 24" fill="none">
+        <svg width="20" height="20" viewBox="0 0 24 24" fill="none">
           <defs>
             <linearGradient id="agPrism" x1="0" y1="0" x2="24" y2="24" gradientUnits="userSpaceOnUse">
               <stop offset="0%" stop-color="#4285F4"/>
@@ -333,14 +422,15 @@
         </svg>
       </div>
       <div class="brand-text">
-        <div class="brand-title">Antigravity <span class="brand-badge">PS5 Studio v2.2</span></div>
+        <div class="brand-title">Antigravity <span class="brand-badge">v2.2 Pro</span></div>
         <div class="ps5-pill"><span id="ps5Dot" class="dot"></span><span id="ps5Label">بانتظار اتصال السوني...</span></div>
       </div>
     </div>
     <div class="top-actions">
-      <button class="icon-btn" onclick="openDrawer()">📁 الملفات</button>
-      <button class="icon-btn primary" onclick="saveToGithub()">☁️ حفظ</button>
-      <button class="icon-btn" onclick="resetSession()" title="محادثة جديدة">✨</button>
+      <button class="icon-btn" id="cleanupBtn" onclick="cleanupCache(this)" title="تنظيف الكاش المؤقت">🧹</button>
+      <button class="icon-btn" onclick="openDrawer()" title="تبادل الملفات">📁</button>
+      <button class="icon-btn primary" onclick="saveToGithub()" title="حفظ في GitHub">☁️ حفظ</button>
+      <button class="icon-btn" onclick="createNewConversation()" title="محادثة جديدة">✨</button>
     </div>
   </header>
 
@@ -348,6 +438,7 @@
   <div class="status-strip">
     <span class="strip-item">🌐 نفق السوني: <code id="tunnelCode" class="tunnel-code" onclick="copyTunnel()">جاري التشغيل...</code></span>
     <span class="strip-item" id="cacheStat">📦 كاش: 0 MB</span>
+    <span class="strip-item" id="freeGbStat">💾 حر: -- GB</span>
     <span class="strip-item" id="tgStat">🤖 تليجرام: جاري الفحص</span>
     <span class="space-warn" id="spaceWarn">⚠️ مساحة حرة منخفضة</span>
   </div>
@@ -409,7 +500,7 @@
     </section>
   </main>
 
-  <button id="scrollDownBtn" class="scroll-down-btn" onclick="smartScrollBottom(true)">⬇️ الانتقال للأسفل</button>
+  <button id="scrollDownBtn" class="scroll-down-btn" onclick="smartScrollBottom(true)">⬇️ لآخر رسالة</button>
 
   <!-- Fixed Bottom Composer -->
   <footer class="composer-wrap">
@@ -453,14 +544,25 @@
   </footer>
 </div>
 
-<!-- File Exchange Drawer -->
+<!-- Conversations Sidebar (Right Drawer in RTL) -->
+<div class="drawer-backdrop" id="convDrawerBg" onclick="closeConvDrawer()"></div>
+<aside class="drawer right" id="convDrawer">
+  <div class="drawer-head">
+    <h3>💬 المحادثات <span id="convCountBadge" style="font-size:11px;color:var(--muted)">(0/15)</span></h3>
+    <button class="icon-btn" onclick="closeConvDrawer()">✕</button>
+  </div>
+  <button class="cta-btn" style="flex:0 0 auto;min-width:0;padding:10px 14px;" onclick="createNewConversation()">✨ محادثة جديدة</button>
+  <div class="conv-list" id="convList"></div>
+</aside>
+
+<!-- File Exchange Drawer (Left Drawer) -->
 <div class="drawer-backdrop" id="drawerBg" onclick="closeDrawer()"></div>
 <aside class="drawer" id="drawer">
   <div class="drawer-head">
     <h3>📁 تبادل الملفات (Gemini ↔ Antigravity)</h3>
     <button class="icon-btn" onclick="closeDrawer()">✕</button>
   </div>
-  <label class="cta-btn sec" style="text-align:center;display:block;margin-bottom:8px;">
+  <label class="cta-btn sec" style="text-align:center;display:block;margin-bottom:8px;flex:0 0 auto;">
     ⬆️ رفع ملف مترجم من Gemini أو خط .ttf
     <input type="file" hidden onchange="handleFileUpload(this)">
   </label>
@@ -480,13 +582,18 @@ let currentAssistantBubble = null;
 let currentTunnel = '';
 let activeWS = null;
 let wsReconnectTimer = null;
+let wsPingTimer = null;
 let wsRetryCount = 0;
 let currentBootId = '';
+let activeConvId = '';
+let conversationsCache = [];
 let lastSeenSeq = 0;
 const seenSeqs = new Set();
 const msgNodesByKey = new Map();
 const userMsgsById = new Map();
 const assistantBubblesById = new Map();
+const assistantBoxesById = new Map();
+const stepsStateById = new Map();
 const filterErrorsShownById = new Set();
 const promptsByMsgId = new Map();
 
@@ -494,7 +601,6 @@ let activityTimer = null;
 let activeMsgId = '';
 let activeRunStartedAt = 0;
 let activeActivityLabel = '⏳ جاري التفكير...';
-let activeActivityEl = null;
 let stopPending = false;
 let startingRun = false;
 let lastSubmission = null;
@@ -503,20 +609,33 @@ function isNearBottom() {
   return (timeline.scrollHeight - timeline.scrollTop - timeline.clientHeight) < 120;
 }
 
+function updateScrollDownVisibility() {
+  if (!scrollDownBtn) return;
+  const scrolledUp = !isNearBottom() && (timeline.scrollHeight - timeline.clientHeight > 60);
+  scrollDownBtn.classList.toggle('show', scrolledUp);
+}
+
 function smartScrollBottom(force = false) {
   if (force || isNearBottom()) {
     timeline.scrollTop = timeline.scrollHeight;
     if (scrollDownBtn) scrollDownBtn.classList.remove('show');
-  } else if (scrollDownBtn) {
-    scrollDownBtn.classList.add('show');
+  } else {
+    updateScrollDownVisibility();
   }
 }
 
-timeline.addEventListener('scroll', () => {
-  if (isNearBottom() && scrollDownBtn) {
-    scrollDownBtn.classList.remove('show');
-  }
-});
+timeline.addEventListener('scroll', updateScrollDownVisibility);
+
+function autoResizeComposer() {
+  if (!promptInput) return;
+  promptInput.style.height = 'auto';
+  const maxH = 124; // ~5 lines at 16px * 1.45
+  const nextH = Math.min(promptInput.scrollHeight, maxH);
+  promptInput.style.height = Math.max(36, nextH) + 'px';
+  promptInput.style.overflowY = promptInput.scrollHeight > maxH ? 'auto' : 'hidden';
+}
+
+promptInput.addEventListener('input', autoResizeComposer);
 
 function escapeHtml(s) {
   return (s || '')
@@ -526,13 +645,44 @@ function escapeHtml(s) {
     .replace(/"/g, '&quot;');
 }
 
+function copyTextSafe(text) {
+  if (navigator.clipboard && navigator.clipboard.writeText) {
+    return navigator.clipboard.writeText(text).catch(() => fallbackCopy(text));
+  }
+  return Promise.resolve(fallbackCopy(text));
+}
+
+function fallbackCopy(text) {
+  const ta = document.createElement('textarea');
+  ta.value = text;
+  ta.style.position = 'fixed';
+  ta.style.opacity = '0';
+  document.body.appendChild(ta);
+  ta.focus();
+  ta.select();
+  try { document.execCommand('copy'); } catch (_) {}
+  ta.remove();
+}
+
 function copyCodeBlock(btn) {
   const pre = btn.closest('.md-code-wrap')?.querySelector('pre');
   if (!pre) return;
-  navigator.clipboard?.writeText(pre.textContent || '');
+  copyTextSafe(pre.textContent || '');
   const old = btn.textContent;
   btn.textContent = 'تم النسخ ✓';
   setTimeout(() => { btn.textContent = old; }, 1400);
+}
+
+function copyAssistantReply(btn) {
+  const wrap = btn.closest('.msg.assistant');
+  const bubble = wrap?.querySelector('.bubble');
+  if (!bubble) return;
+  const text = bubble.dataset.rawMd || bubble.innerText || '';
+  if (!text) return;
+  copyTextSafe(text);
+  const old = btn.textContent;
+  btn.textContent = '✓ تم النسخ';
+  setTimeout(() => { btn.textContent = old; }, 1500);
 }
 
 function stripRawJson(text) {
@@ -768,9 +918,183 @@ function buildErrorPillContent(pill, text, msgId = '', showRetry = true) {
   }
 }
 
+function getOrCreateStepsState(msgId) {
+  if (!msgId) return null;
+  let st = stepsStateById.get(msgId);
+  if (!st) {
+    st = { steps: [], startedAt: 0, durationSec: 0, running: false, activity: '⏳ جاري التفكير...' };
+    stepsStateById.set(msgId, st);
+  }
+  return st;
+}
+
+function ensureAssistantBox(msgId) {
+  const key = msgId ? `assistant:${msgId}` : '';
+  if (key && msgNodesByKey.has(key)) {
+    return msgNodesByKey.get(key);
+  }
+  const wrap = document.createElement('div');
+  wrap.className = 'msg assistant';
+  if (msgId) wrap.dataset.msgId = msgId;
+  if (key) {
+    wrap.dataset.nodeKey = key;
+    msgNodesByKey.set(key, wrap);
+  }
+
+  const stepsBox = document.createElement('div');
+  stepsBox.className = 'steps-box';
+  stepsBox.innerHTML =
+    '<button type="button" class="steps-head">' +
+      '<span class="steps-head-left"><span class="activity-dot"></span><span class="steps-summary">⚙️ خطوات التنفيذ</span></span>' +
+      '<span class="steps-chevron">▾</span>' +
+    '</button>' +
+    '<div class="steps-body"></div>';
+  stepsBox.querySelector('.steps-head').onclick = () => {
+    stepsBox.classList.toggle('open');
+  };
+
+  const b = document.createElement('div');
+  b.className = 'bubble md-body empty';
+  b.dataset.rawMd = '';
+
+  const actions = document.createElement('div');
+  actions.className = 'msg-actions';
+  actions.innerHTML = '<button type="button" class="msg-action-btn" onclick="copyAssistantReply(this)">📋 نسخ الرد</button>';
+
+  wrap.appendChild(stepsBox);
+  wrap.appendChild(b);
+  wrap.appendChild(actions);
+
+  const anchorUser = msgId ? userMsgsById.get(msgId) : null;
+  if (anchorUser && anchorUser.parentNode === timeline) {
+    anchorUser.insertAdjacentElement('afterend', wrap);
+  } else {
+    timeline.appendChild(wrap);
+  }
+
+  if (msgId) {
+    assistantBubblesById.set(msgId, b);
+    assistantBoxesById.set(msgId, wrap);
+  }
+  currentAssistantBubble = b;
+  return wrap;
+}
+
+function renderStepsBox(msgId) {
+  if (!msgId) return;
+  const st = stepsStateById.get(msgId);
+  if (!st) return;
+  const hasSteps = st.steps.length > 0;
+  const hasDuration = st.durationSec > 0;
+  if (!st.running && !hasSteps && !hasDuration) return;
+
+  const wrap = ensureAssistantBox(msgId);
+  const stepsBox = wrap.querySelector('.steps-box');
+  const summaryEl = stepsBox?.querySelector('.steps-summary');
+  const bodyEl = stepsBox?.querySelector('.steps-body');
+  if (!stepsBox || !summaryEl || !bodyEl) return;
+
+  stepsBox.classList.add('visible');
+  stepsBox.classList.toggle('running', !!st.running);
+
+  const elapsed = st.running && st.startedAt
+    ? Math.max(0, Math.floor(Date.now() / 1000 - st.startedAt))
+    : Math.max(0, Math.floor(st.durationSec || 0));
+  const count = st.steps.length;
+
+  if (st.running) {
+    const label = st.activity || '⏳ جاري التفكير...';
+    summaryEl.textContent = count > 0
+      ? `${label} (${elapsed}ث) • ${count} خطوات`
+      : `${label} (${elapsed}ث)`;
+  } else {
+    if (count > 0) {
+      summaryEl.textContent = `⚙️ نفّذ ${count} خطوات خلال ${elapsed}ث`;
+    } else {
+      summaryEl.textContent = `⚙️ اكتمل خلال ${elapsed}ث`;
+    }
+  }
+
+  const renderedCount = Number(bodyEl.dataset.count || '0');
+  if (renderedCount !== count) {
+    bodyEl.innerHTML = '';
+    if (!count) {
+      const empty = document.createElement('div');
+      empty.className = 'step-item';
+      empty.innerHTML = '<span class="step-label">⏳ جاري التحضير والتفكير...</span>';
+      bodyEl.appendChild(empty);
+    } else {
+      for (const s of st.steps) {
+        const row = document.createElement('div');
+        row.className = 'step-item';
+        const lbl = document.createElement('span');
+        lbl.className = 'step-label';
+        lbl.textContent = s.label || '';
+        const ts = document.createElement('span');
+        ts.className = 'step-ts';
+        ts.textContent = s.ts || '';
+        row.appendChild(lbl);
+        row.appendChild(ts);
+        bodyEl.appendChild(row);
+      }
+    }
+    bodyEl.dataset.count = String(count);
+    if (st.running && stepsBox.classList.contains('open')) {
+      bodyEl.scrollTop = bodyEl.scrollHeight;
+    }
+  }
+}
+
 function addMsg(role, text, extra = {}) {
   const msgId = extra.msgId || '';
   const key = getMsgKey(role, extra);
+
+  if (role === 'assistant') {
+    const st = msgId ? getOrCreateStepsState(msgId) : null;
+    if (st) {
+      if (Array.isArray(extra.steps) && extra.steps.length >= st.steps.length) {
+        st.steps = extra.steps;
+      }
+      if (typeof extra.durationSec === 'number') {
+        st.durationSec = extra.durationSec;
+      }
+      if (typeof extra.running === 'boolean') {
+        st.running = extra.running;
+      }
+    }
+    const cleanCheck = stripRawJson(text || '');
+    const hasMeta = st && (st.running || st.steps.length > 0 || st.durationSec > 0);
+    if (!cleanCheck && !hasMeta) {
+      return null;
+    }
+    const wrap = msgId ? ensureAssistantBox(msgId) : (() => {
+      const w = document.createElement('div');
+      w.className = 'msg assistant';
+      w.innerHTML = '<div class="steps-box"></div><div class="bubble md-body empty"></div><div class="msg-actions"><button type="button" class="msg-action-btn" onclick="copyAssistantReply(this)">📋 نسخ الرد</button></div>';
+      timeline.appendChild(w);
+      return w;
+    })();
+    const b = wrap.querySelector('.bubble');
+    const actions = wrap.querySelector('.msg-actions');
+    const nextRaw = text || '';
+    if (b) {
+      if (cleanCheck) {
+        b.classList.remove('empty');
+        if (b.dataset.rawMd !== nextRaw) {
+          b.dataset.rawMd = nextRaw;
+          b.innerHTML = renderMarkdown(nextRaw);
+        }
+        if (actions) actions.classList.add('visible');
+      } else {
+        b.classList.add('empty');
+        if (actions) actions.classList.remove('visible');
+      }
+      currentAssistantBubble = b;
+    }
+    if (msgId) renderStepsBox(msgId);
+    smartScrollBottom(!!extra.forceScroll);
+    return wrap;
+  }
 
   if (key && msgNodesByKey.has(key)) {
     const existingWrap = msgNodesByKey.get(key);
@@ -779,17 +1103,6 @@ function addMsg(role, text, extra = {}) {
         prompt: text || '',
         screenshot_path: extra.screenshot || '',
       });
-      return existingWrap;
-    }
-    if (role === 'assistant') {
-      const b = existingWrap.querySelector('.bubble');
-      const nextRaw = text || '';
-      if (b && b.dataset.rawMd !== nextRaw) {
-        b.dataset.rawMd = nextRaw;
-        b.innerHTML = renderMarkdown(nextRaw);
-        currentAssistantBubble = b;
-        smartScrollBottom(false);
-      }
       return existingWrap;
     }
     if (role === 'error') {
@@ -801,10 +1114,6 @@ function addMsg(role, text, extra = {}) {
       return existingWrap;
     }
     return existingWrap;
-  }
-
-  if (role === 'assistant' && !stripRawJson(text || '')) {
-    return null;
   }
 
   const wrap = document.createElement('div');
@@ -834,21 +1143,14 @@ function addMsg(role, text, extra = {}) {
       wrap.appendChild(chip);
     }
     const b = document.createElement('div');
-    b.className = role === 'assistant' ? 'bubble md-body' : 'bubble';
-    if (role === 'assistant') {
-      b.dataset.rawMd = text || '';
-      b.innerHTML = renderMarkdown(b.dataset.rawMd);
-      currentAssistantBubble = b;
-      if (msgId) assistantBubblesById.set(msgId, b);
-    } else {
-      b.textContent = text;
-      if (msgId) {
-        userMsgsById.set(msgId, wrap);
-        promptsByMsgId.set(msgId, {
-          prompt: text || '',
-          screenshot_path: extra.screenshot || '',
-        });
-      }
+    b.className = 'bubble';
+    b.textContent = text;
+    if (msgId) {
+      userMsgsById.set(msgId, wrap);
+      promptsByMsgId.set(msgId, {
+        prompt: text || '',
+        screenshot_path: extra.screenshot || '',
+      });
     }
     wrap.appendChild(b);
   }
@@ -857,56 +1159,73 @@ function addMsg(role, text, extra = {}) {
   return wrap;
 }
 
+const FILTER_BLOCK_LINE_RE = /^this request was blocked by gemini's filters(?:\b|[.!:\s]|$)/i;
+
 function isFilterBlockedText(txt) {
-  const low = (txt || '').toLowerCase();
-  return low.includes("blocked by gemini's filters") || low.includes('blocked by gemini');
-}
-
-function renderActivityBarText() {
-  if (!activeActivityEl) return;
-  const elapsed = activeRunStartedAt ? Math.max(0, Math.floor(Date.now() / 1000 - activeRunStartedAt)) : 0;
-  const txtEl = activeActivityEl.querySelector('.activity-text');
-  if (txtEl) {
-    txtEl.textContent = `${activeActivityLabel || '⏳ جاري التفكير...'} ${elapsed}ث`;
+  if (!txt) return false;
+  let inFence = false;
+  const lines = String(txt).replace(/\r\n/g, '\n').split('\n');
+  for (const rawLine of lines) {
+    const stripped = rawLine.trim();
+    if (stripped.startsWith('```')) {
+      inFence = !inFence;
+      continue;
+    }
+    if (inFence || !stripped) continue;
+    if (FILTER_BLOCK_LINE_RE.test(stripped)) {
+      return true;
+    }
   }
+  return false;
 }
 
-function ensureActivityBar(msgId = '', startedAt = 0, label = '') {
+function startActiveStepsBox(msgId = '', startedAt = 0, label = '') {
   if (msgId) activeMsgId = msgId;
   if (startedAt && startedAt > 0) activeRunStartedAt = startedAt;
   else if (!activeRunStartedAt) activeRunStartedAt = Date.now() / 1000;
   if (label) activeActivityLabel = label;
 
-  if (!activeActivityEl) {
-    activeActivityEl = document.createElement('div');
-    activeActivityEl.className = 'activity-bar';
-    activeActivityEl.innerHTML = '<span class="activity-dot"></span><span class="activity-text"></span>';
+  if (activeMsgId) {
+    const st = getOrCreateStepsState(activeMsgId);
+    st.running = true;
+    st.startedAt = activeRunStartedAt;
+    st.activity = activeActivityLabel;
+    const wrap = ensureAssistantBox(activeMsgId);
+    const stepsBox = wrap.querySelector('.steps-box');
+    if (stepsBox) stepsBox.classList.add('open');
+    renderStepsBox(activeMsgId);
   }
-  if (activeMsgId) activeActivityEl.dataset.msgId = activeMsgId;
-
-  const anchorUser = activeMsgId ? userMsgsById.get(activeMsgId) : null;
-  if (anchorUser && anchorUser.parentNode === timeline) {
-    if (anchorUser.nextElementSibling !== activeActivityEl) {
-      anchorUser.insertAdjacentElement('afterend', activeActivityEl);
-    }
-  } else if (activeActivityEl.parentNode !== timeline) {
-    timeline.appendChild(activeActivityEl);
-  }
-  renderActivityBarText();
   if (!activityTimer) {
-    activityTimer = setInterval(renderActivityBarText, 1000);
+    activityTimer = setInterval(() => {
+      if (activeMsgId) renderStepsBox(activeMsgId);
+    }, 1000);
   }
   smartScrollBottom(false);
 }
 
-function clearActivityBar() {
+function finalizeActiveStepsBox(meta = {}) {
   if (activityTimer) {
     clearInterval(activityTimer);
     activityTimer = null;
   }
-  if (activeActivityEl) {
-    activeActivityEl.remove();
-    activeActivityEl = null;
+  const targetId = meta.msgId || activeMsgId;
+  if (targetId) {
+    const st = stepsStateById.get(targetId);
+    if (st) {
+      st.running = false;
+      if (typeof meta.durationSec === 'number') {
+        st.durationSec = meta.durationSec;
+      } else if (st.startedAt) {
+        st.durationSec = Math.max(1, Math.round(Date.now() / 1000 - st.startedAt));
+      }
+      renderStepsBox(targetId);
+      const wrap = assistantBoxesById.get(targetId);
+      const stepsBox = wrap?.querySelector('.steps-box');
+      if (stepsBox) {
+        stepsBox.classList.remove('running');
+        stepsBox.classList.remove('open'); // auto-collapse when done
+      }
+    }
   }
   activeMsgId = '';
   activeRunStartedAt = 0;
@@ -939,16 +1258,7 @@ function showCleanAssistantText(text, replace = false, msgId = '') {
     : ((targetBubble?.dataset.rawMd || '') + raw);
   const cleaned = stripRawJson(nextRaw);
   if (!cleaned) return;
-  if (!targetBubble) {
-    addMsg('assistant', nextRaw, { msgId });
-  } else {
-    if (targetBubble.dataset.rawMd !== nextRaw) {
-      targetBubble.dataset.rawMd = nextRaw;
-      targetBubble.innerHTML = renderMarkdown(nextRaw);
-      currentAssistantBubble = targetBubble;
-      smartScrollBottom(false);
-    }
-  }
+  addMsg('assistant', nextRaw, { msgId });
 }
 
 function setRunning(flag, meta = {}) {
@@ -959,14 +1269,14 @@ function setRunning(flag, meta = {}) {
       sendBtn.className = 'send-btn stop';
       sendBtn.innerHTML = '<span class="spinner"></span> إيقاف';
     }
-    ensureActivityBar(meta.msgId || activeMsgId, meta.startedAt || 0, meta.activity || '');
+    startActiveStepsBox(meta.msgId || activeMsgId, meta.startedAt || 0, meta.activity || '');
   } else {
     stopPending = false;
     sendBtn.disabled = false;
     sendBtn.className = 'send-btn';
     sendBtn.textContent = 'إرسال ↵';
     currentAssistantBubble = null;
-    clearActivityBar();
+    finalizeActiveStepsBox(meta);
   }
 }
 
@@ -1004,6 +1314,65 @@ function manualReconnectWS(silent = false) {
   connectWS();
 }
 
+function clearTimelineDOM() {
+  finalizeActiveStepsBox({});
+  msgNodesByKey.clear();
+  userMsgsById.clear();
+  assistantBubblesById.clear();
+  assistantBoxesById.clear();
+  stepsStateById.clear();
+  filterErrorsShownById.clear();
+  promptsByMsgId.clear();
+  currentAssistantBubble = null;
+  timeline.querySelectorAll('.msg, .agy-tool').forEach(n => n.remove());
+}
+
+function renderConversationsList(convs, activeId) {
+  if (Array.isArray(convs)) conversationsCache = convs;
+  if (activeId) activeConvId = activeId;
+  const listEl = document.getElementById('convList');
+  const badgeEl = document.getElementById('convCountBadge');
+  if (badgeEl) badgeEl.textContent = `(${conversationsCache.length}/15)`;
+  if (!listEl) return;
+  listEl.innerHTML = '';
+  if (!conversationsCache.length) {
+    listEl.innerHTML = '<div style="color:var(--muted);font-size:12px;text-align:center;margin-top:20px">لا توجد محادثات بعد</div>';
+    return;
+  }
+  for (const c of conversationsCache) {
+    const row = document.createElement('div');
+    row.className = 'conv-item' + (c.id === activeConvId ? ' active' : '');
+    row.onclick = () => selectConversation(c.id);
+
+    const meta = document.createElement('div');
+    meta.className = 'conv-meta';
+    const title = document.createElement('div');
+    title.className = 'conv-title';
+    title.textContent = c.title || 'محادثة جديدة';
+    const sub = document.createElement('div');
+    sub.className = 'conv-sub';
+    const msgCnt = c.message_count || 0;
+    const dt = c.updated_at ? new Date(c.updated_at * 1000).toLocaleTimeString('ar-EG', { hour: '2-digit', minute: '2-digit' }) : '';
+    sub.textContent = `${msgCnt} رسالة` + (dt ? ` • ${dt}` : '');
+    meta.appendChild(title);
+    meta.appendChild(sub);
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'conv-del-btn';
+    delBtn.title = 'حذف المحادثة';
+    delBtn.textContent = '🗑️';
+    delBtn.onclick = (e) => {
+      e.stopPropagation();
+      deleteConversation(c.id);
+    };
+
+    row.appendChild(meta);
+    row.appendChild(delBtn);
+    listEl.appendChild(row);
+  }
+}
+
 function reconcileSyncState(ev) {
   if (ev.boot_id) currentBootId = ev.boot_id;
   seenSeqs.clear();
@@ -1011,14 +1380,35 @@ function reconcileSyncState(ev) {
     lastSeenSeq = ev.seq;
     seenSeqs.add(ev.seq);
   }
+  const convChanged = !!(ev.conversation_id && activeConvId && ev.conversation_id !== activeConvId);
   const msgs = Array.isArray(ev.messages) ? ev.messages : [];
-  if (msgs.length > 0) {
-    const hero = document.getElementById('heroCard');
-    if (hero) hero.style.display = 'none';
+  if (convChanged || msgs.length === 0) {
+    clearTimelineDOM();
   }
+  if (ev.conversation_id) activeConvId = ev.conversation_id;
+  if (Array.isArray(ev.conversations)) {
+    renderConversationsList(ev.conversations, activeConvId);
+  }
+
+  const hero = document.getElementById('heroCard');
+  if (hero) hero.style.display = msgs.length > 0 ? 'none' : '';
+
   for (const m of msgs) {
     if (!m || !m.role) continue;
-    if (m.role === 'assistant' && !stripRawJson(m.text || '')) continue;
+    if (m.role === 'assistant') {
+      const hasSteps = Array.isArray(m.steps) && m.steps.length > 0;
+      const hasDuration = typeof m.duration_sec === 'number' && m.duration_sec > 0;
+      const isMsgRunning = m.status === 'running';
+      if (!stripRawJson(m.text || '') && !hasSteps && !hasDuration && !isMsgRunning) continue;
+      addMsg('assistant', m.text || '', {
+        msgId: m.msg_id || '',
+        chatId: m.id || '',
+        steps: Array.isArray(m.steps) ? m.steps : [],
+        durationSec: typeof m.duration_sec === 'number' ? m.duration_sec : 0,
+        running: isMsgRunning,
+      });
+      continue;
+    }
     const displayTxt = m.role === 'error' && !m.text.startsWith('❌') && !m.text.startsWith('🛡️') && !m.text.startsWith('🔐') && !m.text.startsWith('⏳') && !m.text.startsWith('⏰')
       ? '❌ ' + m.text
       : (m.text || '');
@@ -1042,6 +1432,10 @@ function connectWS() {
   if (activeWS && (activeWS.readyState === WebSocket.OPEN || activeWS.readyState === WebSocket.CONNECTING)) {
     try { activeWS.close(); } catch (_) {}
   }
+  if (wsPingTimer) {
+    clearInterval(wsPingTimer);
+    wsPingTimer = null;
+  }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
   const qs = `since=${encodeURIComponent(lastSeenSeq)}&boot_id=${encodeURIComponent(currentBootId)}`;
   const ws = new WebSocket(`${proto}//${location.host}/ws?${qs}`);
@@ -1054,13 +1448,29 @@ function connectWS() {
       wsReconnectTimer = null;
     }
     setWsBanner(false);
+    wsPingTimer = setInterval(() => {
+      if (ws.readyState === WebSocket.OPEN) {
+        try { ws.send(JSON.stringify({ type: 'ping', ts: Date.now() })); } catch (_) {}
+      }
+    }, 20000);
     pollStatus();
   };
 
   ws.onmessage = (e) => {
     const ev = JSON.parse(e.data);
+    if (ev.type === 'ping') {
+      try { ws.send(JSON.stringify({ type: 'pong', ts: ev.ts || Date.now() })); } catch (_) {}
+      return;
+    }
+    if (ev.type === 'pong') {
+      return;
+    }
     if (ev.type === 'sync_state') {
       reconcileSyncState(ev);
+      return;
+    }
+    if (ev.type === 'conversations') {
+      renderConversationsList(ev.conversations || [], ev.active_id || activeConvId);
       return;
     }
     if (ev.boot_id && currentBootId && ev.boot_id !== currentBootId) {
@@ -1080,25 +1490,37 @@ function connectWS() {
     if (ev.type === 'user') {
       currentAssistantBubble = null;
       addMsg('user', ev.text, { screenshot: ev.screenshot, msgId, forceScroll: true });
+      if (Array.isArray(ev.conversations)) {
+        renderConversationsList(ev.conversations, activeConvId);
+      }
       if (isRunning && msgId && (!activeMsgId || activeMsgId === msgId)) {
-        ensureActivityBar(msgId, activeRunStartedAt, activeActivityLabel);
+        startActiveStepsBox(msgId, activeRunStartedAt, activeActivityLabel);
       }
     } else if (ev.type === 'notify') {
       addMsg('notify', ev.text, { chatId });
     } else if (ev.type === 'error') {
       if (ev.filter_blocked && msgId) {
         if (filterErrorsShownById.has(msgId)) {
-          setRunning(false);
+          setRunning(false, { msgId, durationSec: ev.duration_sec });
           return;
         }
         filterErrorsShownById.add(msgId);
       }
       const errTxt = (ev.filter_blocked || ev.error_code) ? ev.text : ('❌ ' + ev.text);
       addMsg('error', errTxt, { msgId, chatId, retryable: ev.retryable !== false, forceScroll: true });
-      setRunning(false);
+      setRunning(false, { msgId, durationSec: ev.duration_sec });
     } else if (ev.type === 'activity') {
       if (isRunning || (msgId && (!activeMsgId || activeMsgId === msgId))) {
-        ensureActivityBar(msgId, ev.started_at || 0, ev.activity || '');
+        startActiveStepsBox(msgId, ev.started_at || 0, ev.activity || '');
+      }
+    } else if (ev.type === 'step') {
+      if (msgId && ev.step) {
+        const st = getOrCreateStepsState(msgId);
+        st.running = true;
+        if (ev.started_at) st.startedAt = ev.started_at;
+        st.steps.push(ev.step);
+        renderStepsBox(msgId);
+        smartScrollBottom(false);
       }
     } else if (ev.type === 'status') {
       setRunning(!!ev.running, {
@@ -1107,16 +1529,10 @@ function connectWS() {
         activity: ev.activity || '',
       });
     } else if (ev.type === 'reset') {
-      clearActivityBar();
+      clearTimelineDOM();
       setRunning(false);
       seenSeqs.clear();
       lastSeenSeq = 0;
-      msgNodesByKey.clear();
-      userMsgsById.clear();
-      assistantBubblesById.clear();
-      filterErrorsShownById.clear();
-      promptsByMsgId.clear();
-      timeline.querySelectorAll('.msg, .agy-tool, .activity-bar').forEach(n => n.remove());
       document.getElementById('heroCard').style.display = '';
     } else if (ev.type === 'assistant_chunk') {
       if (typeof ev.full_text === 'string' && ev.full_text.trim()) {
@@ -1125,7 +1541,7 @@ function connectWS() {
             filterErrorsShownById.add(msgId);
             addMsg('error', '🛡️ تم حظر الرد بواسطة فلتر أمان Gemini — أُعيد ضبط الجلسة تلقائياً لبدء جلسة جديدة نظيفة.', { msgId, retryable: true });
           }
-          setRunning(false);
+          setRunning(false, { msgId });
           return;
         }
         showCleanAssistantText(ev.full_text, true, msgId);
@@ -1148,7 +1564,7 @@ function connectWS() {
             filterErrorsShownById.add(msgId);
             addMsg('error', '🛡️ تم حظر الرد بواسطة فلتر أمان Gemini — أُعيد ضبط الجلسة تلقائياً لبدء جلسة جديدة نظيفة.', { msgId, retryable: true });
           }
-          setRunning(false);
+          setRunning(false, { msgId });
           return;
         }
         showCleanAssistantText(ev.full_text, true, msgId);
@@ -1173,22 +1589,26 @@ function connectWS() {
             if (msgId) filterErrorsShownById.add(msgId);
             addMsg('error', '🛡️ تم حظر الرد بواسطة فلتر أمان Gemini — أُعيد ضبط الجلسة تلقائياً لبدء جلسة جديدة نظيفة.', { msgId, retryable: true });
           }
-          setRunning(false);
+          setRunning(false, { msgId });
         } else {
           addMsg('error', '❌ ' + errMsg, { msgId, retryable: true });
-          if (p.type === 'result' || p.is_error) setRunning(false);
+          if (p.type === 'result' || p.is_error) setRunning(false, { msgId });
         }
       }
     } else if (ev.type === 'stderr') {
       console.debug('[studio stderr]', ev.text);
     } else if (ev.type === 'done') {
-      setRunning(false);
+      setRunning(false, { msgId, durationSec: ev.duration_sec });
     }
   };
   ws.onerror = () => {
     setWsBanner(true);
   };
   ws.onclose = () => {
+    if (wsPingTimer) {
+      clearInterval(wsPingTimer);
+      wsPingTimer = null;
+    }
     if (activeWS === ws) activeWS = null;
     scheduleReconnectWS();
   };
@@ -1217,8 +1637,13 @@ async function pollStatus() {
     currentTunnel = d.tunnel || '';
     const tunnelLabel = currentTunnel || (d.tunnel_port ? `bore.pub:${d.tunnel_port}` : 'غير جاهز بعد');
     document.getElementById('tunnelCode').textContent = tunnelLabel;
-    const mb = ((d.ps5?.bytes_pulled || 0) / (1024 * 1024)).toFixed(1);
+    const mb = typeof d.cache_mb === 'number'
+      ? d.cache_mb.toFixed(1)
+      : ((d.ps5?.bytes_pulled || 0) / (1024 * 1024)).toFixed(1);
     document.getElementById('cacheStat').textContent = `📦 كاش: ${mb} MB`;
+    if (typeof d.free_gb === 'number') {
+      document.getElementById('freeGbStat').textContent = `💾 حر: ${d.free_gb.toFixed(2)} GB`;
+    }
     document.getElementById('tgStat').textContent = d.telegram_configured ? '🤖 تليجرام: نشط' : '🤖 تليجرام: أضف Secrets';
 
     const spaceEl = document.getElementById('spaceWarn');
@@ -1243,8 +1668,85 @@ async function pollStatus() {
 
 function copyTunnel() {
   if (!currentTunnel) return;
-  navigator.clipboard?.writeText(currentTunnel);
+  copyTextSafe(currentTunnel);
   addMsg('notify', '📋 تم نسخ عنوان النفق: ' + currentTunnel);
+}
+
+async function cleanupCache(btn) {
+  if (btn) btn.disabled = true;
+  try {
+    const r = await fetch('/api/cleanup_cache', { method: 'POST' });
+    const d = await r.json().catch(() => ({}));
+    if (r.ok && d.ok) {
+      if (typeof d.cache_mb === 'number') {
+        document.getElementById('cacheStat').textContent = `📦 كاش: ${d.cache_mb.toFixed(1)} MB`;
+      }
+      if (typeof d.free_gb === 'number') {
+        document.getElementById('freeGbStat').textContent = `💾 حر: ${d.free_gb.toFixed(2)} GB`;
+      }
+      pollStatus();
+    } else {
+      addMsg('error', '❌ ' + (d.detail || 'تعذر تنظيف الكاش المؤقت'), { retryable: false });
+    }
+  } catch (_) {
+    addMsg('error', '❌ تعذر الاتصال بالخادم لتنظيف الكاش', { retryable: false });
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+async function refreshConversations() {
+  try {
+    const r = await fetch('/api/conversations');
+    const d = await r.json();
+    renderConversationsList(d.conversations || [], d.active_id || activeConvId);
+  } catch (_) {}
+}
+
+async function createNewConversation() {
+  try {
+    const r = await fetch('/api/conversations/new', { method: 'POST' });
+    const d = await r.json();
+    if (r.ok && d.ok) {
+      renderConversationsList(d.conversations || [], d.active_id || '');
+      closeConvDrawer();
+    }
+  } catch (_) {
+    addMsg('error', '❌ تعذر إنشاء محادثة جديدة', { retryable: false });
+  }
+}
+
+async function selectConversation(convId) {
+  if (!convId || convId === activeConvId) {
+    closeConvDrawer();
+    return;
+  }
+  try {
+    const r = await fetch(`/api/conversations/${encodeURIComponent(convId)}/select`, { method: 'POST' });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      addMsg('error', '❌ ' + (d.detail || 'تعذر تبديل المحادثة'), { retryable: false });
+      return;
+    }
+    closeConvDrawer();
+  } catch (_) {
+    addMsg('error', '❌ تعذر الاتصال بالخادم لتبديل المحادثة', { retryable: false });
+  }
+}
+
+async function deleteConversation(convId) {
+  if (!convId) return;
+  try {
+    const r = await fetch(`/api/conversations/${encodeURIComponent(convId)}`, { method: 'DELETE' });
+    const d = await r.json().catch(() => ({}));
+    if (!r.ok) {
+      addMsg('error', '❌ ' + (d.detail || 'تعذر حذف المحادثة'), { retryable: false });
+      return;
+    }
+    renderConversationsList(d.conversations || [], d.active_id || activeConvId);
+  } catch (_) {
+    addMsg('error', '❌ تعذر الاتصال بالخادم لحذف المحادثة', { retryable: false });
+  }
 }
 
 async function submitPrompt(promptText, screenshotPath = '', modelVal = '', modeVal = '') {
@@ -1283,7 +1785,7 @@ async function submitPrompt(promptText, screenshotPath = '', modelVal = '', mode
     const res = await r.json().catch(() => ({}));
     if (res.msg_id) {
       promptsByMsgId.set(res.msg_id, lastSubmission);
-      ensureActivityBar(res.msg_id, res.started_at || (Date.now() / 1000), activeActivityLabel);
+      startActiveStepsBox(res.msg_id, res.started_at || (Date.now() / 1000), activeActivityLabel);
     }
   } catch (_) {
     addMsg('error', '❌ تعذر الاتصال بالخادم', { retryable: true, forceScroll: true });
@@ -1309,12 +1811,14 @@ async function onSendOrStop() {
   if (!text && !attachedScreenshot) return;
   const shot = attachedScreenshot;
   promptInput.value = '';
+  autoResizeComposer();
   clearAttachment();
   await submitPrompt(text, shot);
 }
 
 function quickSend(txt) {
   promptInput.value = txt;
+  autoResizeComposer();
   onSendOrStop();
 }
 
@@ -1409,6 +1913,7 @@ async function handleFileUpload(input) {
     if (r.ok && d.ok) {
       refreshFiles();
       promptInput.value = (promptInput.value ? promptInput.value + '\n' : '') + `رفعت لك الملف: ${d.path}`;
+      autoResizeComposer();
     } else {
       addMsg('error', '❌ ' + (d.detail || 'فشل رفع الملف'), { retryable: false });
     }
@@ -1450,12 +1955,8 @@ async function saveToGithub() {
   }
 }
 
-async function resetSession() {
-  if (!confirm('بدء جلسة محادثة جديدة مع Antigravity؟')) return;
-  await fetch('/api/agent/reset', { method: 'POST' });
-}
-
 function openDrawer() {
+  closeConvDrawer();
   document.getElementById('drawer').classList.add('open');
   document.getElementById('drawerBg').classList.add('open');
   refreshFiles();
@@ -1463,6 +1964,17 @@ function openDrawer() {
 function closeDrawer() {
   document.getElementById('drawer').classList.remove('open');
   document.getElementById('drawerBg').classList.remove('open');
+}
+
+function openConvDrawer() {
+  closeDrawer();
+  document.getElementById('convDrawer').classList.add('open');
+  document.getElementById('convDrawerBg').classList.add('open');
+  refreshConversations();
+}
+function closeConvDrawer() {
+  document.getElementById('convDrawer').classList.remove('open');
+  document.getElementById('convDrawerBg').classList.remove('open');
 }
 
 promptInput.addEventListener('keydown', (e) => {
@@ -1487,6 +1999,7 @@ window.addEventListener('pageshow', () => {
   }
 });
 
+autoResizeComposer();
 connectWS();
 pollStatus();
 setInterval(pollStatus, 4000);

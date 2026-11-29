@@ -1,0 +1,21 @@
+{
+  "name": "Antigravity — PS5 Arabi Studio",
+  "short_name": "PS5 Studio",
+  "description": "PS5 Arabi Studio Pro — وكيل تعريب ألعاب PS5 عبر Antigravity",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "orientation": "portrait",
+  "background_color": "#090C12",
+  "theme_color": "#090C12",
+  "dir": "rtl",
+  "lang": "ar",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
