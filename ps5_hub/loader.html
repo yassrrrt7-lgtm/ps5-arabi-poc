@@ -39,7 +39,7 @@ async function conn(){
   const t = document.getElementById('tun').value.trim();
   if(!t) return;
   localStorage.setItem('last_tun', t);
-  await fetch('/api/connect',{method:'POST',body:JSON.stringify({tunnel:t})});
+  await fetch('/api/connect?tunnel=' + encodeURIComponent(t));
   poll();
 }
 async function disc(){

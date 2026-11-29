@@ -221,19 +221,26 @@ static void *bridge_thread_fn(void *arg) {
             continue;
         }
 
-        struct hostent *he = gethostbyname(g_tunnel_host);
-        if (!he) {
-            snprintf(g_status_msg, sizeof(g_status_msg), "تعذّر حل عنوان النفق: %s", g_tunnel_host);
-            sleep(3);
-            continue;
-        }
-
-        int sock = socket(AF_INET, SOCK_STREAM, 0);
         struct sockaddr_in sa;
         memset(&sa, 0, sizeof(sa));
         sa.sin_family = AF_INET;
         sa.sin_port = htons((uint16_t)g_tunnel_port);
-        memcpy(&sa.sin_addr, he->h_addr_list[0], (size_t)he->h_length);
+
+        if (!inet_aton(g_tunnel_host, &sa.sin_addr)) {
+            struct hostent *he = gethostbyname(g_tunnel_host);
+            if (!he) {
+                snprintf(g_status_msg, sizeof(g_status_msg), "تعذّر حل عنوان النفق: %s", g_tunnel_host);
+                sleep(3);
+                continue;
+            }
+            memcpy(&sa.sin_addr, he->h_addr_list[0], (size_t)he->h_length);
+        }
+
+        int sock = socket(AF_INET, SOCK_STREAM, 0);
+        if (sock < 0) {
+            sleep(2);
+            continue;
+        }
 
         if (connect(sock, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
             close(sock);
@@ -331,6 +338,47 @@ static void *bridge_thread_fn(void *arg) {
     return NULL;
 }
 
+static int hex_val(char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+    return -1;
+}
+
+static void url_decode_param(const char *src, char *dst, size_t dst_sz) {
+    size_t i = 0;
+    while (*src && *src != ' ' && *src != '&' && *src != '\r' && *src != '\n' && i + 1 < dst_sz) {
+        if (*src == '%' && src[1] && src[2]) {
+            int hi = hex_val(src[1]);
+            int lo = hex_val(src[2]);
+            if (hi >= 0 && lo >= 0) {
+                char ch = (char)((hi << 4) | lo);
+                if (ch != '"' && ch != '\\' && (unsigned char)ch >= 0x20) dst[i++] = ch;
+                src += 3;
+                continue;
+            }
+        }
+        if (*src != '"' && *src != '\\') dst[i++] = *src;
+        src++;
+    }
+    dst[i] = '\0';
+}
+
+static void start_bridge_connect(char *addr) {
+    char *colon = strchr(addr, ':');
+    if (!colon || colon == addr || colon[1] == '\0') return;
+    *colon = '\0';
+    snprintf(g_tunnel_host, sizeof(g_tunnel_host), "%s", addr);
+    g_tunnel_port = atoi(colon + 1);
+    snprintf(g_status_msg, sizeof(g_status_msg), "جاري الاتصال بـ %s:%d...", g_tunnel_host, g_tunnel_port);
+    if (!g_bridge_running) {
+        g_bridge_running = 1;
+        pthread_t th;
+        pthread_create(&th, NULL, bridge_thread_fn, NULL);
+        pthread_detach(th);
+    }
+}
+
 static void handle_http_client(int cfd) {
     char req[4096];
     ssize_t n = recv(cfd, req, sizeof(req) - 1, 0);
@@ -350,24 +398,26 @@ static void handle_http_client(int cfd) {
                  "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %zu\r\n\r\n%s",
                  strlen(body), body);
         send_all(cfd, resp, strlen(resp));
+    } else if (strncmp(req, "GET /api/connect", 16) == 0) {
+        char addr[160] = "";
+        const char *line_end = strpbrk(req, "\r\n");
+        const char *q = strchr(req, '?');
+        if (q && (!line_end || q < line_end)) {
+            const char *tp = strstr(q, "tunnel=");
+            if (tp && (!line_end || tp < line_end) && (tp == q + 1 || *(tp - 1) == '&')) {
+                url_decode_param(tp + 7, addr, sizeof(addr));
+                start_bridge_connect(addr);
+            }
+        }
+        const char *ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
+        send_all(cfd, ok, strlen(ok));
     } else if (strncmp(req, "POST /api/connect", 17) == 0) {
         char *body = strstr(req, "\r\n\r\n");
         if (body) {
             body += 4;
             char addr[160] = "";
             if (json_get_str(body, "tunnel", addr, sizeof(addr))) {
-                char *colon = strchr(addr, ':');
-                if (colon) {
-                    *colon = '\0';
-                    snprintf(g_tunnel_host, sizeof(g_tunnel_host), "%s", addr);
-                    g_tunnel_port = atoi(colon + 1);
-                    if (!g_bridge_running) {
-                        g_bridge_running = 1;
-                        pthread_t th;
-                        pthread_create(&th, NULL, bridge_thread_fn, NULL);
-                        pthread_detach(th);
-                    }
-                }
+                start_bridge_connect(addr);
             }
         }
         const char *ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
