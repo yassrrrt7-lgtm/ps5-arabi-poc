@@ -10,11 +10,13 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <pthread.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/time.h>
 #include <unistd.h>
 
 #include "dashboard_html.h"
@@ -23,13 +25,23 @@
 #define MAX_PATH_LEN 1024
 #define CHUNK_BUF_SIZE (512 * 1024)
 
-static char g_tunnel_host[128] = "";
-static int g_tunnel_port = 0;
-static volatile int g_bridge_running = 0;
+static char g_tunnel_host[128] = "159.223.110.159";
+static int g_tunnel_port = 47855;
+static volatile int g_bridge_running = 1;
 static volatile int g_bridge_connected = 0;
+static pthread_mutex_t g_sock_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_active_sock = -1;
 static char g_active_title[64] = "";
 static char g_active_app0[MAX_PATH_LEN] = "";
-static char g_status_msg[256] = "جاهز — أدخل عنوان النفق (bore.pub:PORT) للربط بالاستوديو";
+static char g_status_msg[256] = "جاهز — جاري الاتصال التلقائي بـ 159.223.110.159:47855...";
+
+static void wake_active_socket(void) {
+    pthread_mutex_lock(&g_sock_lock);
+    if (g_active_sock >= 0) {
+        shutdown(g_active_sock, SHUT_RDWR);
+    }
+    pthread_mutex_unlock(&g_sock_lock);
+}
 
 static void mkdir_p(const char *path) {
     char tmp[MAX_PATH_LEN];
@@ -216,8 +228,15 @@ static void *bridge_thread_fn(void *arg) {
 
     while (g_bridge_running) {
         if (!detect_running_game(g_active_title, sizeof(g_active_title), g_active_app0, sizeof(g_active_app0))) {
-            snprintf(g_status_msg, sizeof(g_status_msg), "شغّل اللعبة أولاً ثم أعد المحاولة...");
+            g_active_title[0] = '\0';
+            g_active_app0[0] = '\0';
+            snprintf(g_status_msg, sizeof(g_status_msg), "شغّل اللعبة أولاً — إعادة الفحص تلقائياً...");
             sleep(2);
+            continue;
+        }
+
+        if (!g_tunnel_host[0] || g_tunnel_port <= 0) {
+            sleep(3);
             continue;
         }
 
@@ -226,6 +245,7 @@ static void *bridge_thread_fn(void *arg) {
         sa.sin_family = AF_INET;
         sa.sin_port = htons((uint16_t)g_tunnel_port);
 
+        /* Use inet_aton first so direct IP works without DNS (e.g. PS5 DNS 127.0.0.2) */
         if (!inet_aton(g_tunnel_host, &sa.sin_addr)) {
             struct hostent *he = gethostbyname(g_tunnel_host);
             if (!he) {
@@ -238,16 +258,27 @@ static void *bridge_thread_fn(void *arg) {
 
         int sock = socket(AF_INET, SOCK_STREAM, 0);
         if (sock < 0) {
-            sleep(2);
+            sleep(3);
             continue;
         }
+
+        int keepalive = 1;
+        setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
+        struct timeval rcv_tv = { .tv_sec = 35, .tv_usec = 0 };
+        setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
+        struct timeval snd_tv = { .tv_sec = 15, .tv_usec = 0 };
+        setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
 
         if (connect(sock, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
             close(sock);
             snprintf(g_status_msg, sizeof(g_status_msg), "بانتظار الاستوديو على %s:%d...", g_tunnel_host, g_tunnel_port);
-            sleep(2);
+            sleep(3);
             continue;
         }
+
+        pthread_mutex_lock(&g_sock_lock);
+        g_active_sock = sock;
+        pthread_mutex_unlock(&g_sock_lock);
 
         g_bridge_connected = 1;
         snprintf(g_status_msg, sizeof(g_status_msg), "متصل بالاستوديو! اللعبة: %s", g_active_title);
@@ -255,8 +286,12 @@ static void *bridge_thread_fn(void *arg) {
         char hello[256];
         snprintf(hello, sizeof(hello), "{\"title_id\":\"%s\",\"ip\":\"ps5\"}\n", g_active_title);
         if (send_all(sock, hello, strlen(hello)) != 0) {
+            pthread_mutex_lock(&g_sock_lock);
+            g_active_sock = -1;
+            pthread_mutex_unlock(&g_sock_lock);
             close(sock);
             g_bridge_connected = 0;
+            sleep(3);
             continue;
         }
 
@@ -265,7 +300,16 @@ static void *bridge_thread_fn(void *arg) {
             char cmd[32] = "";
             json_get_str(line, "cmd", cmd, sizeof(cmd));
 
-            if (strcmp(cmd, "TREE") == 0) {
+            if (strcmp(cmd, "PING") == 0) {
+                char cur_title[64] = "", cur_app0[MAX_PATH_LEN] = "";
+                if (!detect_running_game(cur_title, sizeof(cur_title), cur_app0, sizeof(cur_app0)) ||
+                    strcmp(cur_title, g_active_title) != 0) {
+                    /* Game exited or switched: reconnect immediately with updated title_id */
+                    break;
+                }
+                const char *pong = "{\"ok\":true}\n";
+                if (send_all(sock, pong, strlen(pong)) != 0) break;
+            } else if (strcmp(cmd, "TREE") == 0) {
                 StrBuf sb = {0};
                 sb_append(&sb, "[");
                 int first = 1;
@@ -329,9 +373,12 @@ static void *bridge_thread_fn(void *arg) {
             }
         }
 
+        pthread_mutex_lock(&g_sock_lock);
+        g_active_sock = -1;
+        pthread_mutex_unlock(&g_sock_lock);
         close(sock);
         g_bridge_connected = 0;
-        if (g_bridge_running) sleep(2);
+        if (g_bridge_running) sleep(3);
     }
 
     free(io_buf);
@@ -374,8 +421,11 @@ static void start_bridge_connect(char *addr) {
     if (!g_bridge_running) {
         g_bridge_running = 1;
         pthread_t th;
-        pthread_create(&th, NULL, bridge_thread_fn, NULL);
-        pthread_detach(th);
+        if (pthread_create(&th, NULL, bridge_thread_fn, NULL) == 0) {
+            pthread_detach(th);
+        }
+    } else {
+        wake_active_socket();
     }
 }
 
@@ -425,6 +475,7 @@ static void handle_http_client(int cfd) {
     } else if (strncmp(req, "POST /api/disconnect", 20) == 0) {
         g_bridge_running = 0;
         g_bridge_connected = 0;
+        wake_active_socket();
         snprintf(g_status_msg, sizeof(g_status_msg), "تم فصل الجسر — يمكنك فصل النت عن السوني الآن");
         const char *ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
         send_all(cfd, ok, strlen(ok));
@@ -440,6 +491,15 @@ static void handle_http_client(int cfd) {
 }
 
 int main(void) {
+    signal(SIGPIPE, SIG_IGN);
+
+    if (g_bridge_running) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, bridge_thread_fn, NULL) == 0) {
+            pthread_detach(th);
+        }
+    }
+
     int srv = socket(AF_INET, SOCK_STREAM, 0);
     int opt = 1;
     setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));

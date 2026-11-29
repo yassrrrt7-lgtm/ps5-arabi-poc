@@ -7,6 +7,7 @@
     "--security-opt", "apparmor:unconfined"
   ],
   "postCreateCommand": "bash .devcontainer/setup.sh",
+  "postStartCommand": "bash studio/start_studio.sh",
   "postAttachCommand": "bash studio/start_studio.sh",
   "forwardPorts": [3000],
   "portsAttributes": {

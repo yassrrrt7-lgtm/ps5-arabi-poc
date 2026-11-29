@@ -57,6 +57,41 @@ class PS5ReverseBridge:
         self.mount_active = False
         self._server_thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._server_thread.start()
+        self._heartbeat_thread = threading.Thread(target=self._heartbeat_loop, daemon=True)
+        self._heartbeat_thread.start()
+
+    @staticmethod
+    def _enable_keepalive(sock: socket.socket):
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
+        for opt_name, val in (("TCP_KEEPIDLE", 15), ("TCP_KEEPINTVL", 5), ("TCP_KEEPCNT", 3)):
+            opt = getattr(socket, opt_name, None)
+            if opt is not None:
+                try:
+                    sock.setsockopt(socket.IPPROTO_TCP, opt, val)
+                except OSError:
+                    pass
+
+    def _close_active_socket(self):
+        with self._lock:
+            self.connected = False
+            if self._sock:
+                try:
+                    self._sock.close()
+                except Exception:
+                    pass
+                self._sock = None
+
+    def _heartbeat_loop(self):
+        while True:
+            time.sleep(15)
+            if not self.connected:
+                continue
+            try:
+                resp, _ = self._rpc({"cmd": "PING"})
+                if not resp.get("ok"):
+                    raise ConnectionError("PS5 PING failed")
+            except Exception:
+                self._close_active_socket()
 
     def _accept_loop(self):
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -64,11 +99,15 @@ class PS5ReverseBridge:
         srv.bind((self.host, self.port))
         srv.listen(4)
         while True:
+            conn = None
+            assigned = False
             try:
                 conn, addr = srv.accept()
-                conn.settimeout(30.0)
+                self._enable_keepalive(conn)
+                conn.settimeout(10.0)
                 line = self._read_line(conn)
                 hello = json.loads(line)
+                conn.settimeout(30.0)
                 with self._lock:
                     if self._sock:
                         try:
@@ -76,6 +115,7 @@ class PS5ReverseBridge:
                         except Exception:
                             pass
                     self._sock = conn
+                    assigned = True
                     self.connected = True
                     self.title_id = hello.get("title_id", "UNKNOWN")
                     self.ps5_ip = hello.get("ip", addr[0])
@@ -83,6 +123,11 @@ class PS5ReverseBridge:
                 self.refresh_tree()
                 self.ensure_mounted()
             except Exception:
+                if conn is not None and not assigned:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
                 time.sleep(0.5)
 
     @staticmethod

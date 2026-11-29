@@ -16,6 +16,32 @@ curl -fsSL https://antigravity.google/cli/install.sh | bash || true
 export PATH="$HOME/.local/bin:$PATH"
 grep -qxF 'export PATH="$HOME/.local/bin:$PATH"' ~/.bashrc || echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.bashrc
 
+if [ -n "${AGY_AUTH_B64:-}" ]; then
+  echo "=== استعادة جلسة Antigravity من AGY_AUTH_B64 ==="
+  mkdir -p "$HOME/.gemini/antigravity-cli"
+  TMP_AUTH_BIN="/tmp/agy_auth_restore.bin"
+  if printf '%s' "$AGY_AUTH_B64" | tr -d '\n\r ' | base64 -d > "$TMP_AUTH_BIN" 2>/dev/null; then
+    if tar -tzf "$TMP_AUTH_BIN" >/dev/null 2>&1; then
+      if tar -tzf "$TMP_AUTH_BIN" | grep -qE '^(\./)?\.gemini/'; then
+        tar -xzf "$TMP_AUTH_BIN" -C "$HOME"
+      else
+        tar -xzf "$TMP_AUTH_BIN" -C "$HOME/.gemini"
+      fi
+    elif tar -tf "$TMP_AUTH_BIN" >/dev/null 2>&1; then
+      if tar -tf "$TMP_AUTH_BIN" | grep -qE '^(\./)?\.gemini/'; then
+        tar -xf "$TMP_AUTH_BIN" -C "$HOME"
+      else
+        tar -xf "$TMP_AUTH_BIN" -C "$HOME/.gemini"
+      fi
+    elif head -c 1 "$TMP_AUTH_BIN" | grep -q '{'; then
+      cp "$TMP_AUTH_BIN" "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+    fi
+    chmod 700 "$HOME/.gemini" "$HOME/.gemini/antigravity-cli" 2>/dev/null || true
+    chmod 600 "$HOME/.gemini/antigravity-cli/antigravity-oauth-token" 2>/dev/null || true
+  fi
+  rm -f "$TMP_AUTH_BIN"
+fi
+
 echo "=== [3/6] إنشاء بيئة Python وتثبيت كامل مكتبات V4 + الاستوديو ==="
 python3 -m venv .venv
 .venv/bin/pip install --upgrade pip -q
