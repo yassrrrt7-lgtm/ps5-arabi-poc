@@ -198,6 +198,16 @@
     align-self: center; background: rgba(248,113,113,0.12); border: 1px solid rgba(248,113,113,0.35);
     color: #FCA5A5; padding: 7px 12px; border-radius: 12px; font-size: 12px;
   }
+  .activity-bar {
+    align-self: flex-end; display: inline-flex; align-items: center; gap: 8px;
+    background: rgba(110,168,254,0.10); border: 1px solid rgba(110,168,254,0.28);
+    color: #BFDBFE; padding: 6px 12px; border-radius: 12px; font-size: 12px; font-weight: 600;
+    margin-top: -4px; animation: fadeIn 0.18s ease;
+  }
+  .activity-dot {
+    width: 8px; height: 8px; border-radius: 50%; background: var(--accent);
+    box-shadow: 0 0 8px var(--accent); animation: wsPulse 1.1s ease-in-out infinite; flex-shrink: 0;
+  }
 
   /* Antigravity Tool / Thought Accordion */
   details.agy-tool {
@@ -453,6 +463,19 @@ let currentTunnel = '';
 let activeWS = null;
 let wsReconnectTimer = null;
 let wsRetryCount = 0;
+let currentBootId = '';
+let lastSeenSeq = 0;
+const seenSeqs = new Set();
+const userMsgsById = new Map();
+const assistantBubblesById = new Map();
+const filterErrorsShownById = new Set();
+let activityTimer = null;
+let activeMsgId = '';
+let activeRunStartedAt = 0;
+let activeActivityLabel = '⏳ جاري المعالجة...';
+let activeActivityEl = null;
+let stopPending = false;
+let startingRun = false;
 
 function scrollBottom() { timeline.scrollTop = timeline.scrollHeight; }
 
@@ -674,8 +697,22 @@ function renderMarkdown(md) {
 }
 
 function addMsg(role, text, extra = {}) {
+  const msgId = extra.msgId || '';
+  if (role === 'user' && msgId && userMsgsById.has(msgId)) {
+    return userMsgsById.get(msgId);
+  }
+  if (role === 'assistant' && msgId && assistantBubblesById.has(msgId)) {
+    const existingBubble = assistantBubblesById.get(msgId);
+    existingBubble.dataset.rawMd = text || '';
+    existingBubble.innerHTML = renderMarkdown(existingBubble.dataset.rawMd);
+    currentAssistantBubble = existingBubble;
+    scrollBottom();
+    return existingBubble.closest('.msg');
+  }
+
   const wrap = document.createElement('div');
   wrap.className = 'msg ' + role;
+  if (msgId) wrap.dataset.msgId = msgId;
   if (role === 'notify' || role === 'error') {
     const pill = document.createElement('div');
     pill.className = 'pill';
@@ -694,14 +731,72 @@ function addMsg(role, text, extra = {}) {
       b.dataset.rawMd = text || '';
       b.innerHTML = renderMarkdown(b.dataset.rawMd);
       currentAssistantBubble = b;
+      if (msgId) assistantBubblesById.set(msgId, b);
     } else {
       b.textContent = text;
+      if (msgId) userMsgsById.set(msgId, wrap);
     }
     wrap.appendChild(b);
   }
   timeline.appendChild(wrap);
   scrollBottom();
   return wrap;
+}
+
+function isFilterBlockedText(txt) {
+  const low = (txt || '').toLowerCase();
+  return low.includes("blocked by gemini's filters") || low.includes('blocked by gemini');
+}
+
+function renderActivityBarText() {
+  if (!activeActivityEl) return;
+  const elapsed = activeRunStartedAt ? Math.max(0, Math.floor(Date.now() / 1000 - activeRunStartedAt)) : 0;
+  const txtEl = activeActivityEl.querySelector('.activity-text');
+  if (txtEl) {
+    txtEl.textContent = `${activeActivityLabel || '⏳ جاري المعالجة...'} ${elapsed}ث`;
+  }
+}
+
+function ensureActivityBar(msgId = '', startedAt = 0, label = '') {
+  if (msgId) activeMsgId = msgId;
+  if (startedAt && startedAt > 0) activeRunStartedAt = startedAt;
+  else if (!activeRunStartedAt) activeRunStartedAt = Date.now() / 1000;
+  if (label) activeActivityLabel = label;
+
+  if (!activeActivityEl) {
+    activeActivityEl = document.createElement('div');
+    activeActivityEl.className = 'activity-bar';
+    activeActivityEl.innerHTML = '<span class="activity-dot"></span><span class="activity-text"></span>';
+  }
+  if (activeMsgId) activeActivityEl.dataset.msgId = activeMsgId;
+
+  const anchorUser = activeMsgId ? userMsgsById.get(activeMsgId) : null;
+  if (anchorUser && anchorUser.parentNode === timeline) {
+    if (anchorUser.nextElementSibling !== activeActivityEl) {
+      anchorUser.insertAdjacentElement('afterend', activeActivityEl);
+    }
+  } else if (activeActivityEl.parentNode !== timeline) {
+    timeline.appendChild(activeActivityEl);
+  }
+  renderActivityBarText();
+  if (!activityTimer) {
+    activityTimer = setInterval(renderActivityBarText, 1000);
+  }
+  scrollBottom();
+}
+
+function clearActivityBar() {
+  if (activityTimer) {
+    clearInterval(activityTimer);
+    activityTimer = null;
+  }
+  if (activeActivityEl) {
+    activeActivityEl.remove();
+    activeActivityEl = null;
+  }
+  activeMsgId = '';
+  activeRunStartedAt = 0;
+  activeActivityLabel = '⏳ جاري المعالجة...';
 }
 
 function extractResponseText(p) {
@@ -722,31 +817,40 @@ function extractResponseText(p) {
   return '';
 }
 
-function showCleanAssistantText(text, replace = false) {
+function showCleanAssistantText(text, replace = false, msgId = '') {
   const raw = (text || '').replace(/\r\n/g, '\n');
+  const targetBubble = (msgId && assistantBubblesById.get(msgId)) || (!msgId ? currentAssistantBubble : null);
   const nextRaw = replace
     ? raw.trim()
-    : ((currentAssistantBubble?.dataset.rawMd || '') + raw);
+    : ((targetBubble?.dataset.rawMd || '') + raw);
   const cleaned = stripRawJson(nextRaw);
   if (!cleaned) return;
-  if (!currentAssistantBubble) {
-    addMsg('assistant', nextRaw);
+  if (!targetBubble) {
+    addMsg('assistant', nextRaw, { msgId });
   } else {
-    currentAssistantBubble.dataset.rawMd = nextRaw;
-    currentAssistantBubble.innerHTML = renderMarkdown(nextRaw);
+    targetBubble.dataset.rawMd = nextRaw;
+    targetBubble.innerHTML = renderMarkdown(nextRaw);
+    currentAssistantBubble = targetBubble;
     scrollBottom();
   }
 }
 
-function setRunning(flag) {
+function setRunning(flag, meta = {}) {
   isRunning = flag;
   if (flag) {
-    sendBtn.className = 'send-btn stop';
-    sendBtn.innerHTML = '<span class="spinner"></span> إيقاف';
+    if (!stopPending) {
+      sendBtn.disabled = false;
+      sendBtn.className = 'send-btn stop';
+      sendBtn.innerHTML = '<span class="spinner"></span> إيقاف';
+    }
+    ensureActivityBar(meta.msgId || activeMsgId, meta.startedAt || 0, meta.activity || '');
   } else {
+    stopPending = false;
+    sendBtn.disabled = false;
     sendBtn.className = 'send-btn';
     sendBtn.textContent = 'إرسال ↵';
     currentAssistantBubble = null;
+    clearActivityBar();
   }
 }
 
@@ -786,7 +890,8 @@ function connectWS() {
     try { activeWS.close(); } catch (_) {}
   }
   const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const ws = new WebSocket(`${proto}//${location.host}/ws`);
+  const qs = `since=${encodeURIComponent(lastSeenSeq)}&boot_id=${encodeURIComponent(currentBootId)}`;
+  const ws = new WebSocket(`${proto}//${location.host}/ws?${qs}`);
   activeWS = ws;
 
   ws.onopen = () => {
@@ -801,44 +906,117 @@ function connectWS() {
 
   ws.onmessage = (e) => {
     const ev = JSON.parse(e.data);
+    if (ev.boot_id && currentBootId && ev.boot_id !== currentBootId) {
+      seenSeqs.clear();
+      lastSeenSeq = 0;
+    }
+    if (ev.boot_id) currentBootId = ev.boot_id;
+    if (typeof ev.seq === 'number') {
+      if (seenSeqs.has(ev.seq)) return;
+      seenSeqs.add(ev.seq);
+      if (ev.seq > lastSeenSeq) lastSeenSeq = ev.seq;
+    }
+
+    const msgId = ev.msg_id || '';
+
     if (ev.type === 'user') {
       currentAssistantBubble = null;
-      addMsg('user', ev.text, { screenshot: ev.screenshot });
+      addMsg('user', ev.text, { screenshot: ev.screenshot, msgId });
+      if (isRunning && msgId && (!activeMsgId || activeMsgId === msgId)) {
+        ensureActivityBar(msgId, activeRunStartedAt, activeActivityLabel);
+      }
     } else if (ev.type === 'notify') {
       addMsg('notify', ev.text);
     } else if (ev.type === 'error') {
-      addMsg('error', '❌ ' + ev.text);
+      if (ev.filter_blocked && msgId) {
+        if (filterErrorsShownById.has(msgId)) {
+          setRunning(false);
+          return;
+        }
+        filterErrorsShownById.add(msgId);
+      }
+      addMsg('error', ev.filter_blocked ? ev.text : ('❌ ' + ev.text));
+      setRunning(false);
+    } else if (ev.type === 'activity') {
+      if (isRunning || (msgId && (!activeMsgId || activeMsgId === msgId))) {
+        ensureActivityBar(msgId, ev.started_at || 0, ev.activity || '');
+      }
     } else if (ev.type === 'status') {
-      setRunning(!!ev.running);
+      setRunning(!!ev.running, {
+        msgId,
+        startedAt: ev.started_at || 0,
+        activity: ev.activity || '',
+      });
     } else if (ev.type === 'reset') {
-      timeline.querySelectorAll('.msg, .agy-tool').forEach(n => n.remove());
+      clearActivityBar();
+      setRunning(false);
+      seenSeqs.clear();
+      lastSeenSeq = 0;
+      userMsgsById.clear();
+      assistantBubblesById.clear();
+      filterErrorsShownById.clear();
+      timeline.querySelectorAll('.msg, .agy-tool, .activity-bar').forEach(n => n.remove());
       document.getElementById('heroCard').style.display = '';
     } else if (ev.type === 'assistant_chunk') {
+      if (typeof ev.full_text === 'string' && ev.full_text.trim()) {
+        if (isFilterBlockedText(ev.full_text)) {
+          if (msgId && !filterErrorsShownById.has(msgId)) {
+            filterErrorsShownById.add(msgId);
+            addMsg('error', '🛡️ تم حظر الرد بواسطة فلتر أمان Gemini — أُعيد ضبط الجلسة تلقائياً لبدء جلسة جديدة نظيفة.');
+          }
+          setRunning(false);
+          return;
+        }
+        showCleanAssistantText(ev.full_text, true, msgId);
+        return;
+      }
       const txt = (ev.text || '').trim();
       if (!txt) return;
       if (txt.startsWith('{') || txt.startsWith('}') || txt.startsWith('[') || txt.startsWith(']') || /^"[a-zA-Z0-9_]+":/.test(txt)) {
         const extracted = extractResponseText(txt);
-        if (extracted) showCleanAssistantText(extracted, true);
+        if (extracted) showCleanAssistantText(extracted, true, msgId);
         return;
       }
-      showCleanAssistantText((currentAssistantBubble ? '\n' : '') + ev.text, false);
+      const existingBubble = msgId ? assistantBubblesById.get(msgId) : currentAssistantBubble;
+      showCleanAssistantText((existingBubble ? '\n' : '') + ev.text, false, msgId);
     } else if (ev.type === 'agy_event') {
       const p = ev.payload || {};
-      const resp = extractResponseText(p);
-      if (resp) {
-        showCleanAssistantText(resp, true);
-        return;
-      }
-      const su = p.step_update;
-      if (su && su.step_type === 'agent_response' && typeof su.text_delta === 'string') {
-        showCleanAssistantText(su.text_delta, false);
-        return;
+      if (typeof ev.full_text === 'string' && ev.full_text.trim()) {
+        if (isFilterBlockedText(ev.full_text)) {
+          if (msgId && !filterErrorsShownById.has(msgId)) {
+            filterErrorsShownById.add(msgId);
+            addMsg('error', '🛡️ تم حظر الرد بواسطة فلتر أمان Gemini — أُعيد ضبط الجلسة تلقائياً لبدء جلسة جديدة نظيفة.');
+          }
+          setRunning(false);
+          return;
+        }
+        showCleanAssistantText(ev.full_text, true, msgId);
+      } else {
+        const resp = extractResponseText(p);
+        if (resp) {
+          showCleanAssistantText(resp, true, msgId);
+          return;
+        }
+        const su = p.step_update;
+        if (su && su.step_type === 'agent_response' && typeof su.text_delta === 'string') {
+          showCleanAssistantText(su.text_delta, false, msgId);
+          return;
+        }
       }
       const errMsg = typeof p.error === 'string'
         ? p.error
         : (typeof p.result?.error === 'string' ? p.result.error : '');
       if (errMsg) {
-        addMsg('error', '❌ ' + errMsg);
+        if (isFilterBlockedText(errMsg)) {
+          if (!msgId || !filterErrorsShownById.has(msgId)) {
+            if (msgId) filterErrorsShownById.add(msgId);
+            addMsg('error', '🛡️ تم حظر الرد بواسطة فلتر أمان Gemini — أُعيد ضبط الجلسة تلقائياً لبدء جلسة جديدة نظيفة.');
+          }
+          setRunning(false);
+        } else {
+          addMsg('error', '❌ ' + errMsg);
+          if (p.type === 'result' || p.is_error) setRunning(false);
+        }
       }
     } else if (ev.type === 'stderr') {
       console.debug('[studio stderr]', ev.text);
@@ -859,6 +1037,13 @@ async function pollStatus() {
   try {
     const r = await fetch('/api/status');
     const d = await r.json();
+    if (d.boot_id) {
+      if (currentBootId && d.boot_id !== currentBootId) {
+        seenSeqs.clear();
+        lastSeenSeq = 0;
+      }
+      currentBootId = d.boot_id;
+    }
     const dot = document.getElementById('ps5Dot');
     const lbl = document.getElementById('ps5Label');
     if (d.ps5 && d.ps5.connected) {
@@ -873,7 +1058,13 @@ async function pollStatus() {
     const mb = ((d.ps5?.bytes_pulled || 0) / (1024 * 1024)).toFixed(1);
     document.getElementById('cacheStat').textContent = `📦 كاش: ${mb} MB`;
     document.getElementById('tgStat').textContent = d.telegram_configured ? '🤖 تليجرام: نشط' : '🤖 تليجرام: أضف Secrets';
-    setRunning(!!d.running);
+    if (!startingRun) {
+      setRunning(!!d.running, {
+        msgId: d.msg_id || '',
+        startedAt: d.started_at || 0,
+        activity: d.activity || '',
+      });
+    }
   } catch (e) {}
 }
 
@@ -885,7 +1076,14 @@ function copyTunnel() {
 
 async function onSendOrStop() {
   if (isRunning) {
-    await fetch('/api/agent/stop', { method: 'POST' });
+    stopPending = true;
+    sendBtn.disabled = true;
+    sendBtn.innerHTML = '<span class="spinner"></span> جاري الإيقاف...';
+    try {
+      await fetch('/api/agent/stop', { method: 'POST' });
+    } catch (_) {
+      setRunning(false);
+    }
     return;
   }
   const text = promptInput.value.trim();
@@ -899,10 +1097,25 @@ async function onSendOrStop() {
   fd.append('continue_session', 'true');
   clearAttachment();
   document.getElementById('heroCard').style.display = 'none';
-  const r = await fetch('/api/agent/run', { method: 'POST', body: fd });
-  if (!r.ok) {
-    const err = await r.json().catch(() => ({ detail: 'فشل الإرسال' }));
-    addMsg('error', '❌ ' + (err.detail || 'خطأ'));
+  startingRun = true;
+  setRunning(true, { startedAt: Date.now() / 1000, activity: '⏳ جاري المعالجة...' });
+  try {
+    const r = await fetch('/api/agent/run', { method: 'POST', body: fd });
+    if (!r.ok) {
+      const err = await r.json().catch(() => ({ detail: 'فشل الإرسال' }));
+      addMsg('error', '❌ ' + (err.detail || 'خطأ'));
+      setRunning(false);
+      return;
+    }
+    const res = await r.json().catch(() => ({}));
+    if (res.msg_id) {
+      ensureActivityBar(res.msg_id, res.started_at || (Date.now() / 1000), activeActivityLabel);
+    }
+  } catch (_) {
+    addMsg('error', '❌ تعذر الاتصال بالخادم');
+    setRunning(false);
+  } finally {
+    startingRun = false;
   }
 }
 
