@@ -406,17 +406,35 @@ function addMsg(role, text, extra = {}) {
   return wrap;
 }
 
-function addToolCard(title, content) {
-  const det = document.createElement('details');
-  det.className = 'agy-tool';
-  const sum = document.createElement('summary');
-  sum.textContent = title;
-  const pre = document.createElement('pre');
-  pre.textContent = typeof content === 'string' ? content : JSON.stringify(content, null, 2);
-  det.appendChild(sum);
-  det.appendChild(pre);
-  timeline.appendChild(det);
-  scrollBottom();
+function extractResponseText(p) {
+  if (!p) return '';
+  if (typeof p === 'string') {
+    const trimmed = p.trim();
+    if (trimmed.startsWith('{') && trimmed.endsWith('}')) {
+      try {
+        return extractResponseText(JSON.parse(trimmed));
+      } catch (_) {
+        return '';
+      }
+    }
+    return '';
+  }
+  if (typeof p.response === 'string') return p.response;
+  if (p.result && typeof p.result.response === 'string') return p.result.response;
+  return '';
+}
+
+function showCleanAssistantText(text, replace = false) {
+  const clean = (text || '').replace(/\r\n/g, '\n');
+  if (!clean.trim() && replace) return;
+  if (!currentAssistantBubble) {
+    addMsg('assistant', replace ? clean.trim() : clean);
+  } else {
+    currentAssistantBubble.textContent = replace
+      ? clean.trim()
+      : currentAssistantBubble.textContent + clean;
+    scrollBottom();
+  }
 }
 
 function setRunning(flag) {
@@ -449,23 +467,34 @@ function connectWS() {
       timeline.querySelectorAll('.msg, .agy-tool').forEach(n => n.remove());
       document.getElementById('heroCard').style.display = '';
     } else if (ev.type === 'assistant_chunk') {
-      if (!currentAssistantBubble) addMsg('assistant', ev.text);
-      else { currentAssistantBubble.textContent += '\n' + ev.text; scrollBottom(); }
+      const txt = (ev.text || '').trim();
+      if (!txt) return;
+      if (txt.startsWith('{') || txt.startsWith('}') || txt.startsWith('[') || txt.startsWith(']')) {
+        const extracted = extractResponseText(txt);
+        if (extracted) showCleanAssistantText(extracted, true);
+        return;
+      }
+      showCleanAssistantText((currentAssistantBubble ? '\n' : '') + ev.text, false);
     } else if (ev.type === 'agy_event') {
       const p = ev.payload || {};
-      if (p.conversation_id && !p.response && !p.denied_actions?.length) return; const t = p.type || p.event || '';
-      if (t.includes('tool') || p.tool_name || p.command) {
-        addToolCard('⚙️ تنفيذ أداة: ' + (p.tool_name || p.name || t), p.input || p.command || p.output || p);
-      } else if (t.includes('thought') || p.thinking) {
-        addToolCard('🧠 تفكير Antigravity', p.thinking || p.text || p);
-      } else if (p.response) { addMsg("assistant", p.response); } else if (p.text || p.content || p.delta || p.result) {
-        const txt = p.text || p.content || p.delta || p.result;
-        const s = typeof txt === 'string' ? txt : JSON.stringify(txt);
-        if (!currentAssistantBubble) addMsg('assistant', s);
-        else { currentAssistantBubble.textContent += s; scrollBottom(); }
+      const resp = extractResponseText(p);
+      if (resp) {
+        showCleanAssistantText(resp, true);
+        return;
+      }
+      const su = p.step_update;
+      if (su && su.step_type === 'agent_response' && typeof su.text_delta === 'string') {
+        showCleanAssistantText(su.text_delta, false);
+        return;
+      }
+      const errMsg = typeof p.error === 'string'
+        ? p.error
+        : (typeof p.result?.error === 'string' ? p.result.error : '');
+      if (errMsg) {
+        addMsg('error', '❌ ' + errMsg);
       }
     } else if (ev.type === 'stderr') {
-      addToolCard('📋 سجل النظام', ev.text);
+      console.debug('[studio stderr]', ev.text);
     } else if (ev.type === 'done') {
       setRunning(false);
     }
