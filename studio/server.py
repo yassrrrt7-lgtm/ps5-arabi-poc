@@ -20,6 +20,7 @@ import uuid
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
+from datetime import datetime, timezone
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse
 from PIL import Image
@@ -69,6 +70,68 @@ _FILTER_LINE_RE = re.compile(
     r"^this request was blocked by gemini's filters(?:\b|[.!:\s]|$)",
     re.IGNORECASE,
 )
+
+MODEL_PRESETS = {
+    "auto": {"model": "", "effort": ""},
+    "gemini-4-hydrogen-xhigh": {"model": "gemini-4-hydrogen-xhigh", "effort": "xhigh"},
+    "gemini-4-hydrogen-high": {"model": "gemini-4-hydrogen-high", "effort": "high"},
+    "gemini-4-hydrogen-medium": {"model": "gemini-4-hydrogen-medium", "effort": "medium"},
+    "gemini-3.8-flash-high": {"model": "gemini-3.8-flash-high", "effort": "high"},
+    "claude-opus-4-6-thinking": {"model": "claude-opus-4-6-thinking", "effort": ""},
+    "claude-sonnet-4-6": {"model": "claude-sonnet-4-6", "effort": ""},
+}
+
+_USAGE_LINE_RE = re.compile(
+    r"^(?P<group>.+?)(?:\t+|\s{2,})(?P<window>Weekly|Five Hour)\s+Limit\s+Remaining(?:\t+|\s+)(?P<remaining>\d+)%(?:\t+|\s+)(?P<reset_utc>.+?)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _resolve_model_args(model: str, effort: str = "") -> Tuple[str, str]:
+    key = (model or "auto").strip()
+    preset = MODEL_PRESETS.get(key)
+    if preset is not None:
+        resolved_model = preset["model"]
+        resolved_effort = (effort or preset["effort"] or "").strip().lower()
+    else:
+        resolved_model = "" if key == "auto" else key
+        resolved_effort = (effort or "").strip().lower()
+    if resolved_effort not in ("low", "medium", "high", "xhigh", "max"):
+        resolved_effort = ""
+    return resolved_model, resolved_effort
+
+
+def _parse_utc_to_iso(raw_ts: str) -> str:
+    txt = (raw_ts or "").strip()
+    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%d %H:%M UTC", "%Y-%m-%d %H:%M:%S UTC", "%Y-%m-%d %H:%M"):
+        try:
+            dt = datetime.strptime(txt, fmt).replace(tzinfo=timezone.utc)
+            return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            continue
+    return ""
+
+
+def _parse_agy_usage(raw_output: str) -> dict:
+    groups = {
+        "gemini": {"label": "مجموعة Gemini", "raw_name": "Gemini Models", "five_hour": None, "weekly": None},
+        "claude": {"label": "مجموعة Claude و GPT", "raw_name": "Claude and GPT models", "five_hour": None, "weekly": None},
+    }
+    for line in (raw_output or "").replace("\r\n", "\n").splitlines():
+        m = _USAGE_LINE_RE.match(line.strip())
+        if not m:
+            continue
+        grp_name = m.group("group").strip()
+        grp_key = "claude" if ("claude" in grp_name.lower() or "gpt" in grp_name.lower()) else "gemini"
+        win_key = "weekly" if m.group("window").lower() == "weekly" else "five_hour"
+        reset_utc = m.group("reset_utc").strip()
+        groups[grp_key]["raw_name"] = grp_name
+        groups[grp_key][win_key] = {
+            "remaining_pct": int(m.group("remaining")),
+            "reset_utc": reset_utc,
+            "reset_iso": _parse_utc_to_iso(reset_utc),
+        }
+    return groups
 
 
 def _atomic_write_json(path: Path, payload: object):
@@ -589,6 +652,43 @@ async def health():
     return {"ok": True, "free_gb": _get_free_gb()}
 
 
+@app.get("/api/usage")
+async def api_usage():
+    agy_info = check_agy_installed()
+    if not agy_info["installed"]:
+        raise HTTPException(status_code=500, detail="أداة Antigravity CLI (agy) غير مثبتة بعد.")
+    env = os.environ.copy()
+    env["PATH"] = f"{Path.home() / '.local/bin'}:{REPO_ROOT / '.venv/bin'}:{env.get('PATH', '')}"
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            agy_info["path"],
+            "-p",
+            "/usage",
+            cwd=str(REPO_ROOT),
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            env=env,
+        )
+        stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=20.0)
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=504, detail="انتهت مهلة قراءة الرصيد من agy.")
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"تعذر تشغيل agy /usage: {e}")
+
+    raw_out = stdout_b.decode("utf-8", errors="replace").strip()
+    raw_err = stderr_b.decode("utf-8", errors="replace").strip()
+    if proc.returncode != 0 and not raw_out:
+        raise HTTPException(status_code=500, detail=raw_err or f"فشل agy /usage برمز {proc.returncode}")
+
+    groups = _parse_agy_usage(raw_out)
+    return {
+        "ok": True,
+        "raw": raw_out,
+        "fetched_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "groups": groups,
+    }
+
+
 @app.get("/api/status")
 async def api_status():
     is_running = active_job_running or (active_proc is not None and active_proc.returncode is None)
@@ -876,6 +976,7 @@ async def download_exchange_file(filename: str):
 async def run_agent(
     prompt: str = Form(...),
     model: str = Form("auto"),
+    effort: str = Form(""),
     mode: str = Form("auto"),
     screenshot_path: str = Form(""),
     continue_session: bool = Form(True),
@@ -922,8 +1023,11 @@ async def run_agent(
         cmd = [agy_info["path"], "-p", full_prompt, "--output-format", "stream-json"] + (
             ["--dangerously-skip-permissions"] if mode == "auto" else ["--mode", mode]
         )
-        if model and model != "auto":
-            cmd.extend(["--model", model])
+        resolved_model, resolved_effort = _resolve_model_args(model, effort)
+        if resolved_model:
+            cmd.extend(["--model", resolved_model])
+        if resolved_effort:
+            cmd.extend(["--effort", resolved_effort])
         used_continue = False
         if continue_session and current_session_id:
             cmd.extend(["--conversation", current_session_id])
