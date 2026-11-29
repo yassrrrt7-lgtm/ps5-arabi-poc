@@ -8,9 +8,11 @@ import errno
 import hashlib
 import json
 import os
+import shutil
 import socket
 import stat
 import struct
+import subprocess
 import threading
 import time
 from typing import Dict, List, Optional, Tuple
@@ -262,9 +264,21 @@ class PS5ReverseBridge:
                 self.bytes_pushed += len(data)
         return {"ok": True, "title_id": title_id, "path": rel_dest, "bytes": sent}
 
+    @staticmethod
+    def _cleanup_mount():
+        for cmd in (["fusermount", "-uz", MOUNT_POINT], ["fusermount3", "-uz", MOUNT_POINT], ["umount", "-l", MOUNT_POINT]):
+            if shutil.which(cmd[0]):
+                try:
+                    subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=5, check=False)
+                    if cmd[0].startswith("fusermount"):
+                        break
+                except Exception:
+                    pass
+
     def ensure_mounted(self):
         if self.mount_active or FUSE is None:
             return
+        self._cleanup_mount()
         os.makedirs(MOUNT_POINT, exist_ok=True)
         self.mount_active = True
 
@@ -272,6 +286,8 @@ class PS5ReverseBridge:
             try:
                 FUSE(PS5GameFS(self), MOUNT_POINT, nothreads=False, foreground=True, ro=True)
             except Exception:
+                pass
+            finally:
                 self.mount_active = False
 
         threading.Thread(target=_run_fuse, daemon=True).start()
