@@ -453,12 +453,12 @@ function connectWS() {
       else { currentAssistantBubble.textContent += '\n' + ev.text; scrollBottom(); }
     } else if (ev.type === 'agy_event') {
       const p = ev.payload || {};
-      const t = p.type || p.event || '';
+      if (p.conversation_id && !p.response && !p.denied_actions?.length) return; const t = p.type || p.event || '';
       if (t.includes('tool') || p.tool_name || p.command) {
         addToolCard('⚙️ تنفيذ أداة: ' + (p.tool_name || p.name || t), p.input || p.command || p.output || p);
       } else if (t.includes('thought') || p.thinking) {
         addToolCard('🧠 تفكير Antigravity', p.thinking || p.text || p);
-      } else if (p.text || p.content || p.delta || p.result) {
+      } else if (p.response) { addMsg("assistant", p.response); } else if (p.text || p.content || p.delta || p.result) {
         const txt = p.text || p.content || p.delta || p.result;
         const s = typeof txt === 'string' ? txt : JSON.stringify(txt);
         if (!currentAssistantBubble) addMsg('assistant', s);

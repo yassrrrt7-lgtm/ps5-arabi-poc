@@ -183,7 +183,7 @@ async def run_agent(
 
     await broadcast({"type": "user", "text": prompt, "screenshot": screenshot_path})
 
-    cmd = [agy_info["path"], "-p", full_prompt, "--mode", mode, "--output-format", "stream-json"]
+    cmd = [agy_info["path"], "-p", full_prompt, "--output-format", "stream-json"] + (["--dangerously-skip-permissions"] if mode == "auto" else ["--mode", mode])
     if model and model != "auto":
         cmd.extend(["--model", model])
     if continue_session and session_started:
