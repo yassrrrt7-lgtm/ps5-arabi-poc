@@ -1,45 +1,53 @@
 <!DOCTYPE html>
 <html lang="ar" dir="rtl">
 <head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
-<title>PS5 Arabi Hub — جاري التحديث التلقائي...</title>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>PS5 Arabi Bridge v8</title>
 <style>
-  body{margin:0;background:#0d1117;color:#e6edf3;font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;text-align:center;padding:20px;}
-  .box{background:#161b22;border:1px solid #30363d;border-radius:14px;padding:20px;max-width:420px;width:100%;}
-  .err{color:#f85149;margin-top:10px;font-size:13px;}
+  body{margin:0;background:#090C12;color:#E8EEF9;font-family:-apple-system,sans-serif;padding:20px;display:flex;justify-content:center}
+  .card{width:100%;max-width:440px;background:#111622;border:1px solid rgba(255,255,255,.1);border-radius:18px;padding:20px}
+  h2{margin:0 0 8px;font-size:18px}
+  p{margin:0 0 14px;color:#8E9BB5;font-size:13px;line-height:1.6}
+  input{width:100%;box-sizing:border-box;padding:12px;border-radius:12px;border:1px solid rgba(110,168,254,.35);background:#090C12;color:#fff;font-size:15px;direction:ltr;margin-bottom:12px}
+  button{width:100%;padding:12px;border:none;border-radius:12px;font-weight:700;font-size:14px;cursor:pointer;margin-bottom:8px}
+  .go{background:linear-gradient(135deg,#4285F4,#9B72CB,#D96570);color:#fff}
+  .stop{background:#1E273B;color:#FCA5A5;border:1px solid rgba(248,113,113,.3)}
+  .stat{background:#090C12;border-radius:12px;padding:12px;font-size:13px;margin-top:10px;line-height:1.7}
 </style>
 </head>
 <body>
-  <div class="box">
-    <div style="font-size:22px;font-weight:700;margin-bottom:8px;">🎮 PS5 Arabi Hub</div>
-    <div id="msg">⏳ جاري تحميل أحدث نسخة من اللوحة تلقائياً من GitHub...</div>
-    <div id="err" class="err"></div>
-  </div>
+<div class="card">
+  <h2>🚀 جسر السوني — PS5 Arabi v8</h2>
+  <p>الصق عنوان النفق الظاهر في أعلى واجهة الاستوديو (مثال: <code>bore.pub:41234</code>) واضغط ربط.</p>
+  <input id="tun" placeholder="bore.pub:41234">
+  <button class="go" onclick="conn()">🔗 ربط السوني بالاستوديو</button>
+  <button class="stop" onclick="disc()">⏹ فصل الجسر</button>
+  <div class="stat" id="st">جاري قراءة الحالة...</div>
+</div>
 <script>
-(async function(){
-  const repo = (localStorage.getItem('ps5_arabi_repo') || 'yassrrrt7-lgtm/ps5-arabi-poc').trim();
-  const url = `https://raw.githubusercontent.com/${repo}/main/ps5_hub/dashboard.html?t=${Date.now()}`;
-  try {
-    const r = await fetch(url, {cache: 'no-store'});
-    if (!r.ok) throw new Error('HTTP ' + r.status);
-    const html = await r.text();
-    localStorage.setItem('ps5_arabi_cached_ui', html);
-    document.open();
-    document.write(html);
-    document.close();
-  } catch (e) {
-    const cached = localStorage.getItem('ps5_arabi_cached_ui');
-    if (cached) {
-      document.open();
-      document.write(cached);
-      document.close();
-    } else {
-      document.getElementById('msg').textContent = 'تعذّر تحميل اللوحة من GitHub';
-      document.getElementById('err').textContent = e.message + ' — تأكد أن الإنترنت شغّال على الآيفون ثم أعد تحميل الصفحة.';
-    }
-  }
-})();
+async function poll(){
+  try{
+    const d = await (await fetch('/api/status')).json();
+    document.getElementById('st').innerHTML =
+      `الحالة: <b>${d.connected ? '🟢 متصل بالاستوديو' : '🟡 غير متصل'}</b><br>`+
+      `اللعبة الشغّالة: <b>${d.title_id || 'شغّل اللعبة أولاً'}</b><br>`+
+      `التفاصيل: ${d.msg}`;
+  }catch(e){}
+}
+async function conn(){
+  const t = document.getElementById('tun').value.trim();
+  if(!t) return;
+  localStorage.setItem('last_tun', t);
+  await fetch('/api/connect',{method:'POST',body:JSON.stringify({tunnel:t})});
+  poll();
+}
+async function disc(){
+  await fetch('/api/disconnect',{method:'POST'});
+  poll();
+}
+document.getElementById('tun').value = localStorage.getItem('last_tun') || '';
+poll(); setInterval(poll, 2500);
 </script>
 </body>
 </html>

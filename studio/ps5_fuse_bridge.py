@@ -1,0 +1,290 @@
+#!/usr/bin/env python3
+"""
+PS5 Remote Range Bridge + FUSE Virtual Mount (/mnt/ps5_game/)
+Allows Antigravity CLI inside Codespaces to inspect and read ANY running PS5 game
+file on-demand with Smart 256KB Block Caching and ZERO full-game transfer.
+"""
+import errno
+import hashlib
+import json
+import os
+import socket
+import stat
+import struct
+import threading
+import time
+from typing import Dict, List, Optional, Tuple
+
+try:
+    from fuse import FUSE, FuseOSError, Operations
+except ImportError:
+    FUSE = None
+    FuseOSError = OSError
+    Operations = object
+
+
+BLOCK_SIZE = 256 * 1024  # 256 KB smart cache block
+CACHE_ROOT = "/tmp/ps5_cache"
+MOUNT_POINT = "/mnt/ps5_game"
+
+
+def recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("PS5 bridge socket closed")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+class PS5ReverseBridge:
+    """Listens on TCP :9001 for arabi_hub.elf outbound reverse connection."""
+
+    def __init__(self, host: str = "0.0.0.0", port: int = 9001):
+        self.host = host
+        self.port = port
+        self._lock = threading.Lock()
+        self._sock: Optional[socket.socket] = None
+        self.connected = False
+        self.title_id = ""
+        self.ps5_ip = ""
+        self.tree: Dict[str, int] = {}  # "/rel/path" -> size (bytes), -1 for dir
+        self.dirs: Dict[str, List[str]] = {"/": []}
+        self.bytes_pulled = 0
+        self.bytes_pushed = 0
+        self.last_seen = 0.0
+        self.mount_active = False
+        self._server_thread = threading.Thread(target=self._accept_loop, daemon=True)
+        self._server_thread.start()
+
+    def _accept_loop(self):
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind((self.host, self.port))
+        srv.listen(4)
+        while True:
+            try:
+                conn, addr = srv.accept()
+                conn.settimeout(30.0)
+                line = self._read_line(conn)
+                hello = json.loads(line)
+                with self._lock:
+                    if self._sock:
+                        try:
+                            self._sock.close()
+                        except Exception:
+                            pass
+                    self._sock = conn
+                    self.connected = True
+                    self.title_id = hello.get("title_id", "UNKNOWN")
+                    self.ps5_ip = hello.get("ip", addr[0])
+                    self.last_seen = time.time()
+                self.refresh_tree()
+                self.ensure_mounted()
+            except Exception:
+                time.sleep(0.5)
+
+    @staticmethod
+    def _read_line(sock: socket.socket) -> str:
+        data = bytearray()
+        while True:
+            b = sock.recv(1)
+            if not b:
+                raise ConnectionError("EOF waiting for line")
+            if b == b"\n":
+                return data.decode("utf-8", errors="replace").strip()
+            data.extend(b)
+
+    def _rpc(self, cmd: dict, payload: bytes = b"") -> Tuple[dict, bytes]:
+        with self._lock:
+            if not self._sock or not self.connected:
+                raise ConnectionError("PS5 غير متصل بالجسر حالياً")
+            try:
+                header = (json.dumps(cmd, ensure_ascii=False) + "\n").encode("utf-8")
+                self._sock.sendall(header)
+                if payload:
+                    self._sock.sendall(payload)
+                resp_line = self._read_line(self._sock)
+                resp = json.loads(resp_line)
+                bin_len = int(resp.get("bin_len", 0))
+                bin_data = recv_exact(self._sock, bin_len) if bin_len > 0 else b""
+                self.last_seen = time.time()
+                return resp, bin_data
+            except Exception as e:
+                self.connected = False
+                try:
+                    self._sock.close()
+                except Exception:
+                    pass
+                self._sock = None
+                raise ConnectionError(f"انقطع الاتصال مع السوني: {e}")
+
+    def refresh_tree(self) -> int:
+        resp, raw = self._rpc({"cmd": "TREE"})
+        entries = json.loads(raw.decode("utf-8", errors="replace")) if raw else resp.get("entries", [])
+        tree: Dict[str, int] = {"/": -1}
+        dirs: Dict[str, set] = {"/": set()}
+        for item in entries:
+            p = "/" + item["p"].lstrip("/")
+            sz = int(item.get("s", 0))
+            is_dir = bool(item.get("d", False))
+            tree[p] = -1 if is_dir else sz
+            parts = [x for x in p.split("/") if x]
+            cur = ""
+            for i, part in enumerate(parts):
+                parent = cur if cur else "/"
+                cur = cur + "/" + part
+                dirs.setdefault(parent, set()).add(part)
+                if i < len(parts) - 1 or is_dir:
+                    tree.setdefault(cur, -1)
+                    dirs.setdefault(cur, set())
+        self.tree = tree
+        self.dirs = {k: sorted(v) for k, v in dirs.items()}
+        os.makedirs(self._cache_dir(), exist_ok=True)
+        with open(os.path.join(self._cache_dir(), "_tree.json"), "w", encoding="utf-8") as f:
+            json.dump({"title_id": self.title_id, "tree": self.tree, "dirs": self.dirs}, f, ensure_ascii=False)
+        return len(entries)
+
+    def _cache_dir(self) -> str:
+        tid = self.title_id or "DEFAULT"
+        return os.path.join(CACHE_ROOT, tid)
+
+    def _block_path(self, rel_path: str, block_idx: int) -> str:
+        h = hashlib.md5(rel_path.encode("utf-8")).hexdigest()
+        d = os.path.join(self._cache_dir(), "blocks", h[:2], h)
+        os.makedirs(d, exist_ok=True)
+        return os.path.join(d, f"{block_idx}.blk")
+
+    def read_range(self, path: str, offset: int, length: int) -> bytes:
+        file_size = self.tree.get(path, -1)
+        if file_size < 0 or offset >= file_size:
+            return b""
+        end = min(offset + length, file_size)
+        out = bytearray()
+        cur = offset
+        while cur < end:
+            blk_idx = cur // BLOCK_SIZE
+            blk_start = blk_idx * BLOCK_SIZE
+            blk_len = min(BLOCK_SIZE, file_size - blk_start)
+            blk_file = self._block_path(path, blk_idx)
+            if os.path.exists(blk_file):
+                with open(blk_file, "rb") as f:
+                    blk_data = f.read()
+            else:
+                _, blk_data = self._rpc({
+                    "cmd": "RANGE",
+                    "path": path.lstrip("/"),
+                    "offset": blk_start,
+                    "length": blk_len,
+                })
+                self.bytes_pulled += len(blk_data)
+                tmp = blk_file + ".tmp"
+                with open(tmp, "wb") as f:
+                    f.write(blk_data)
+                os.replace(tmp, blk_file)
+            slice_start = cur - blk_start
+            slice_end = min(len(blk_data), end - blk_start)
+            out.extend(blk_data[slice_start:slice_end])
+            cur += (slice_end - slice_start)
+            if slice_end <= slice_start:
+                break
+        return bytes(out)
+
+    def push_backport(self, title_id: str, local_file: str, rel_dest: str) -> dict:
+        if not os.path.isfile(local_file):
+            raise FileNotFoundError(f"الملف غير موجود: {local_file}")
+        total = os.path.getsize(local_file)
+        chunk_size = 512 * 1024
+        sent = 0
+        with open(local_file, "rb") as f:
+            while True:
+                data = f.read(chunk_size)
+                if not data:
+                    break
+                is_last = (sent + len(data) >= total)
+                resp, _ = self._rpc({
+                    "cmd": "PUSH",
+                    "title_id": title_id,
+                    "path": rel_dest.lstrip("/"),
+                    "offset": sent,
+                    "bin_len": len(data),
+                    "final": 1 if is_last else 0,
+                }, payload=data)
+                if not resp.get("ok"):
+                    raise RuntimeError(resp.get("error", "فشل دفع الملف إلى السوني"))
+                sent += len(data)
+                self.bytes_pushed += len(data)
+        return {"ok": True, "title_id": title_id, "path": rel_dest, "bytes": sent}
+
+    def ensure_mounted(self):
+        if self.mount_active or FUSE is None:
+            return
+        os.makedirs(MOUNT_POINT, exist_ok=True)
+        self.mount_active = True
+
+        def _run_fuse():
+            try:
+                FUSE(PS5GameFS(self), MOUNT_POINT, nothreads=False, foreground=True, ro=True)
+            except Exception:
+                self.mount_active = False
+
+        threading.Thread(target=_run_fuse, daemon=True).start()
+
+    def status(self) -> dict:
+        return {
+            "connected": self.connected,
+            "title_id": self.title_id,
+            "ps5_ip": self.ps5_ip,
+            "files_indexed": sum(1 for v in self.tree.values() if v >= 0),
+            "bytes_pulled": self.bytes_pulled,
+            "bytes_pushed": self.bytes_pushed,
+            "mount_point": MOUNT_POINT if self.mount_active else None,
+            "last_seen": self.last_seen,
+        }
+
+
+class PS5GameFS(Operations):
+    """Read-only FUSE filesystem backed by PS5ReverseBridge + Smart 256KB Cache."""
+
+    def __init__(self, bridge: PS5ReverseBridge):
+        self.bridge = bridge
+
+    def getattr(self, path: str, fh=None):
+        if path not in self.bridge.tree:
+            raise FuseOSError(errno.ENOENT)
+        sz = self.bridge.tree[path]
+        now = int(time.time())
+        if sz < 0:
+            return {
+                "st_mode": stat.S_IFDIR | 0o555,
+                "st_nlink": 2,
+                "st_size": 4096,
+                "st_ctime": now,
+                "st_mtime": now,
+                "st_atime": now,
+            }
+        return {
+            "st_mode": stat.S_IFREG | 0o444,
+            "st_nlink": 1,
+            "st_size": sz,
+            "st_ctime": now,
+            "st_mtime": now,
+            "st_atime": now,
+        }
+
+    def readdir(self, path: str, fh):
+        if path not in self.bridge.dirs:
+            raise FuseOSError(errno.ENOENT)
+        return [".", ".."] + self.bridge.dirs[path]
+
+    def open(self, path: str, flags):
+        if path not in self.bridge.tree or self.bridge.tree[path] < 0:
+            raise FuseOSError(errno.ENOENT)
+        return 0
+
+    def read(self, path: str, size: int, offset: int, fh):
+        try:
+            return self.bridge.read_range(path, offset, size)
+        except Exception:
+            raise FuseOSError(errno.EIO)

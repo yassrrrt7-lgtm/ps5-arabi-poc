@@ -1,0 +1,25 @@
+{
+  "name": "PS5 Arabi Studio (Antigravity + V4)",
+  "image": "mcr.microsoft.com/devcontainers/python:3.12-bookworm",
+  "runArgs": [
+    "--device", "/dev/fuse",
+    "--cap-add", "SYS_ADMIN",
+    "--security-opt", "apparmor:unconfined"
+  ],
+  "postCreateCommand": "bash .devcontainer/setup.sh",
+  "postAttachCommand": "bash studio/start_studio.sh",
+  "forwardPorts": [3000],
+  "portsAttributes": {
+    "3000": {
+      "label": "PS5 Arabi Studio (واجهة Antigravity العربية)",
+      "onAutoForward": "openBrowser"
+    }
+  },
+  "customizations": {
+    "vscode": {
+      "settings": {
+        "terminal.integrated.defaultProfile.linux": "bash"
+      }
+    }
+  }
+}
