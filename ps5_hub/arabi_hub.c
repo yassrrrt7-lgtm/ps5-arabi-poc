@@ -9,6 +9,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <poll.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdio.h>
@@ -17,6 +18,7 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/time.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "dashboard_html.h"
@@ -228,6 +230,42 @@ static void walk_dir_json(const char *base, const char *rel, StrBuf *sb, int *fi
     closedir(d);
 }
 
+static int connect_with_timeout(int sock, const struct sockaddr *sa, socklen_t salen, int timeout_ms) {
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags < 0) return -1;
+    if (fcntl(sock, F_SETFL, flags | O_NONBLOCK) < 0) return -1;
+
+    int rc = connect(sock, sa, salen);
+    if (rc == 0) {
+        fcntl(sock, F_SETFL, flags);
+        return 0;
+    }
+    if (errno != EINPROGRESS) {
+        fcntl(sock, F_SETFL, flags);
+        return -1;
+    }
+
+    struct pollfd pfd;
+    pfd.fd = sock;
+    pfd.events = POLLOUT;
+    pfd.revents = 0;
+    rc = poll(&pfd, 1, timeout_ms);
+    if (rc <= 0) {
+        fcntl(sock, F_SETFL, flags);
+        return -1;
+    }
+
+    int so_err = 0;
+    socklen_t err_len = sizeof(so_err);
+    if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &so_err, &err_len) != 0 || so_err != 0) {
+        fcntl(sock, F_SETFL, flags);
+        return -1;
+    }
+
+    fcntl(sock, F_SETFL, flags);
+    return 0;
+}
+
 static void *bridge_thread_fn(void *arg) {
     (void)arg;
     unsigned char *io_buf = malloc(CHUNK_BUF_SIZE);
@@ -235,11 +273,8 @@ static void *bridge_thread_fn(void *arg) {
 
     while (g_bridge_running) {
         if (!detect_running_game(g_active_title, sizeof(g_active_title), g_active_app0, sizeof(g_active_app0))) {
-            g_active_title[0] = '\0';
+            snprintf(g_active_title, sizeof(g_active_title), "IDLE");
             g_active_app0[0] = '\0';
-            snprintf(g_status_msg, sizeof(g_status_msg), "شغّل اللعبة أولاً — إعادة الفحص تلقائياً...");
-            sleep(2);
-            continue;
         }
 
         if (!g_tunnel_host[0] || g_tunnel_port <= 0) {
@@ -271,12 +306,12 @@ static void *bridge_thread_fn(void *arg) {
 
         int keepalive = 1;
         setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
-        struct timeval rcv_tv = { .tv_sec = 35, .tv_usec = 0 };
+        struct timeval rcv_tv = { .tv_sec = 25, .tv_usec = 0 };
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
-        struct timeval snd_tv = { .tv_sec = 15, .tv_usec = 0 };
+        struct timeval snd_tv = { .tv_sec = 10, .tv_usec = 0 };
         setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
 
-        if (connect(sock, (struct sockaddr *)&sa, sizeof(sa)) != 0) {
+        if (connect_with_timeout(sock, (struct sockaddr *)&sa, sizeof(sa), 8000) != 0) {
             close(sock);
             snprintf(g_status_msg, sizeof(g_status_msg), "بانتظار الاستوديو على %s:%d...", g_tunnel_host, g_tunnel_port);
             sleep(3);
@@ -288,7 +323,11 @@ static void *bridge_thread_fn(void *arg) {
         pthread_mutex_unlock(&g_sock_lock);
 
         g_bridge_connected = 1;
-        snprintf(g_status_msg, sizeof(g_status_msg), "متصل بالاستوديو! اللعبة: %s", g_active_title);
+        if (strcmp(g_active_title, "IDLE") == 0) {
+            snprintf(g_status_msg, sizeof(g_status_msg), "متصل بالاستوديو! (في القائمة الرئيسية — افتح لعبة)");
+        } else {
+            snprintf(g_status_msg, sizeof(g_status_msg), "متصل بالاستوديو! اللعبة: %s", g_active_title);
+        }
 
         char hello[256];
         snprintf(hello, sizeof(hello), "{\"title_id\":\"%s\",\"ip\":\"ps5\"}\n", g_active_title);
@@ -302,16 +341,51 @@ static void *bridge_thread_fn(void *arg) {
             continue;
         }
 
+        time_t last_rx = time(NULL);
         char line[4096];
-        while (g_bridge_running && recv_line(sock, line, sizeof(line)) > 0) {
+        while (g_bridge_running) {
+            struct pollfd pfd;
+            pfd.fd = sock;
+            pfd.events = POLLIN;
+            pfd.revents = 0;
+            int prc = poll(&pfd, 1, 2000);
+            if (prc < 0) {
+                if (errno == EINTR) continue;
+                break;
+            }
+            if (prc == 0) {
+                /* Periodic check while idle: detect game launch/exit/switch within 2s */
+                char cur_title[64] = "", cur_app0[MAX_PATH_LEN] = "";
+                if (!detect_running_game(cur_title, sizeof(cur_title), cur_app0, sizeof(cur_app0))) {
+                    snprintf(cur_title, sizeof(cur_title), "IDLE");
+                }
+                if (strcmp(cur_title, g_active_title) != 0) {
+                    break;
+                }
+                if ((long)(time(NULL) - last_rx) >= 25) {
+                    /* No heartbeat/data within SO_RCVTIMEO window (25s) -> reconnect */
+                    break;
+                }
+                continue;
+            }
+            if (pfd.revents & (POLLERR | POLLHUP | POLLNVAL)) {
+                break;
+            }
+            if (recv_line(sock, line, sizeof(line)) <= 0) {
+                break;
+            }
+            last_rx = time(NULL);
+
             char cmd[32] = "";
             json_get_str(line, "cmd", cmd, sizeof(cmd));
 
             if (strcmp(cmd, "PING") == 0) {
                 char cur_title[64] = "", cur_app0[MAX_PATH_LEN] = "";
-                if (!detect_running_game(cur_title, sizeof(cur_title), cur_app0, sizeof(cur_app0)) ||
-                    strcmp(cur_title, g_active_title) != 0) {
-                    /* Game exited or switched: reconnect immediately with updated title_id */
+                if (!detect_running_game(cur_title, sizeof(cur_title), cur_app0, sizeof(cur_app0))) {
+                    snprintf(cur_title, sizeof(cur_title), "IDLE");
+                }
+                if (strcmp(cur_title, g_active_title) != 0) {
+                    /* Game opened, exited, or switched: reconnect immediately with updated title_id */
                     break;
                 }
                 const char *pong = "{\"ok\":true}\n";
@@ -320,7 +394,9 @@ static void *bridge_thread_fn(void *arg) {
                 StrBuf sb = {0};
                 sb_append(&sb, "[");
                 int first = 1;
-                walk_dir_json(g_active_app0, "", &sb, &first);
+                if (g_active_app0[0]) {
+                    walk_dir_json(g_active_app0, "", &sb, &first);
+                }
                 sb_append(&sb, "]");
                 char hdr[128];
                 snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"bin_len\":%zu}\n", sb.len);
@@ -334,14 +410,16 @@ static void *bridge_thread_fn(void *arg) {
                 long long req_len = json_get_ll(line, "length", 0);
                 if (req_len > CHUNK_BUF_SIZE) req_len = CHUNK_BUF_SIZE;
 
-                char full[MAX_PATH_LEN];
-                snprintf(full, sizeof(full), "%s/%s", g_active_app0, rel);
-                int fd = open(full, O_RDONLY);
                 ssize_t got = 0;
-                if (fd >= 0 && req_len > 0) {
-                    got = pread(fd, io_buf, (size_t)req_len, (off_t)off);
-                    if (got < 0) got = 0;
-                    close(fd);
+                if (g_active_app0[0]) {
+                    char full[MAX_PATH_LEN];
+                    snprintf(full, sizeof(full), "%s/%s", g_active_app0, rel);
+                    int fd = open(full, O_RDONLY);
+                    if (fd >= 0 && req_len > 0) {
+                        got = pread(fd, io_buf, (size_t)req_len, (off_t)off);
+                        if (got < 0) got = 0;
+                        close(fd);
+                    }
                 }
                 char hdr[128];
                 snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"bin_len\":%zd}\n", got);
@@ -546,7 +624,10 @@ static void handle_http_client(int cfd) {
     req[n] = '\0';
 
     if (strncmp(req, "GET /api/status", 15) == 0) {
-        detect_running_game(g_active_title, sizeof(g_active_title), g_active_app0, sizeof(g_active_app0));
+        if (!detect_running_game(g_active_title, sizeof(g_active_title), g_active_app0, sizeof(g_active_app0))) {
+            snprintf(g_active_title, sizeof(g_active_title), "IDLE");
+            g_active_app0[0] = '\0';
+        }
         char body[512];
         snprintf(body, sizeof(body),
                  "{\"connected\":%s,\"running\":%s,\"title_id\":\"%s\",\"tunnel\":\"%s:%d\",\"msg\":\"%s\"}",

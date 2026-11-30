@@ -102,9 +102,19 @@ if command -v bore >/dev/null 2>&1; then
       while true; do
         rotate_fn /tmp/bore_tunnel.log
         rotate_fn /tmp/bore_supervisor.log
-        : > /tmp/bore_tunnel.log
-        bore local 9001 --to bore.pub --port 47855 >> /tmp/bore_tunnel.log 2>&1 || true
-        if ! grep -q "listening at bore\.pub:47855" /tmp/bore_tunnel.log 2>/dev/null; then
+        got_static=0
+        for attempt in 1 2 3 4 5; do
+          : > /tmp/bore_tunnel.log
+          bore local 9001 --to bore.pub --port 47855 >> /tmp/bore_tunnel.log 2>&1 || true
+          if grep -q "listening at bore\.pub:47855" /tmp/bore_tunnel.log 2>/dev/null; then
+            got_static=1
+            break
+          fi
+          if [ "$attempt" -lt 5 ]; then
+            sleep 3
+          fi
+        done
+        if [ "$got_static" -eq 0 ]; then
           : > /tmp/bore_tunnel.log
           bore local 9001 --to bore.pub >> /tmp/bore_tunnel.log 2>&1 || true
         fi

@@ -98,7 +98,7 @@ class PS5ReverseBridge:
 
     def _heartbeat_loop(self):
         while True:
-            time.sleep(15)
+            time.sleep(10)
             if not self.connected:
                 continue
             try:
@@ -124,6 +124,7 @@ class PS5ReverseBridge:
                 hello = json.loads(line)
                 conn.settimeout(30.0)
                 new_title = hello.get("title_id", "UNKNOWN")
+                is_idle = (not new_title) or (new_title == "IDLE")
                 title_changed = False
                 with self._lock:
                     if self._sock:
@@ -139,15 +140,19 @@ class PS5ReverseBridge:
                     self.title_id = new_title
                     self.ps5_ip = hello.get("ip", addr[0])
                     self.last_seen = time.time()
-                if title_changed:
+                    if is_idle:
+                        self.tree = {}
+                        self.dirs = {"/": []}
+                if title_changed or is_idle:
                     self.cleanup_mounts()
-                self.refresh_tree()
-                try:
-                    self.refresh_pkg_stat()
-                except Exception:
-                    pass
-                self.ensure_mounted()
-                self.ensure_pkg_mounted()
+                if not is_idle:
+                    self.refresh_tree()
+                    try:
+                        self.refresh_pkg_stat()
+                    except Exception:
+                        pass
+                    self.ensure_mounted()
+                    self.ensure_pkg_mounted()
             except Exception:
                 if conn is not None and not assigned:
                     try:
@@ -424,7 +429,7 @@ class PS5ReverseBridge:
         self._pkg_mounted_title_id = ""
 
     def ensure_mounted(self):
-        if FUSE is None:
+        if FUSE is None or not self.title_id or self.title_id == "IDLE":
             return
         if self.mount_active and self._mounted_title_id == self.title_id:
             return
@@ -444,7 +449,7 @@ class PS5ReverseBridge:
         threading.Thread(target=_run_fuse, daemon=True).start()
 
     def ensure_pkg_mounted(self):
-        if FUSE is None:
+        if FUSE is None or not self.title_id or self.title_id == "IDLE":
             return
         if self.pkg_mount_active and self._pkg_mounted_title_id == self.title_id:
             return

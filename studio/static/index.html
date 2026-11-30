@@ -1732,7 +1732,11 @@ async function pollStatus() {
     const lbl = document.getElementById('ps5Label');
     if (d.ps5 && d.ps5.connected) {
       dot.className = 'dot online';
-      lbl.textContent = `PS5 متصل (${d.ps5.title_id}) — ${d.ps5.files_indexed} ملف`;
+      if (!d.ps5.title_id || d.ps5.title_id === 'IDLE') {
+        lbl.textContent = '🟢 PS5 متصل (في القائمة الرئيسية — افتح لعبة)';
+      } else {
+        lbl.textContent = `PS5 متصل (${d.ps5.title_id}) — ${d.ps5.files_indexed} ملف`;
+      }
     } else {
       dot.className = 'dot';
       lbl.textContent = 'PS5 غير متصل (أو مفصول لتوفير النت)';
@@ -2270,9 +2274,11 @@ async function loadUsage() {
     const ps5Badge = ps5Connected
       ? '<span class="monitor-badge online">🟢 متصل بالسوني</span>'
       : '<span class="monitor-badge offline">⚪ غير متصل</span>';
-    const runningGame = ps5.title_id
+    const runningGame = (ps5.title_id && ps5.title_id !== 'IDLE')
       ? `<b style="font-family:'JetBrains Mono',monospace;color:var(--accent)">${escapeHtml(ps5.title_id)}</b>`
-      : '<span style="color:var(--muted)">لا توجد لعبة مفتوحة</span>';
+      : (ps5Connected
+          ? '<span style="color:var(--green)">في القائمة الرئيسية — افتح لعبة</span>'
+          : '<span style="color:var(--muted)">لا توجد لعبة مفتوحة</span>');
     const tgStatus = ps5.telegram_configured
       ? '<span style="color:var(--green);font-weight:600">🟢 مفعّل وشغّال</span>'
       : '<span style="color:var(--muted)">⚪ غير مضبوط (بدون TG_BOT_TOKEN)</span>';
