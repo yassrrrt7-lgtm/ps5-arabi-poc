@@ -22,3 +22,4 @@ description: Compact core reference for PS5/PS4 FUSE paths, ps5_cli.py commands,
 - `ps5_send_file <file_path> "<caption_ar>"` — Send JSON/report to Telegram & `workspace/exchange/`.
 - `ps5_push_backport <TITLE_ID> <local_file> <rel_dest_path>` — Push PS5 modified file to `/data/homebrew/backports/<TITLE_ID>/`.
 - `ps5_push_pkg <local_pkg_file> [remote_filename]` — Push PS4 `.pkg` to `/data/pkg/` on PS5.
+- للملفات الأكبر من 5 MB استخدم `ps5_pull_file` دائماً بدل النسخ عبر FUSE.

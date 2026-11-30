@@ -5,6 +5,7 @@ CLI helpers on PATH for Antigravity CLI (agy):
   - ps5_send_file <file_path> "<caption_ar>"
   - ps5_push_backport <TITLE_ID> <local_file> <rel_dest_path>
   - ps5_push_pkg <local_pkg_file> [remote_filename]
+  - ps5_pull_file <rel_path> <local_out_path>
   - ps5_status
 """
 import json
@@ -89,6 +90,18 @@ def ps5_push_pkg(local_file: str, remote_filename: str = "") -> dict:
     return data
 
 
+def ps5_pull_file(rel_path: str, local_out_path: str) -> dict:
+    r = requests.post(
+        f"{STUDIO_URL}/api/ps5/pull_file",
+        json={"rel_path": rel_path, "local_out_path": os.path.abspath(local_out_path)},
+        timeout=3600,
+    )
+    data = r.json()
+    if r.status_code != 200 or not data.get("ok"):
+        raise RuntimeError(f"ERROR: {data}")
+    return data
+
+
 def status():
     r = requests.get(f"{STUDIO_URL}/api/status", timeout=10)
     print(json.dumps(r.json(), ensure_ascii=False, indent=2))
@@ -96,7 +109,7 @@ def status():
 
 def main():
     if len(sys.argv) < 2:
-        print("Usage: ps5_cli.py <ps5_notify|ps5_send_file|ps5_push_backport|ps5_push_pkg|ps5_status> [args...]")
+        print("Usage: ps5_cli.py <ps5_notify|ps5_send_file|ps5_push_backport|ps5_push_pkg|ps5_pull_file|ps5_status> [args...]")
         sys.exit(1)
     cmd = sys.argv[1]
     if cmd == "ps5_notify":
@@ -111,6 +124,16 @@ def main():
             sys.exit(1)
         try:
             res = ps5_push_pkg(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "")
+            print(json.dumps(res, ensure_ascii=False))
+        except Exception as e:
+            print(f"ERROR: {e}", file=sys.stderr)
+            sys.exit(1)
+    elif cmd == "ps5_pull_file":
+        if len(sys.argv) < 4:
+            print("Usage: ps5_cli.py ps5_pull_file <rel_path> <local_out_path>", file=sys.stderr)
+            sys.exit(1)
+        try:
+            res = ps5_pull_file(sys.argv[2], sys.argv[3])
             print(json.dumps(res, ensure_ascii=False))
         except Exception as e:
             print(f"ERROR: {e}", file=sys.stderr)

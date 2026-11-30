@@ -293,6 +293,92 @@ class PS5ReverseBridge:
                 self.bytes_pushed += len(data)
         return {"ok": True, "title_id": title_id, "path": rel_dest, "bytes": sent}
 
+    def ps5_pull_file(self, rel_path: str, local_out_path: str, progress_cb=None) -> dict:
+        clean_rel = rel_path.lstrip("/")
+        out_path = os.path.abspath(local_out_path)
+        os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+        offset = os.path.getsize(out_path) if os.path.isfile(out_path) else 0
+
+        with self._lock:
+            if not self._sock or not self.connected:
+                raise ConnectionError("PS5 غير متصل بالجسر حالياً")
+            try:
+                header = (json.dumps({
+                    "cmd": "STREAM_PULL",
+                    "path": clean_rel,
+                    "offset": offset,
+                }, ensure_ascii=False) + "\n").encode("utf-8")
+                self._sock.sendall(header)
+                resp_line = self._read_line(self._sock)
+                resp = json.loads(resp_line)
+            except Exception as e:
+                self.connected = False
+                try:
+                    self._sock.close()
+                except Exception:
+                    pass
+                self._sock = None
+                raise ConnectionError(f"انقطع الاتصال مع السوني: {e}")
+
+            if not resp.get("ok"):
+                self.last_seen = time.time()
+                raise RuntimeError(resp.get("error", "فشل سحب الملف من السوني"))
+
+            remaining = int(resp.get("size", 0))
+            total_size = offset + remaining
+            self.last_seen = time.time()
+
+            if remaining <= 0:
+                if progress_cb and total_size > 0:
+                    progress_cb(total_size, total_size)
+                return {
+                    "ok": True,
+                    "path": clean_rel,
+                    "local_path": out_path,
+                    "bytes": total_size,
+                    "resumed_from": offset,
+                    "pulled": 0,
+                }
+
+            pulled = 0
+            last_cb = 0.0
+            mode = "ab" if offset > 0 else "wb"
+            try:
+                with open(out_path, mode) as f:
+                    while pulled < remaining:
+                        to_recv = min(256 * 1024, remaining - pulled)
+                        chunk = self._sock.recv(to_recv)
+                        if not chunk:
+                            raise ConnectionError("EOF أثناء تدفق الملف")
+                        f.write(chunk)
+                        pulled += len(chunk)
+                        self.bytes_pulled += len(chunk)
+                        self.last_seen = time.time()
+                        now = time.time()
+                        if progress_cb and (now - last_cb >= 0.35 or pulled >= remaining):
+                            last_cb = now
+                            progress_cb(offset + pulled, total_size)
+                    f.flush()
+            except Exception as e:
+                self.connected = False
+                try:
+                    self._sock.close()
+                except Exception:
+                    pass
+                self._sock = None
+                raise ConnectionError(f"انقطع الاتصال مع السوني أثناء السحب: {e}")
+
+            return {
+                "ok": True,
+                "path": clean_rel,
+                "local_path": out_path,
+                "bytes": offset + pulled,
+                "resumed_from": offset,
+                "pulled": pulled,
+            }
+
+    pull_file = ps5_pull_file
+
     def refresh_pkg_stat(self, title_id: str = "") -> dict:
         cmd = {"cmd": "PKG_STAT"}
         if title_id:

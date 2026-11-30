@@ -1034,6 +1034,50 @@ async def api_ps5_push(body: dict):
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@app.post("/api/ps5/pull_file")
+async def api_ps5_pull_file(body: dict):
+    rel_path = (body.get("rel_path") or "").strip()
+    local_out = (body.get("local_out_path") or "").strip()
+    if not rel_path or not local_out:
+        raise HTTPException(status_code=400, detail="rel_path and local_out_path are required")
+    loop = asyncio.get_running_loop()
+    cid = _upsert_chat_message("notify", f"⬇️ جاري سحب الملف بسرعة عالية: {rel_path} ...", status="running")
+    await broadcast({"type": "notify", "chat_id": cid, "text": f"⬇️ جاري سحب الملف بسرعة عالية: {rel_path} ..."})
+    last_pct = [-1]
+    t0 = time.time()
+
+    def _on_progress(done: int, total: int):
+        if total <= 0:
+            return
+        pct = int(done * 100 // total)
+        if pct == last_pct[0] and done < total:
+            return
+        last_pct[0] = pct
+        elapsed = max(0.01, time.time() - t0)
+        mb_s = (done / (1024 * 1024)) / elapsed
+        bar_fill = pct // 10
+        bar = "█" * bar_fill + "░" * (10 - bar_fill)
+        txt = f"⬇️ سحب {rel_path}: [{bar}] {pct}% ({done / (1024 * 1024):.1f}/{total / (1024 * 1024):.1f} MB — {mb_s:.1f} MB/s)"
+        _upsert_chat_message("notify", txt, msg_id=cid, status="running")
+        loop.call_soon_threadsafe(
+            lambda t=txt: asyncio.create_task(broadcast({"type": "notify", "chat_id": cid, "text": t}))
+        )
+
+    try:
+        res = await asyncio.to_thread(bridge.ps5_pull_file, rel_path, local_out, _on_progress)
+        elapsed = max(0.01, time.time() - t0)
+        mb_s = (res["pulled"] / (1024 * 1024)) / elapsed if res["pulled"] > 0 else 0.0
+        done_txt = f"✅ تم سحب الملف: {rel_path} ({res['bytes']:,} بايت — {mb_s:.1f} MB/s)"
+        _upsert_chat_message("notify", done_txt, msg_id=cid, status="done")
+        await broadcast({"type": "notify", "chat_id": cid, "text": done_txt})
+        return res
+    except Exception as e:
+        err_txt = f"❌ تعذر سحب الملف {rel_path}: {e}"
+        _upsert_chat_message("notify", err_txt, msg_id=cid, status="error")
+        await broadcast({"type": "notify", "chat_id": cid, "text": err_txt})
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.post("/api/ps5/push_pkg")
 async def api_ps5_push_pkg(body: dict):
     try:

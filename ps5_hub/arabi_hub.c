@@ -26,6 +26,7 @@
 #define HTTP_PORT 8080
 #define MAX_PATH_LEN 1024
 #define CHUNK_BUF_SIZE (512 * 1024)
+#define STREAM_CHUNK_SIZE (256 * 1024)
 
 static char g_tunnel_host[128] = "159.223.110.159";
 static int g_tunnel_port = 47855;
@@ -425,6 +426,63 @@ static void *bridge_thread_fn(void *arg) {
                 snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"bin_len\":%zd}\n", got);
                 send_all(sock, hdr, strlen(hdr));
                 if (got > 0) send_all(sock, io_buf, (size_t)got);
+            } else if (strcmp(cmd, "STREAM_PULL") == 0) {
+                char rel[MAX_PATH_LEN] = "";
+                json_get_str(line, "path", rel, sizeof(rel));
+                long long off = json_get_ll(line, "offset", 0);
+                const char *p_rel = rel;
+                while (*p_rel == '/') p_rel++;
+
+                int fd = -1;
+                struct stat st;
+                int open_ok = 0;
+                if (g_active_app0[0] && p_rel[0] && strstr(p_rel, "..") == NULL && off >= 0) {
+                    char full[MAX_PATH_LEN];
+                    snprintf(full, sizeof(full), "%s/%s", g_active_app0, p_rel);
+                    fd = open(full, O_RDONLY);
+                    if (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+                        if (off == 0 || lseek(fd, (off_t)off, SEEK_SET) == (off_t)off) {
+                            open_ok = 1;
+                        }
+                    }
+                }
+                if (!open_ok) {
+                    if (fd >= 0) close(fd);
+                    const char *err = "{\"ok\":false,\"error\":\"cannot open file\"}\n";
+                    if (send_all(sock, err, strlen(err)) != 0) break;
+                    continue;
+                }
+
+                long long fsize = (long long)st.st_size;
+                long long remaining = (off < fsize) ? (fsize - off) : 0;
+                char hdr[128];
+                snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"size\":%lld}\n", remaining);
+                if (send_all(sock, hdr, strlen(hdr)) != 0) {
+                    close(fd);
+                    break;
+                }
+
+                long long sent_total = 0;
+                int stream_err = 0;
+                while (sent_total < remaining) {
+                    size_t to_read = STREAM_CHUNK_SIZE;
+                    if ((long long)to_read > remaining - sent_total) {
+                        to_read = (size_t)(remaining - sent_total);
+                    }
+                    ssize_t n = read(fd, io_buf, to_read);
+                    if (n <= 0) {
+                        stream_err = 1;
+                        break;
+                    }
+                    if (send_all(sock, io_buf, (size_t)n) != 0) {
+                        stream_err = 1;
+                        break;
+                    }
+                    sent_total += n;
+                }
+                close(fd);
+                if (stream_err) break;
+                last_rx = time(NULL);
             } else if (strcmp(cmd, "PUSH") == 0) {
                 char tid[64] = "", rel[MAX_PATH_LEN] = "";
                 json_get_str(line, "title_id", tid, sizeof(tid));
