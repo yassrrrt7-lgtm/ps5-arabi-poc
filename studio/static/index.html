@@ -630,9 +630,15 @@
     <button class="icon-btn" onclick="closeDrawer()">✕</button>
   </div>
   <label class="cta-btn sec" style="text-align:center;display:block;margin-bottom:8px;flex:0 0 auto;">
-    ⬆️ رفع ملف مترجم من Gemini أو خط .ttf
+    ⬆️ رفع ملف مترجم أو ملف لعبة كبير
     <input type="file" hidden onchange="handleFileUpload(this)">
   </label>
+  <div id="uploadProgWrap" style="display:none;background:rgba(255,255,255,0.04);border:1px solid var(--border);border-radius:10px;padding:8px 10px;margin-bottom:8px;font-size:12px">
+    <div id="uploadProgText" style="margin-bottom:5px;color:var(--text)">جاري الرفع...</div>
+    <div style="height:6px;background:rgba(255,255,255,0.08);border-radius:6px;overflow:hidden">
+      <div id="uploadProgFill" style="height:100%;width:0%;background:linear-gradient(90deg,#34d399,#60a5fa);transition:width .15s"></div>
+    </div>
+  </div>
   <button class="icon-btn" onclick="refreshFiles()" style="justify-content:center">🔄 تحديث قائمة الملفات</button>
   <div class="file-list" id="fileList"></div>
 </aside>
@@ -2016,18 +2022,83 @@ function clearAttachment() {
 
 async function handleFileUpload(input) {
   if (!input.files || !input.files[0]) return;
-  const fd = new FormData();
-  fd.append('file', input.files[0]);
-  fd.append('kind', 'exchange');
+  const file = input.files[0];
+  const CHUNK_SIZE = 4 * 1024 * 1024;
+  const progWrap = document.getElementById('uploadProgWrap');
+  const progText = document.getElementById('uploadProgText');
+  const progFill = document.getElementById('uploadProgFill');
+
   try {
-    const r = await fetch('/api/upload', { method: 'POST', body: fd });
-    const d = await r.json();
-    if (r.ok && d.ok) {
+    if (file.size <= CHUNK_SIZE) {
+      const fd = new FormData();
+      fd.append('file', file);
+      fd.append('kind', 'exchange');
+      const r = await fetch('/api/upload', { method: 'POST', body: fd });
+      const d = await r.json();
+      if (r.ok && d.ok) {
+        refreshFiles();
+        promptInput.value = (promptInput.value ? promptInput.value + '\n' : '') + `رفعت لك الملف: ${d.path}`;
+        autoResizeComposer();
+      } else {
+        addMsg('error', '❌ ' + (d.detail || 'فشل رفع الملف'), { retryable: false });
+      }
+      input.value = '';
+      return;
+    }
+
+    const totalChunks = Math.ceil(file.size / CHUNK_SIZE);
+    const uploadId = 'up_' + Date.now() + '_' + Math.random().toString(36).slice(2, 8);
+    progWrap.style.display = 'block';
+    progFill.style.width = '0%';
+    const t0 = Date.now();
+    let uploadedBytes = 0;
+    let lastResult = null;
+
+    for (let idx = 0; idx < totalChunks; idx++) {
+      const start = idx * CHUNK_SIZE;
+      const end = Math.min(file.size, start + CHUNK_SIZE);
+      const blob = file.slice(start, end);
+      let okChunk = false;
+
+      for (let retry = 0; retry < 4; retry++) {
+        try {
+          const fd = new FormData();
+          fd.append('file', blob, file.name);
+          fd.append('upload_id', uploadId);
+          fd.append('chunk_index', String(idx));
+          fd.append('total_chunks', String(totalChunks));
+          fd.append('filename', file.name);
+          const r = await fetch('/api/upload_chunk', { method: 'POST', body: fd });
+          const d = await r.json();
+          if (r.ok && d.ok) {
+            lastResult = d;
+            okChunk = true;
+            break;
+          }
+        } catch (_) {}
+        if (retry < 3) await new Promise(res => setTimeout(res, 1500));
+      }
+
+      if (!okChunk) {
+        progText.textContent = `❌ فشل رفع القطعة ${idx + 1}/${totalChunks}`;
+        addMsg('error', `❌ تعذر إكمال رفع ${file.name} عند القطعة ${idx + 1}/${totalChunks}`, { retryable: false });
+        input.value = '';
+        return;
+      }
+
+      uploadedBytes += (end - start);
+      const pct = Math.min(100, Math.round((uploadedBytes / file.size) * 100));
+      const sec = Math.max(0.1, (Date.now() - t0) / 1000);
+      const mbps = (uploadedBytes / (1024 * 1024) / sec).toFixed(2);
+      progFill.style.width = pct + '%';
+      progText.textContent = `⬆️ ${file.name}: ${pct}% (${idx + 1}/${totalChunks}) — ${mbps} MB/s`;
+    }
+
+    if (lastResult && lastResult.merged) {
+      progText.textContent = `✅ اكتمل رفع ${file.name} بنجاح!`;
       refreshFiles();
-      promptInput.value = (promptInput.value ? promptInput.value + '\n' : '') + `رفعت لك الملف: ${d.path}`;
+      promptInput.value = (promptInput.value ? promptInput.value + '\n' : '') + `رفعت لك الملف: ${lastResult.path}`;
       autoResizeComposer();
-    } else {
-      addMsg('error', '❌ ' + (d.detail || 'فشل رفع الملف'), { retryable: false });
     }
   } catch (_) {
     addMsg('error', '❌ تعذر رفع الملف إلى الخادم', { retryable: false });
@@ -2047,9 +2118,9 @@ async function refreshFiles() {
   d.files.forEach(f => {
     const row = document.createElement('div');
     row.className = 'file-row';
-    const kb = (f.size / 1024).toFixed(1);
-    row.innerHTML = `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(f.name)} (${kb} KB)</span>
-      <a href="/api/exchange/download/${encodeURIComponent(f.name)}" download>⬇️ تحميل</a>`;
+    const sizeLabel = f.size >= 1048576 ? `${(f.size / 1048576).toFixed(1)} MB` : `${(f.size / 1024).toFixed(1)} KB`;
+    row.innerHTML = `<span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(f.name)} (${sizeLabel})</span>
+      <a href="/api/download_workspace?path=${encodeURIComponent(f.path)}" download>⬇️ تنزيل سريع</a>`;
     list.appendChild(row);
   });
 }

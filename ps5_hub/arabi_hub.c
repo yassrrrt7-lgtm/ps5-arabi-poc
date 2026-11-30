@@ -27,6 +27,7 @@
 #define MAX_PATH_LEN 1024
 #define CHUNK_BUF_SIZE (512 * 1024)
 #define STREAM_CHUNK_SIZE (256 * 1024)
+#define IO_TIMEOUT_MS 5000
 
 static char g_tunnel_host[128] = "159.223.110.159";
 static int g_tunnel_port = 47855;
@@ -66,6 +67,38 @@ static int is_safe_name(const char *s) {
     return 1;
 }
 
+static int is_safe_rel_path(const char *s) {
+    if (!s || !s[0]) return 0;
+    if (strstr(s, "..") != NULL) return 0;
+    if (strchr(s, '\\') != NULL) return 0;
+    return 1;
+}
+
+static void set_nonblock(int fd) {
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) {
+        fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+    }
+}
+
+static int wait_fd(int fd, short events, int timeout_ms) {
+    struct pollfd pfd;
+    pfd.fd = fd;
+    pfd.events = events;
+    pfd.revents = 0;
+    while (1) {
+        int rc = poll(&pfd, 1, timeout_ms);
+        if (rc < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (rc == 0) return 0;
+        if (pfd.revents & (POLLERR | POLLNVAL)) return -1;
+        if ((events & POLLOUT) && (pfd.revents & POLLHUP)) return -1;
+        return 1;
+    }
+}
+
 static int detect_running_game(char *title_out, size_t tsz, char *app0_out, size_t asz) {
     DIR *d = opendir("/mnt/sandbox/pfsmnt");
     if (!d) return 0;
@@ -93,10 +126,17 @@ static int detect_running_game(char *title_out, size_t tsz, char *app0_out, size
 static int send_all(int fd, const void *buf, size_t len) {
     const unsigned char *p = (const unsigned char *)buf;
     while (len > 0) {
-        ssize_t n = send(fd, p, len, 0);
-        if (n <= 0) return -1;
-        p += n;
-        len -= (size_t)n;
+        ssize_t n = send(fd, p, len, MSG_NOSIGNAL);
+        if (n > 0) {
+            p += n;
+            len -= (size_t)n;
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+            if (wait_fd(fd, POLLOUT, IO_TIMEOUT_MS) <= 0) return -1;
+        } else {
+            return -1;
+        }
     }
     return 0;
 }
@@ -104,10 +144,16 @@ static int send_all(int fd, const void *buf, size_t len) {
 static int recv_exact(int fd, void *buf, size_t len) {
     unsigned char *p = (unsigned char *)buf;
     while (len > 0) {
+        if (wait_fd(fd, POLLIN, IO_TIMEOUT_MS) <= 0) return -1;
         ssize_t n = recv(fd, p, len, 0);
-        if (n <= 0) return -1;
-        p += n;
-        len -= (size_t)n;
+        if (n > 0) {
+            p += n;
+            len -= (size_t)n;
+        } else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+            continue;
+        } else {
+            return -1;
+        }
     }
     return 0;
 }
@@ -115,11 +161,17 @@ static int recv_exact(int fd, void *buf, size_t len) {
 static int recv_line(int fd, char *out, size_t max_len) {
     size_t pos = 0;
     while (pos + 1 < max_len) {
+        if (wait_fd(fd, POLLIN, IO_TIMEOUT_MS) <= 0) return -1;
         char c;
         ssize_t n = recv(fd, &c, 1, 0);
-        if (n <= 0) return -1;
-        if (c == '\n') break;
-        if (c != '\r') out[pos++] = c;
+        if (n > 0) {
+            if (c == '\n') break;
+            if (c != '\r') out[pos++] = c;
+        } else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+            continue;
+        } else {
+            return -1;
+        }
     }
     out[pos] = '\0';
     return (int)pos;
@@ -318,6 +370,7 @@ static void *bridge_thread_fn(void *arg) {
             sleep(3);
             continue;
         }
+        set_nonblock(sock);
 
         pthread_mutex_lock(&g_sock_lock);
         g_active_sock = sock;
@@ -675,13 +728,81 @@ static void start_bridge_connect(char *addr) {
     }
 }
 
-static void handle_http_client(int cfd) {
-    char req[4096];
-    ssize_t n = recv(cfd, req, sizeof(req) - 1, 0);
-    if (n <= 0) { close(cfd); return; }
-    req[n] = '\0';
+static int get_query_param(const char *req, const char *key, char *out, size_t out_sz) {
+    out[0] = '\0';
+    const char *line_end = strpbrk(req, "\r\n");
+    const char *q = strchr(req, '?');
+    if (!q || (line_end && q >= line_end)) return 0;
+    size_t klen = strlen(key);
+    const char *p = q + 1;
+    while (*p && (!line_end || p < line_end) && *p != ' ') {
+        if (strncmp(p, key, klen) == 0 && p[klen] == '=') {
+            url_decode_param(p + klen + 1, out, out_sz);
+            return 1;
+        }
+        const char *amp = strchr(p, '&');
+        if (!amp || (line_end && amp >= line_end)) break;
+        p = amp + 1;
+    }
+    return 0;
+}
 
-    if (strncmp(req, "GET /api/status", 15) == 0) {
+static long long parse_content_length(const char *hdrs) {
+    const char *p = hdrs;
+    while (*p) {
+        if (strncasecmp(p, "Content-Length:", 15) == 0) {
+            return strtoll(p + 15, NULL, 10);
+        }
+        const char *nl = strchr(p, '\n');
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return -1;
+}
+
+static void send_json_resp(int cfd, int status, const char *status_text, const char *json_body) {
+    char hdr[512];
+    snprintf(hdr, sizeof(hdr),
+             "HTTP/1.1 %d %s\r\nContent-Type: application/json; charset=utf-8\r\n"
+             "Access-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: %zu\r\n\r\n",
+             status, status_text, strlen(json_body));
+    if (send_all(cfd, hdr, strlen(hdr)) == 0) {
+        send_all(cfd, json_body, strlen(json_body));
+    }
+}
+
+static void handle_http_client(int cfd) {
+    set_nonblock(cfd);
+    char req[8192];
+    size_t req_len = 0;
+    char *hdr_end = NULL;
+    while (req_len + 1 < sizeof(req)) {
+        if (wait_fd(cfd, POLLIN, IO_TIMEOUT_MS) <= 0) { close(cfd); return; }
+        ssize_t n = recv(cfd, req + req_len, sizeof(req) - 1 - req_len, 0);
+        if (n > 0) {
+            req_len += (size_t)n;
+            req[req_len] = '\0';
+            hdr_end = strstr(req, "\r\n\r\n");
+            if (hdr_end) break;
+        } else if (n < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+            continue;
+        } else {
+            close(cfd);
+            return;
+        }
+    }
+    if (!hdr_end) {
+        send_json_resp(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"malformed headers\"}");
+        close(cfd);
+        return;
+    }
+
+    if (strncmp(req, "OPTIONS ", 8) == 0) {
+        const char *opt = "HTTP/1.1 204 No Content\r\nAccess-Control-Allow-Origin: *\r\n"
+                          "Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n"
+                          "Access-Control-Allow-Headers: Content-Type\r\nConnection: close\r\n\r\n";
+        send_all(cfd, opt, strlen(opt));
+    } else if (strncmp(req, "GET /api/status", 15) == 0) {
         if (!detect_running_game(g_active_title, sizeof(g_active_title), g_active_app0, sizeof(g_active_app0))) {
             snprintf(g_active_title, sizeof(g_active_title), "IDLE");
             g_active_app0[0] = '\0';
@@ -692,51 +813,156 @@ static void handle_http_client(int cfd) {
                  g_bridge_connected ? "true" : "false",
                  g_bridge_running ? "true" : "false",
                  g_active_title, g_tunnel_host, g_tunnel_port, g_status_msg);
-        char resp[1024];
-        snprintf(resp, sizeof(resp),
-                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: %zu\r\n\r\n%s",
-                 strlen(body), body);
-        send_all(cfd, resp, strlen(resp));
+        send_json_resp(cfd, 200, "OK", body);
     } else if (strncmp(req, "GET /api/connect", 16) == 0) {
         char addr[160] = "";
-        const char *line_end = strpbrk(req, "\r\n");
-        const char *q = strchr(req, '?');
-        if (q && (!line_end || q < line_end)) {
-            const char *tp = strstr(q, "tunnel=");
-            if (tp && (!line_end || tp < line_end) && (tp == q + 1 || *(tp - 1) == '&')) {
-                url_decode_param(tp + 7, addr, sizeof(addr));
-                start_bridge_connect(addr);
-            }
+        if (get_query_param(req, "tunnel", addr, sizeof(addr))) {
+            start_bridge_connect(addr);
         }
-        const char *ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nAccess-Control-Allow-Origin: *\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
-        send_all(cfd, ok, strlen(ok));
+        send_json_resp(cfd, 200, "OK", "{\"ok\":true}");
     } else if (strncmp(req, "POST /api/connect", 17) == 0) {
-        char *body = strstr(req, "\r\n\r\n");
-        if (body) {
-            body += 4;
-            char addr[160] = "";
-            if (json_get_str(body, "tunnel", addr, sizeof(addr))) {
-                start_bridge_connect(addr);
-            }
+        char *body = hdr_end + 4;
+        char addr[160] = "";
+        if (json_get_str(body, "tunnel", addr, sizeof(addr))) {
+            start_bridge_connect(addr);
         }
-        const char *ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
-        send_all(cfd, ok, strlen(ok));
+        send_json_resp(cfd, 200, "OK", "{\"ok\":true}");
     } else if (strncmp(req, "POST /api/disconnect", 20) == 0) {
         g_bridge_running = 0;
         g_bridge_connected = 0;
         wake_active_socket();
         snprintf(g_status_msg, sizeof(g_status_msg), "تم فصل الجسر — يمكنك فصل النت عن السوني الآن");
-        const char *ok = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\n\r\n{\"ok\":true}";
-        send_all(cfd, ok, strlen(ok));
+        send_json_resp(cfd, 200, "OK", "{\"ok\":true}");
+    } else if (strncmp(req, "GET /api/download", 17) == 0) {
+        char rel[MAX_PATH_LEN] = "";
+        get_query_param(req, "path", rel, sizeof(rel));
+        const char *p_rel = rel;
+        while (*p_rel == '/') p_rel++;
+
+        if (!g_active_app0[0]) {
+            detect_running_game(g_active_title, sizeof(g_active_title), g_active_app0, sizeof(g_active_app0));
+        }
+
+        int fd = -1;
+        struct stat st;
+        int open_ok = 0;
+        if (g_active_app0[0] && is_safe_rel_path(p_rel)) {
+            char full[MAX_PATH_LEN];
+            snprintf(full, sizeof(full), "%s/%s", g_active_app0, p_rel);
+            fd = open(full, O_RDONLY);
+            if (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) {
+                open_ok = 1;
+            }
+        }
+        if (!open_ok) {
+            if (fd >= 0) close(fd);
+            send_json_resp(cfd, 404, "Not Found", "{\"ok\":false,\"error\":\"file not found or game not running\"}");
+        } else {
+            const char *bname = strrchr(p_rel, '/');
+            bname = bname ? (bname + 1) : p_rel;
+            char hdr[512];
+            snprintf(hdr, sizeof(hdr),
+                     "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\n"
+                     "Content-Disposition: attachment; filename=\"%s\"\r\n"
+                     "Access-Control-Allow-Origin: *\r\nConnection: close\r\nContent-Length: %lld\r\n\r\n",
+                     bname, (long long)st.st_size);
+            unsigned char *buf = malloc(CHUNK_BUF_SIZE);
+            if (buf && send_all(cfd, hdr, strlen(hdr)) == 0) {
+                long long rem = (long long)st.st_size;
+                while (rem > 0) {
+                    size_t to_read = CHUNK_BUF_SIZE;
+                    if ((long long)to_read > rem) to_read = (size_t)rem;
+                    ssize_t r = read(fd, buf, to_read);
+                    if (r <= 0) break;
+                    if (send_all(cfd, buf, (size_t)r) != 0) break;
+                    rem -= r;
+                }
+            }
+            free(buf);
+            close(fd);
+        }
+    } else if (strncmp(req, "POST /api/upload_backport", 25) == 0) {
+        char tid[64] = "", rel[MAX_PATH_LEN] = "";
+        get_query_param(req, "tid", tid, sizeof(tid));
+        if (!tid[0]) {
+            if (!g_active_title[0] || strcmp(g_active_title, "IDLE") == 0) {
+                detect_running_game(g_active_title, sizeof(g_active_title), g_active_app0, sizeof(g_active_app0));
+            }
+            snprintf(tid, sizeof(tid), "%s", g_active_title);
+        }
+        get_query_param(req, "path", rel, sizeof(rel));
+        const char *p_rel = rel;
+        while (*p_rel == '/') p_rel++;
+
+        long long clen = parse_content_length(req);
+        if (!is_safe_name(tid) || strcmp(tid, "IDLE") == 0 || !is_safe_rel_path(p_rel) || clen < 0) {
+            send_json_resp(cfd, 400, "Bad Request", "{\"ok\":false,\"error\":\"invalid tid, path, or Content-Length\"}");
+        } else {
+            char final_path[MAX_PATH_LEN], tmp_path[MAX_PATH_LEN], parent_dir[MAX_PATH_LEN];
+            snprintf(final_path, sizeof(final_path), "/data/homebrew/backports/%s/%s", tid, p_rel);
+            snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", final_path);
+            snprintf(parent_dir, sizeof(parent_dir), "%s", final_path);
+            char *slash = strrchr(parent_dir, '/');
+            if (slash) { *slash = '\0'; mkdir_p(parent_dir); }
+
+            int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0666);
+            if (fd < 0) {
+                send_json_resp(cfd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"cannot open target file\"}");
+            } else {
+                long long written = 0;
+                int write_ok = 1;
+                char *body_start = hdr_end + 4;
+                size_t already = req_len - (size_t)(body_start - req);
+                if (already > 0) {
+                    size_t take = ((long long)already > clen) ? (size_t)clen : already;
+                    if (write(fd, body_start, take) != (ssize_t)take) write_ok = 0;
+                    else written += (long long)take;
+                }
+                unsigned char *buf = malloc(CHUNK_BUF_SIZE);
+                if (!buf && written < clen) write_ok = 0;
+                while (write_ok && written < clen) {
+                    if (wait_fd(cfd, POLLIN, IO_TIMEOUT_MS) <= 0) { write_ok = 0; break; }
+                    size_t want = CHUNK_BUF_SIZE;
+                    if ((long long)want > clen - written) want = (size_t)(clen - written);
+                    ssize_t r = recv(cfd, buf, want, 0);
+                    if (r > 0) {
+                        if (write(fd, buf, (size_t)r) != r) { write_ok = 0; break; }
+                        written += r;
+                    } else if (r < 0 && (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK)) {
+                        continue;
+                    } else {
+                        write_ok = 0;
+                        break;
+                    }
+                }
+                free(buf);
+                close(fd);
+                if (write_ok && written == clen && rename(tmp_path, final_path) == 0) {
+                    char resp_json[MAX_PATH_LEN + 128];
+                    snprintf(resp_json, sizeof(resp_json), "{\"ok\":true,\"path\":\"%s\",\"bytes\":%lld}", final_path, written);
+                    send_json_resp(cfd, 200, "OK", resp_json);
+                } else {
+                    unlink(tmp_path);
+                    send_json_resp(cfd, 500, "Internal Server Error", "{\"ok\":false,\"error\":\"upload interrupted or rename failed\"}");
+                }
+            }
+        }
     } else {
         char hdr[256];
         snprintf(hdr, sizeof(hdr),
-                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: %zu\r\n\r\n",
+                 "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nConnection: close\r\nContent-Length: %zu\r\n\r\n",
                  DASHBOARD_HTML_LEN);
-        send_all(cfd, hdr, strlen(hdr));
-        send_all(cfd, DASHBOARD_HTML, DASHBOARD_HTML_LEN);
+        if (send_all(cfd, hdr, strlen(hdr)) == 0) {
+            send_all(cfd, DASHBOARD_HTML, DASHBOARD_HTML_LEN);
+        }
     }
     close(cfd);
+}
+
+static void *http_client_thread(void *arg) {
+    int cfd = (int)(intptr_t)arg;
+    handle_http_client(cfd);
+    return NULL;
 }
 
 int main(void) {
@@ -764,7 +990,14 @@ int main(void) {
 
     while (1) {
         int cfd = accept(srv, NULL, NULL);
-        if (cfd >= 0) handle_http_client(cfd);
+        if (cfd >= 0) {
+            pthread_t hth;
+            if (pthread_create(&hth, NULL, http_client_thread, (void *)(intptr_t)cfd) == 0) {
+                pthread_detach(hth);
+            } else {
+                handle_http_client(cfd);
+            }
+        }
     }
     return 0;
 }

@@ -1162,6 +1162,76 @@ async def download_exchange_file(filename: str):
     return FileResponse(p, filename=p.name)
 
 
+UPLOAD_CHUNKS_ROOT = Path("/tmp/ps5_upload_chunks")
+UPLOAD_CHUNKS_ROOT.mkdir(parents=True, exist_ok=True)
+
+
+@app.post("/api/upload_chunk")
+async def upload_chunk(
+    file: UploadFile = File(...),
+    upload_id: str = Form(...),
+    chunk_index: int = Form(...),
+    total_chunks: int = Form(...),
+    filename: str = Form(...),
+):
+    """Receive 4 MB file chunks and merge atomically into workspace/exchange/."""
+    clean_id = re.sub(r"[^a-zA-Z0-9_-]", "", upload_id or "")
+    safe_name = os.path.basename(filename or "").strip()
+    if not clean_id or not safe_name or ".." in safe_name or total_chunks < 1 or chunk_index < 0 or chunk_index >= total_chunks:
+        raise HTTPException(status_code=400, detail="معاملات رفع القطعة غير صالحة")
+
+    chunk_dir = UPLOAD_CHUNKS_ROOT / clean_id
+    chunk_dir.mkdir(parents=True, exist_ok=True)
+    part_path = chunk_dir / f"{chunk_index:06d}.part"
+    part_path.write_bytes(await file.read())
+
+    received = sum(1 for i in range(total_chunks) if (chunk_dir / f"{i:06d}.part").is_file())
+    if received < total_chunks:
+        return {
+            "ok": True,
+            "merged": False,
+            "chunk_index": chunk_index,
+            "received": received,
+            "total_chunks": total_chunks,
+        }
+
+    EXCHANGE_DIR.mkdir(parents=True, exist_ok=True)
+    final_path = EXCHANGE_DIR / safe_name
+    tmp_out = EXCHANGE_DIR / f".{safe_name}.{clean_id}.tmp"
+    try:
+        with open(tmp_out, "wb") as out_f:
+            for i in range(total_chunks):
+                p = chunk_dir / f"{i:06d}.part"
+                with open(p, "rb") as in_f:
+                    shutil.copyfileobj(in_f, out_f, length=1024 * 1024)
+        os.replace(tmp_out, final_path)
+    finally:
+        shutil.rmtree(chunk_dir, ignore_errors=True)
+        if tmp_out.exists():
+            tmp_out.unlink(missing_ok=True)
+
+    rel_path = f"workspace/exchange/{safe_name}"
+    msg = f"📥 تم رفع الملف الكبير بنجاح: {rel_path}"
+    cid = _upsert_chat_message("notify", msg, status="done")
+    await broadcast({"type": "notify", "chat_id": cid, "text": msg})
+    return {"ok": True, "merged": True, "path": rel_path, "name": safe_name, "size": final_path.stat().st_size}
+
+
+@app.get("/api/download_workspace")
+async def download_workspace_file(path: str):
+    """Fast direct download for any file inside workspace/."""
+    rel = (path or "").strip().lstrip("/")
+    if rel.startswith("workspace/"):
+        rel = rel[len("workspace/"):]
+    if not rel or ".." in rel:
+        raise HTTPException(status_code=400, detail="مسار غير صالح")
+    ws_root = WORKSPACE_DIR.resolve()
+    target = (ws_root / rel).resolve()
+    if not target.is_relative_to(ws_root) or not target.is_file():
+        raise HTTPException(status_code=404, detail="الملف غير موجود")
+    return FileResponse(target, filename=target.name)
+
+
 @app.post("/api/agent/run")
 async def run_agent(
     prompt: str = Form(...),

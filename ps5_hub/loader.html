@@ -3,36 +3,62 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>PS5 Arabi Bridge v8</title>
+<title>PS5 Arabi Bridge v3.0</title>
 <style>
-  body{margin:0;background:#090C12;color:#E8EEF9;font-family:-apple-system,sans-serif;padding:20px;display:flex;justify-content:center}
-  .card{width:100%;max-width:440px;background:#111622;border:1px solid rgba(255,255,255,.1);border-radius:18px;padding:20px}
+  body{margin:0;background:#090C12;color:#E8EEF9;font-family:-apple-system,sans-serif;padding:16px;display:flex;justify-content:center}
+  .card{width:100%;max-width:460px;background:#111622;border:1px solid rgba(255,255,255,.1);border-radius:18px;padding:18px}
   h2{margin:0 0 8px;font-size:18px}
-  p{margin:0 0 14px;color:#8E9BB5;font-size:13px;line-height:1.6}
-  input{width:100%;box-sizing:border-box;padding:12px;border-radius:12px;border:1px solid rgba(110,168,254,.35);background:#090C12;color:#fff;font-size:15px;direction:ltr;margin-bottom:12px}
-  button{width:100%;padding:12px;border:none;border-radius:12px;font-weight:700;font-size:14px;cursor:pointer;margin-bottom:8px}
+  h3{margin:16px 0 8px;font-size:15px;color:#93C5FD;border-top:1px solid rgba(255,255,255,.08);padding-top:14px}
+  p{margin:0 0 12px;color:#8E9BB5;font-size:13px;line-height:1.6}
+  input{width:100%;box-sizing:border-box;padding:11px;border-radius:12px;border:1px solid rgba(110,168,254,.35);background:#090C12;color:#fff;font-size:14px;direction:ltr;margin-bottom:10px}
+  button{width:100%;padding:11px;border:none;border-radius:12px;font-weight:700;font-size:14px;cursor:pointer;margin-bottom:8px}
   .go{background:linear-gradient(135deg,#4285F4,#9B72CB,#D96570);color:#fff}
+  .wifi{background:linear-gradient(135deg,#059669,#10B981);color:#fff}
   .stop{background:#1E273B;color:#FCA5A5;border:1px solid rgba(248,113,113,.3)}
-  .stat{background:#090C12;border-radius:12px;padding:12px;font-size:13px;margin-top:10px;line-height:1.7}
+  .stat{background:#090C12;border-radius:12px;padding:12px;font-size:13px;margin-top:8px;line-height:1.7}
+  .prog-wrap{display:none;background:#090C12;border-radius:10px;padding:10px;margin-top:6px;font-size:12px}
+  .prog-bar{height:8px;background:#1E273B;border-radius:6px;overflow:hidden;margin-top:6px}
+  .prog-fill{height:100%;width:0%;background:linear-gradient(90deg,#10B981,#3B82F6);transition:width .15s}
 </style>
 </head>
 <body>
 <div class="card">
-  <h2>🚀 جسر السوني — PS5 Arabi v8</h2>
-  <p>الصق عنوان النفق الظاهر في أعلى واجهة الاستوديو (مثال: <code>bore.pub:41234</code>) واضغط ربط.</p>
-  <input id="tun" placeholder="bore.pub:41234">
+  <h2>🚀 بوابة السوني — PS5 Arabi v3.0</h2>
+  <p>الصق عنوان النفق الظاهر في أعلى واجهة الاستوديو (مثال: <code>bore.pub:47855</code>) واضغط ربط.</p>
+  <input id="tun" placeholder="bore.pub:47855">
   <button class="go" onclick="conn()">🔗 ربط السوني بالاستوديو</button>
   <button class="stop" onclick="disc()">⏹ فصل الجسر</button>
   <div class="stat" id="st">جاري قراءة الحالة...</div>
+
+  <h3>⚡ سحب ملف لعبة بسرعة Wi-Fi (30 MB/s)</h3>
+  <p>أدخل المسار النسبي داخل اللعبة (مثال: <code>Media/resources.assets</code>) لتحميله مباشرة إلى الآيفون:</p>
+  <input id="dlPath" placeholder="Media/resources.assets">
+  <button class="wifi" onclick="dlFile()">⬇️ تحميل الملف إلى الآيفون</button>
+
+  <h3>📦 رفع وتثبيت ملف تعريب إلى Backports</h3>
+  <p>اختر ملف التعريب الجاهز واكتب مساره داخل اللعبة (سيُحفظ ذرّياً في <code>/data/homebrew/backports/</code>):</p>
+  <input id="upTid" placeholder="معرّف اللعبة (اتركه فارغاً للاعتماد التلقائي)">
+  <input id="upPath" placeholder="المسار داخل اللعبة، مثال: Media/resources.assets">
+  <input id="upFile" type="file" style="direction:rtl;padding:8px">
+  <button class="go" onclick="upBackport()">🚀 رفع وتثبيت التعريب على السوني</button>
+  <div class="prog-wrap" id="progWrap">
+    <div id="progText">جاري الرفع...</div>
+    <div class="prog-bar"><div class="prog-fill" id="progFill"></div></div>
+  </div>
 </div>
 <script>
+let activeTid = '';
 async function poll(){
   try{
     const d = await (await fetch('/api/status')).json();
+    activeTid = (d.title_id && d.title_id !== 'IDLE') ? d.title_id : '';
     document.getElementById('st').innerHTML =
       `الحالة: <b>${d.connected ? '🟢 متصل بالاستوديو' : '🟡 غير متصل'}</b><br>`+
-      `اللعبة الشغّالة: <b>${d.title_id || 'شغّل اللعبة أولاً'}</b><br>`+
+      `اللعبة المفتوحة: <b>${d.title_id || 'شغّل اللعبة أولاً'}</b><br>`+
+      `النفق: <code>${d.tunnel || '-'}</code><br>`+
       `التفاصيل: ${d.msg}`;
+    const tidIn = document.getElementById('upTid');
+    if(!tidIn.value && activeTid) tidIn.placeholder = `تلقائي: ${activeTid}`;
   }catch(e){}
 }
 async function conn(){
@@ -45,6 +71,47 @@ async function conn(){
 async function disc(){
   await fetch('/api/disconnect',{method:'POST'});
   poll();
+}
+function dlFile(){
+  const p = document.getElementById('dlPath').value.trim().replace(/^\/+/, '');
+  if(!p){ alert('أدخل المسار النسبي للملف أولاً'); return; }
+  window.location.href = '/api/download?path=' + encodeURIComponent(p);
+}
+function upBackport(){
+  const fIn = document.getElementById('upFile');
+  const f = fIn.files && fIn.files[0];
+  const rel = document.getElementById('upPath').value.trim().replace(/^\/+/, '');
+  const tid = (document.getElementById('upTid').value.trim() || activeTid).trim();
+  if(!f){ alert('اختر ملفاً للرفع'); return; }
+  if(!rel){ alert('أدخل المسار النسبي داخل اللعبة'); return; }
+  if(!tid){ alert('شغّل اللعبة أو أدخل معرّف اللعبة PPSA...'); return; }
+  const wrap = document.getElementById('progWrap');
+  const txt = document.getElementById('progText');
+  const fill = document.getElementById('progFill');
+  wrap.style.display = 'block';
+  fill.style.width = '0%';
+  txt.textContent = 'جاري بدء الرفع...';
+  const t0 = Date.now();
+  const xhr = new XMLHttpRequest();
+  xhr.open('POST', `/api/upload_backport?tid=${encodeURIComponent(tid)}&path=${encodeURIComponent(rel)}`);
+  xhr.upload.onprogress = function(e){
+    if(!e.lengthComputable) return;
+    const pct = Math.min(100, Math.round((e.loaded / e.total) * 100));
+    const sec = Math.max(0.1, (Date.now() - t0) / 1000);
+    const mbps = (e.loaded / (1024 * 1024) / sec).toFixed(1);
+    fill.style.width = pct + '%';
+    txt.textContent = `جاري التثبيت: ${pct}% — ${mbps} MB/s`;
+  };
+  xhr.onload = function(){
+    if(xhr.status >= 200 && xhr.status < 300){
+      fill.style.width = '100%';
+      txt.textContent = '✅ تم تثبيت ملف التعريب بنجاح داخل backports!';
+    } else {
+      txt.textContent = '❌ فشل التثبيت: ' + xhr.responseText;
+    }
+  };
+  xhr.onerror = function(){ txt.textContent = '❌ انقطع الاتصال أثناء الرفع'; };
+  xhr.send(f);
 }
 document.getElementById('tun').value = localStorage.getItem('last_tun') || '';
 poll(); setInterval(poll, 2500);

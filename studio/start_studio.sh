@@ -15,6 +15,13 @@ flock -w 30 9 || true
 SERVER_PID_FILE="/tmp/studio_server.pid"
 BORE_PID_FILE="/tmp/studio_bore.pid"
 MAX_LOG_BYTES=$((5 * 1024 * 1024))
+export BORE_HOST="${BORE_HOST:-bore.pub}"
+
+# تنظيف آمن لملفات القطع المؤقتة القديمة في /tmp (أكبر من 24 ساعة)
+if [ -d /tmp/ps5_upload_chunks ]; then
+  find /tmp/ps5_upload_chunks -type f -mmin +1440 -delete 2>/dev/null || true
+  find /tmp/ps5_upload_chunks -mindepth 1 -type d -empty -delete 2>/dev/null || true
+fi
 
 is_pid_alive() {
   local pid_file="$1"
@@ -105,8 +112,8 @@ if command -v bore >/dev/null 2>&1; then
         got_static=0
         for attempt in 1 2 3 4 5; do
           : > /tmp/bore_tunnel.log
-          bore local 9001 --to bore.pub --port 47855 >> /tmp/bore_tunnel.log 2>&1 || true
-          if grep -q "listening at bore\.pub:47855" /tmp/bore_tunnel.log 2>/dev/null; then
+          bore local 9001 --to "$BORE_HOST" --port 47855 >> /tmp/bore_tunnel.log 2>&1 || true
+          if grep -q "listening at ${BORE_HOST}:47855" /tmp/bore_tunnel.log 2>/dev/null; then
             got_static=1
             break
           fi
@@ -116,7 +123,7 @@ if command -v bore >/dev/null 2>&1; then
         done
         if [ "$got_static" -eq 0 ]; then
           : > /tmp/bore_tunnel.log
-          bore local 9001 --to bore.pub >> /tmp/bore_tunnel.log 2>&1 || true
+          bore local 9001 --to "$BORE_HOST" >> /tmp/bore_tunnel.log 2>&1 || true
         fi
         sleep 2
       done
