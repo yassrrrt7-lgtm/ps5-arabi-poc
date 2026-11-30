@@ -38,7 +38,7 @@ LEGACY_CHAT_HISTORY_PATH = Path("/tmp/studio_chat_history.json")
 MAX_CONVERSATIONS = 15
 MAX_CHAT_HISTORY = 100
 MAX_STEPS_PER_TURN = 120
-IDLE_TIMEOUT_SECONDS = float(os.environ.get("AGY_IDLE_TIMEOUT", "300"))
+IDLE_TIMEOUT_SECONDS = float(os.environ.get("AGY_IDLE_TIMEOUT", "900"))
 WS_HEARTBEAT_SECONDS = 20.0
 IMAGE_EXTS = {".png", ".jpg", ".jpeg", ".webp", ".bmp", ".gif", ".heic", ".heif", ".tiff"}
 
@@ -1412,13 +1412,48 @@ async def run_agent(
                             await _emit_classified_error(*cls)
                         await broadcast({"type": "stderr", "msg_id": msg_id, "text": text})
 
+            def _sample_active_cpu_ticks(root_pid: int) -> int:
+                """Sum CPU jiffies (utime+stime) of active worker subprocesses via /proc."""
+                total = 0
+                worker_comms = ("cp", "wine", "wine64", "wineserver", "python", "python3", "fpkg-cli", "orbis-pub-cmd", "curl", "rsync")
+                try:
+                    for entry in os.scandir("/proc"):
+                        if not entry.name.isdigit():
+                            continue
+                        try:
+                            with open(f"/proc/{entry.name}/stat", "r", encoding="utf-8", errors="ignore") as f:
+                                stat_line = f.read()
+                            rparen = stat_line.rfind(")")
+                            if rparen < 0:
+                                continue
+                            comm = stat_line[stat_line.find("(") + 1:rparen].lower()
+                            fields = stat_line[rparen + 2:].split()
+                            ppid = int(fields[1])
+                            pid = int(entry.name)
+                            if pid == root_pid or ppid == root_pid or any(w in comm for w in worker_comms):
+                                total += int(fields[11]) + int(fields[12])
+                        except Exception:
+                            continue
+                except Exception:
+                    pass
+                return total
+
             async def _idle_watchdog():
-                nonlocal timed_out
+                nonlocal timed_out, last_output_at
                 proc = active_proc
+                last_cache_bytes = _dir_size_bytes(Path(CACHE_ROOT))
+                last_cpu_ticks = _sample_active_cpu_ticks(proc.pid) if proc else 0
                 while proc and proc.returncode is None:
                     await asyncio.sleep(5)
                     if proc.returncode is not None:
                         break
+                    cur_cache_bytes = _dir_size_bytes(Path(CACHE_ROOT))
+                    cur_cpu_ticks = _sample_active_cpu_ticks(proc.pid)
+                    if cur_cache_bytes != last_cache_bytes or cur_cpu_ticks > last_cpu_ticks:
+                        last_cache_bytes = cur_cache_bytes
+                        last_cpu_ticks = cur_cpu_ticks
+                        last_output_at = time.monotonic()
+                        continue
                     if time.monotonic() - last_output_at > IDLE_TIMEOUT_SECONDS:
                         timed_out = True
                         try:
