@@ -15,7 +15,7 @@ flock -w 30 9 || true
 SERVER_PID_FILE="/tmp/studio_server.pid"
 BORE_PID_FILE="/tmp/studio_bore.pid"
 MAX_LOG_BYTES=$((5 * 1024 * 1024))
-export BORE_HOST="${BORE_HOST:-bore.pub}"
+export BORE_HOST="${BORE_HOST:-141.147.135.41}"
 
 # تنظيف آمن لملفات القطع المؤقتة القديمة في /tmp (أكبر من 24 ساعة)
 if [ -d /tmp/ps5_upload_chunks ]; then

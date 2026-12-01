@@ -419,7 +419,7 @@ def get_bore_info() -> Tuple[str, Optional[int]]:
     if not log_file.exists():
         return "", None
     txt = log_file.read_text(errors="ignore")
-    matches = re.findall(r"listening at (bore\.pub:(\d+))", txt)
+    matches = re.findall(r"listening at ([A-Za-z0-9.-]+:(\d+))", txt)
     if not matches:
         return "", None
     endpoint, port_s = matches[-1]

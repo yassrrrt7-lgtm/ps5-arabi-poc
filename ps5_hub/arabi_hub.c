@@ -29,7 +29,7 @@
 #define STREAM_CHUNK_SIZE (256 * 1024)
 #define IO_TIMEOUT_MS 5000
 
-static char g_tunnel_host[128] = "159.223.110.159";
+static char g_tunnel_host[128] = "141.147.135.41";
 static int g_tunnel_port = 47855;
 static volatile int g_bridge_running = 1;
 static volatile int g_bridge_connected = 0;
@@ -37,7 +37,7 @@ static pthread_mutex_t g_sock_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_active_sock = -1;
 static char g_active_title[64] = "";
 static char g_active_app0[MAX_PATH_LEN] = "";
-static char g_status_msg[256] = "جاهز — جاري الاتصال التلقائي بـ 159.223.110.159:47855...";
+static char g_status_msg[256] = "جاهز — جاري الاتصال التلقائي بـ 141.147.135.41:47855...";
 
 static void wake_active_socket(void) {
     pthread_mutex_lock(&g_sock_lock);
