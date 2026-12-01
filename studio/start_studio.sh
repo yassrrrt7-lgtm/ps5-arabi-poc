@@ -23,6 +23,16 @@ if [ -d /tmp/ps5_upload_chunks ]; then
   find /tmp/ps5_upload_chunks -mindepth 1 -type d -empty -delete 2>/dev/null || true
 fi
 
+# ضمان توفر أوامر ps5_* على PATH
+mkdir -p "$HOME/.local/bin"
+for cmd_name in ps5_notify ps5_send_file ps5_push_backport ps5_list_backport ps5_delete_backport ps5_push_pkg ps5_pull_file ps5_status; do
+  cat > "$HOME/.local/bin/$cmd_name" <<EOF
+#!/usr/bin/env bash
+exec /workspaces/ps5-arabi-poc/.venv/bin/python3 /workspaces/ps5-arabi-poc/studio/ps5_cli.py $cmd_name "\$@"
+EOF
+  chmod +x "$HOME/.local/bin/$cmd_name"
+done
+
 is_pid_alive() {
   local pid_file="$1"
   if [ -f "$pid_file" ]; then
@@ -34,6 +44,17 @@ is_pid_alive() {
   fi
   return 1
 }
+
+# تنظيف أي نقاط FUSE معلّقة أو عمليات قديمة قبل الإقلاع عند الحاجة
+if ! is_pid_alive "$SERVER_PID_FILE"; then
+  fusermount -uz /mnt/ps5_game 2>/dev/null || umount -l /mnt/ps5_game 2>/dev/null || true
+  fusermount -uz /mnt/ps5_pkg 2>/dev/null || umount -l /mnt/ps5_pkg 2>/dev/null || true
+  pkill -f "uvicorn" 2>/dev/null || true
+  pkill -f "studio/server.py" 2>/dev/null || true
+fi
+if ! is_pid_alive "$BORE_PID_FILE"; then
+  pkill -f "bore local 9001" 2>/dev/null || true
+fi
 
 rotate_log_if_needed() {
   local log_file="$1"
@@ -125,7 +146,7 @@ if command -v bore >/dev/null 2>&1; then
           : > /tmp/bore_tunnel.log
           bore local 9001 --to "$BORE_HOST" >> /tmp/bore_tunnel.log 2>&1 || true
         fi
-        sleep 2
+        sleep 3
       done
     ' >> /tmp/bore_supervisor.log 2>&1 &
   fi

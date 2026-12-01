@@ -70,6 +70,14 @@ class PS5ReverseBridge:
         self._mounted_title_id = ""
         self._pkg_mounted_title_id = ""
         self._streaming_active = False
+        self.transfer_state = {
+            "active": False,
+            "mode": "",
+            "active_file": "",
+            "bytes_done": 0,
+            "bytes_total": 0,
+            "speed_mbps": 0.0,
+        }
         atexit.register(self.cleanup_mounts)
         self._server_thread = threading.Thread(target=self._accept_loop, daemon=True)
         self._server_thread.start()
@@ -274,25 +282,83 @@ class PS5ReverseBridge:
         total = os.path.getsize(local_file)
         chunk_size = 512 * 1024
         sent = 0
-        with open(local_file, "rb") as f:
-            while True:
-                data = f.read(chunk_size)
-                if not data:
-                    break
-                is_last = (sent + len(data) >= total)
-                resp, _ = self._rpc({
-                    "cmd": "PUSH",
-                    "title_id": title_id,
-                    "path": rel_dest.lstrip("/"),
-                    "offset": sent,
-                    "bin_len": len(data),
-                    "final": 1 if is_last else 0,
-                }, payload=data)
-                if not resp.get("ok"):
-                    raise RuntimeError(resp.get("error", "فشل دفع الملف إلى السوني"))
-                sent += len(data)
-                self.bytes_pushed += len(data)
-        return {"ok": True, "title_id": title_id, "path": rel_dest, "bytes": sent}
+        t0 = time.time()
+        self.transfer_state = {
+            "active": True,
+            "mode": "push",
+            "active_file": rel_dest.lstrip("/"),
+            "bytes_done": 0,
+            "bytes_total": total,
+            "speed_mbps": 0.0,
+        }
+        try:
+            with open(local_file, "rb") as f:
+                while True:
+                    data = f.read(chunk_size)
+                    if not data:
+                        break
+                    is_last = (sent + len(data) >= total)
+                    resp, _ = self._rpc({
+                        "cmd": "PUSH",
+                        "title_id": title_id,
+                        "path": rel_dest.lstrip("/"),
+                        "offset": sent,
+                        "bin_len": len(data),
+                        "final": 1 if is_last else 0,
+                    }, payload=data)
+                    if not resp.get("ok"):
+                        raise RuntimeError(resp.get("error", "فشل دفع الملف إلى السوني"))
+                    sent += len(data)
+                    self.bytes_pushed += len(data)
+                    elapsed = max(0.01, time.time() - t0)
+                    speed = round((sent / (1024 * 1024)) / elapsed, 2)
+                    self.transfer_state.update({
+                        "bytes_done": sent,
+                        "speed_mbps": speed,
+                    })
+                    if is_last and "written_size" in resp:
+                        wsz = int(resp["written_size"])
+                        if wsz != total:
+                            raise RuntimeError(f"عدم تطابق حجم الملف على السوني: متوقع {total} بايت والمكتوب {wsz} بايت")
+            elapsed = max(0.01, time.time() - t0)
+            speed_mbps = round((sent / (1024 * 1024)) / elapsed, 2)
+            return {"ok": True, "title_id": title_id, "path": rel_dest, "bytes": sent, "speed_mbps": speed_mbps}
+        finally:
+            self.transfer_state["active"] = False
+
+    def list_backport(self, title_id: str = "") -> List[dict]:
+        tid = (title_id or self.title_id or "").strip()
+        if not tid:
+            raise ValueError("يرجى تحديد رمز اللعبة (title_id)")
+        try:
+            resp, raw = self._rpc({"cmd": "LIST_BACKPORT", "title_id": tid})
+        except ConnectionError:
+            raise ConnectionError("نسخة arabi_hub.elf على السوني قديمة أو انقطع الاتصال — حدّث arabi_hub.elf لدعم إدارة الباكبورت.")
+        if not resp.get("ok"):
+            err = resp.get("error", "فشل سرد ملفات الباكبورت")
+            if "unknown" in err.lower():
+                raise RuntimeError("نسخة arabi_hub.elf على السوني قديمة ولا تدعم LIST_BACKPORT — يرجى تحديث arabi_hub.elf.")
+            raise RuntimeError(err)
+        entries = json.loads(raw.decode("utf-8", errors="replace")) if raw else []
+        return [
+            {"path": item.get("p", ""), "is_dir": bool(item.get("d", False)), "size": int(item.get("s", 0))}
+            for item in entries
+        ]
+
+    def delete_backport(self, title_id: str, rel_path: str = "") -> dict:
+        tid = (title_id or self.title_id or "").strip()
+        if not tid:
+            raise ValueError("يرجى تحديد رمز اللعبة (title_id)")
+        try:
+            resp, _ = self._rpc({"cmd": "DELETE_BACKPORT", "title_id": tid, "rel_path": rel_path.lstrip("/")})
+        except ConnectionError:
+            raise ConnectionError("نسخة arabi_hub.elf على السوني قديمة أو انقطع الاتصال — حدّث arabi_hub.elf لدعم حذف الباكبورت.")
+        if not resp.get("ok"):
+            err = resp.get("error", "فشل حذف الباكبورت")
+            if "unknown" in err.lower():
+                raise RuntimeError("نسخة arabi_hub.elf على السوني قديمة ولا تدعم DELETE_BACKPORT — يرجى تحديث arabi_hub.elf.")
+            raise RuntimeError(err)
+        return {"ok": True, "title_id": tid, "rel_path": rel_path}
 
     def _pull_file_once(self, clean_rel: str, out_path: str, progress_cb=None) -> dict:
         offset = os.path.getsize(out_path) if os.path.isfile(out_path) else 0
@@ -341,6 +407,15 @@ class PS5ReverseBridge:
 
                 pulled = 0
                 last_cb = 0.0
+                t0 = time.time()
+                self.transfer_state = {
+                    "active": True,
+                    "mode": "pull",
+                    "active_file": clean_rel,
+                    "bytes_done": offset,
+                    "bytes_total": total_size,
+                    "speed_mbps": 0.0,
+                }
                 mode = "ab" if offset > 0 else "wb"
                 try:
                     with open(out_path, mode) as f:
@@ -354,6 +429,9 @@ class PS5ReverseBridge:
                             self.bytes_pulled += len(chunk)
                             self.last_seen = time.time()
                             now = time.time()
+                            elapsed = max(0.01, now - t0)
+                            self.transfer_state["bytes_done"] = offset + pulled
+                            self.transfer_state["speed_mbps"] = round((pulled / (1024 * 1024)) / elapsed, 2)
                             if progress_cb and (now - last_cb >= 0.35 or pulled >= remaining):
                                 last_cb = now
                                 progress_cb(offset + pulled, total_size)
@@ -377,6 +455,7 @@ class PS5ReverseBridge:
                 }
         finally:
             self._streaming_active = False
+            self.transfer_state["active"] = False
 
     def ps5_pull_file(self, rel_path: str, local_out_path: str, progress_cb=None) -> dict:
         clean_rel = rel_path.lstrip("/")
@@ -591,6 +670,7 @@ class PS5ReverseBridge:
             "pkg_bytes_pulled": self.pkg_bytes_pulled,
             "pkg_bytes_pulled_mb": round(self.pkg_bytes_pulled / (1024 * 1024), 3),
             "last_seen": self.last_seen,
+            "transfer": dict(self.transfer_state),
         }
 
 

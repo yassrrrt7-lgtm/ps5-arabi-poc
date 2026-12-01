@@ -283,6 +283,30 @@ static void walk_dir_json(const char *base, const char *rel, StrBuf *sb, int *fi
     closedir(d);
 }
 
+static int rm_rf_contents(const char *dir_path, int remove_self) {
+    DIR *d = opendir(dir_path);
+    if (!d) return (errno == ENOENT) ? 0 : -1;
+    struct dirent *ent;
+    int rc = 0;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        char full[MAX_PATH_LEN];
+        snprintf(full, sizeof(full), "%s/%s", dir_path, ent->d_name);
+        struct stat st;
+        if (lstat(full, &st) != 0) { rc = -1; continue; }
+        if (S_ISDIR(st.st_mode)) {
+            if (rm_rf_contents(full, 1) != 0) rc = -1;
+        } else {
+            if (unlink(full) != 0) rc = -1;
+        }
+    }
+    closedir(d);
+    if (remove_self) {
+        if (rmdir(dir_path) != 0) rc = -1;
+    }
+    return rc;
+}
+
 static int connect_with_timeout(int sock, const struct sockaddr *sa, socklen_t salen, int timeout_ms) {
     int flags = fcntl(sock, F_GETFL, 0);
     if (flags < 0) return -1;
@@ -543,29 +567,119 @@ static void *bridge_thread_fn(void *arg) {
                 long long off = json_get_ll(line, "offset", 0);
                 long long blen = json_get_ll(line, "bin_len", 0);
                 long long is_final = json_get_ll(line, "final", 0);
+                if (blen < 0) blen = 0;
                 if (blen > CHUNK_BUF_SIZE) blen = CHUNK_BUF_SIZE;
 
-                if (blen > 0 && recv_exact(sock, io_buf, (size_t)blen) != 0) break;
+                const char *p_rel = rel;
+                while (*p_rel == '/') p_rel++;
+                char final_path[MAX_PATH_LEN] = "", tmp_path[MAX_PATH_LEN] = "", parent_dir[MAX_PATH_LEN] = "";
+                int valid = is_safe_name(tid) && is_safe_rel_path(p_rel) && off >= 0;
+                if (valid) {
+                    snprintf(final_path, sizeof(final_path), "/data/homebrew/backports/%s/%s", tid, p_rel);
+                    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", final_path);
+                    snprintf(parent_dir, sizeof(parent_dir), "%s", final_path);
+                    char *slash = strrchr(parent_dir, '/');
+                    if (slash) { *slash = '\0'; mkdir_p(parent_dir); }
+                }
 
-                char final_path[MAX_PATH_LEN], tmp_path[MAX_PATH_LEN], parent_dir[MAX_PATH_LEN];
-                snprintf(final_path, sizeof(final_path), "/data/homebrew/backports/%s/%s", tid, rel);
-                snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", final_path);
-                snprintf(parent_dir, sizeof(parent_dir), "%s", final_path);
-                char *slash = strrchr(parent_dir, '/');
-                if (slash) { *slash = '\0'; mkdir_p(parent_dir); }
+                if (blen > 0 && recv_exact(sock, io_buf, (size_t)blen) != 0) {
+                    if (tmp_path[0]) unlink(tmp_path);
+                    break;
+                }
 
-                int flags = O_WRONLY | O_CREAT | (off == 0 ? O_TRUNC : 0);
-                int fd = open(tmp_path, flags, 0666);
                 int ok = 0;
-                if (fd >= 0) {
-                    if (blen == 0 || pwrite(fd, io_buf, (size_t)blen, (off_t)off) == blen) ok = 1;
-                    close(fd);
+                long long written_size = 0;
+                if (valid) {
+                    int flags = O_WRONLY | O_CREAT | (off == 0 ? O_TRUNC : 0);
+                    int fd = open(tmp_path, flags, 0666);
+                    if (fd >= 0) {
+                        if (blen == 0 || pwrite(fd, io_buf, (size_t)blen, (off_t)off) == blen) {
+                            ok = 1;
+                            written_size = off + blen;
+                        }
+                        close(fd);
+                    }
+                    if (!ok) {
+                        unlink(tmp_path);
+                    } else if (is_final) {
+                        if (rename(tmp_path, final_path) != 0) {
+                            ok = 0;
+                            unlink(tmp_path);
+                        } else {
+                            struct stat st;
+                            if (stat(final_path, &st) == 0) {
+                                written_size = (long long)st.st_size;
+                            } else {
+                                ok = 0;
+                            }
+                        }
+                    }
                 }
-                if (ok && is_final) {
-                    if (rename(tmp_path, final_path) != 0) ok = 0;
+                char resp[256];
+                if (ok) {
+                    snprintf(resp, sizeof(resp), "{\"ok\":true,\"written_size\":%lld}\n", written_size);
+                } else {
+                    snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"write failed\"}\n");
                 }
-                const char *resp = ok ? "{\"ok\":true}\n" : "{\"ok\":false,\"error\":\"write failed\"}\n";
                 send_all(sock, resp, strlen(resp));
+            } else if (strcmp(cmd, "LIST_BACKPORT") == 0) {
+                char tid[64] = "";
+                json_get_str(line, "title_id", tid, sizeof(tid));
+                if (!tid[0]) snprintf(tid, sizeof(tid), "%s", g_active_title);
+                if (!is_safe_name(tid)) {
+                    const char *err = "{\"ok\":false,\"error\":\"invalid title_id\"}\n";
+                    send_all(sock, err, strlen(err));
+                } else {
+                    char base[MAX_PATH_LEN];
+                    snprintf(base, sizeof(base), "/data/homebrew/backports/%s", tid);
+                    StrBuf sb = {0};
+                    sb_append(&sb, "[");
+                    int first = 1;
+                    walk_dir_json(base, "", &sb, &first);
+                    sb_append(&sb, "]");
+                    char hdr[128];
+                    snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"bin_len\":%zu}\n", sb.len);
+                    send_all(sock, hdr, strlen(hdr));
+                    if (sb.len > 0) send_all(sock, sb.data, sb.len);
+                    free(sb.data);
+                }
+            } else if (strcmp(cmd, "DELETE_BACKPORT") == 0) {
+                char tid[64] = "", rel[MAX_PATH_LEN] = "";
+                json_get_str(line, "title_id", tid, sizeof(tid));
+                if (!tid[0]) snprintf(tid, sizeof(tid), "%s", g_active_title);
+                json_get_str(line, "rel_path", rel, sizeof(rel));
+                if (!rel[0]) json_get_str(line, "path", rel, sizeof(rel));
+                const char *p_rel = rel;
+                while (*p_rel == '/') p_rel++;
+
+                if (!is_safe_name(tid)) {
+                    const char *err = "{\"ok\":false,\"error\":\"invalid title_id\"}\n";
+                    send_all(sock, err, strlen(err));
+                } else if (!p_rel[0] || strcmp(p_rel, "*") == 0) {
+                    char base[MAX_PATH_LEN];
+                    snprintf(base, sizeof(base), "/data/homebrew/backports/%s", tid);
+                    int ok = (rm_rf_contents(base, 0) == 0);
+                    const char *resp = ok ? "{\"ok\":true}\n" : "{\"ok\":false,\"error\":\"delete failed\"}\n";
+                    send_all(sock, resp, strlen(resp));
+                } else if (!is_safe_rel_path(p_rel)) {
+                    const char *err = "{\"ok\":false,\"error\":\"unsafe path\"}\n";
+                    send_all(sock, err, strlen(err));
+                } else {
+                    char target[MAX_PATH_LEN];
+                    snprintf(target, sizeof(target), "/data/homebrew/backports/%s/%s", tid, p_rel);
+                    int ok = 0;
+                    if (strncmp(target, "/data/homebrew/backports/", 25) == 0) {
+                        struct stat st;
+                        if (lstat(target, &st) == 0) {
+                            if (S_ISDIR(st.st_mode)) ok = (rm_rf_contents(target, 1) == 0);
+                            else ok = (unlink(target) == 0);
+                        } else if (errno == ENOENT) {
+                            ok = 1;
+                        }
+                    }
+                    const char *resp = ok ? "{\"ok\":true}\n" : "{\"ok\":false,\"error\":\"delete failed\"}\n";
+                    send_all(sock, resp, strlen(resp));
+                }
             } else if (strcmp(cmd, "PKG_STAT") == 0) {
                 char tid[64] = "";
                 json_get_str(line, "title_id", tid, sizeof(tid));

@@ -4,6 +4,8 @@ CLI helpers on PATH for Antigravity CLI (agy):
   - ps5_notify "<message>"
   - ps5_send_file <file_path> "<caption_ar>"
   - ps5_push_backport <TITLE_ID> <local_file> <rel_dest_path>
+  - ps5_list_backport <TITLE_ID>
+  - ps5_delete_backport <TITLE_ID> [rel_path]
   - ps5_push_pkg <local_pkg_file> [remote_filename]
   - ps5_pull_file <rel_path> <local_out_path>
   - ps5_status
@@ -66,7 +68,29 @@ def push_backport(title_id: str, local_file: str, rel_dest: str):
     r = requests.post(
         f"{STUDIO_URL}/api/ps5/push",
         json={"title_id": title_id, "local_file": os.path.abspath(local_file), "rel_dest": rel_dest},
-        timeout=300,
+        timeout=900,
+    )
+    data = r.json()
+    if r.status_code != 200 or not data.get("ok"):
+        print(f"ERROR: {data}", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(data, ensure_ascii=False))
+
+
+def list_backport(title_id: str):
+    r = requests.get(f"{STUDIO_URL}/api/backports/{title_id}", timeout=60)
+    data = r.json()
+    if r.status_code != 200 or not data.get("ok"):
+        print(f"ERROR: {data}", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+
+
+def delete_backport(title_id: str, rel_path: str = ""):
+    r = requests.post(
+        f"{STUDIO_URL}/api/backports/delete",
+        json={"title_id": title_id, "rel_path": rel_path},
+        timeout=60,
     )
     data = r.json()
     if r.status_code != 200 or not data.get("ok"):
@@ -109,7 +133,7 @@ def status():
 
 def main():
     if len(sys.argv) < 2:
-        print("Usage: ps5_cli.py <ps5_notify|ps5_send_file|ps5_push_backport|ps5_push_pkg|ps5_pull_file|ps5_status> [args...]")
+        print("Usage: ps5_cli.py <ps5_notify|ps5_send_file|ps5_push_backport|ps5_list_backport|ps5_delete_backport|ps5_push_pkg|ps5_pull_file|ps5_status> [args...]")
         sys.exit(1)
     cmd = sys.argv[1]
     if cmd == "ps5_notify":
@@ -118,6 +142,16 @@ def main():
         tg_send_file(sys.argv[2], " ".join(sys.argv[3:]) if len(sys.argv) > 3 else "")
     elif cmd == "ps5_push_backport":
         push_backport(sys.argv[2], sys.argv[3], sys.argv[4])
+    elif cmd == "ps5_list_backport":
+        if len(sys.argv) < 3:
+            print("Usage: ps5_cli.py ps5_list_backport <TITLE_ID>", file=sys.stderr)
+            sys.exit(1)
+        list_backport(sys.argv[2])
+    elif cmd == "ps5_delete_backport":
+        if len(sys.argv) < 3:
+            print("Usage: ps5_cli.py ps5_delete_backport <TITLE_ID> [rel_path]", file=sys.stderr)
+            sys.exit(1)
+        delete_backport(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else "")
     elif cmd == "ps5_push_pkg":
         if len(sys.argv) < 3:
             print("Usage: ps5_cli.py ps5_push_pkg <local_pkg_file> [remote_filename]", file=sys.stderr)

@@ -21,7 +21,14 @@ description: Compact core reference for PS5/PS4 FUSE paths, ps5_cli.py commands,
 - `ps5_notify "<message>"` — Send live Arabic status update to Telegram + Studio UI.
 - `ps5_send_file <file_path> "<caption_ar>"` — Send JSON/report to Telegram & `workspace/exchange/`.
 - `ps5_push_backport <TITLE_ID> <local_file> <rel_dest_path>` — Push PS5 modified file to `/data/homebrew/backports/<TITLE_ID>/`.
+- `ps5_list_backport <TITLE_ID>` — List all files currently in `/data/homebrew/backports/<TITLE_ID>/` on PS5.
+- `ps5_delete_backport <TITLE_ID> [rel_path]` — Delete a specific file or `*`/empty to wipe `<TITLE_ID>` backport on PS5.
 - `ps5_push_pkg <local_pkg_file> [remote_filename]` — Push PS4 `.pkg` to `/data/pkg/` on PS5.
 - للملفات الأكبر من 5 MB استخدم `ps5_pull_file` دائماً بدل النسخ عبر FUSE.
 - **فحص أول 2 MB قبل السحب (> 20 MB):** افحص أول 2 MB من أي ملف أكبر من 20 MB قبل سحبه للتحقق من وجود الخطوط أو النصوص.
 - **بوابة Wi-Fi السريعة (> 25 MB):** للملفات الأكبر من 25 MB اعرض للمستخدم رابط التحميل المحلي `http://172.20.10.4:8080/api/download?path=<rel_path>` ليرفعه عبر Chunked Upload في ثوانٍ بدل الانتظار على النفق البطيء.
+
+## 4. Mandatory v3.1 LTS Safety Rules
+- **الفاحص العربي الإجباري:** شغّل `python3 studio/arabi_validator.py <orig> <translated> [--out <cleaned>]` قبل كل دفع نصي (يحذف رموز BiDi المخفية، يحوّل `\n` إلى `<br>`، ويرفض الدفع عند أي اختلاف في الوسوم أو المتغيرات).
+- **منع `UnityPy.save()` الأعمى على `resources.assets` (> 50 MB):** افحص أولاً وجود خط عربي مدمج مسبقاً في اللعبة (مثل `TAHOMA` / `TAHOMA SDF`) أو استخدم التعديل الثنائي المباشر (in-place) على الملفات الصغيرة بدلاً من إعادة حفظ `resources.assets` بالكامل.
+- **تحذير NSFS (#239) لألعاب `.pkg`:** نبّه المستخدم فوراً قبل لمس `Media/*.assets` في ألعاب Unity المثبتة كـ `.pkg` بسبب خلل NSFS (#239) في `ShadowMountPlus`.

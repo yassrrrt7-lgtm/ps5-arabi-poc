@@ -840,8 +840,10 @@ async def api_status():
     is_running = active_job_running or (active_proc is not None and active_proc.returncode is None)
     tunnel_ep, tunnel_port = get_bore_info()
     cache_bytes = _dir_size_bytes(Path(CACHE_ROOT))
+    ps5_st = bridge.status()
     return {
-        "ps5": bridge.status(),
+        "ps5": ps5_st,
+        "transfer": ps5_st.get("transfer", {}),
         "tunnel": tunnel_ep,
         "tunnel_port": tunnel_port,
         "free_gb": _get_free_gb(),
@@ -1022,16 +1024,92 @@ async def internal_notify(body: dict):
     return {"ok": True}
 
 
+def _send_tg_sync(text: str):
+    tok = os.environ.get("TG_BOT_TOKEN", "")
+    cid = os.environ.get("TG_CHAT_ID", "")
+    if tok and cid:
+        try:
+            import requests
+            requests.post(
+                f"https://api.telegram.org/bot{tok}/sendMessage",
+                json={"chat_id": cid, "text": text, "parse_mode": "HTML"},
+                timeout=10,
+            )
+        except Exception:
+            pass
+
+
 @app.post("/api/ps5/push")
 async def api_ps5_push(body: dict):
     try:
-        res = bridge.push_backport(body["title_id"], body["local_file"], body["rel_dest"])
-        txt = f"🚀 تم دفع الباتش إلى السوني: {body['rel_dest']} ({res['bytes']:,} بايت)"
+        res = await asyncio.to_thread(bridge.push_backport, body["title_id"], body["local_file"], body["rel_dest"])
+        mb = res["bytes"] / (1024 * 1024)
+        spd = res.get("speed_mbps", 0.0)
+        txt = f"🚀 تم دفع الباتش إلى {body['title_id']}: {body['rel_dest']} ({mb:.2f} MB — {spd:.2f} MB/s)"
+        cid = _upsert_chat_message("notify", txt, status="done")
+        await broadcast({"type": "notify", "chat_id": cid, "text": txt})
+        asyncio.create_task(asyncio.to_thread(_send_tg_sync, txt))
+        return res
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/backports/{title_id}")
+async def api_backports_list(title_id: str):
+    try:
+        items = await asyncio.to_thread(bridge.list_backport, title_id)
+        return {"ok": True, "title_id": title_id, "files": items}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/backports/delete")
+async def api_backports_delete(body: dict):
+    title_id = (body.get("title_id") or "").strip()
+    rel_path = (body.get("rel_path") or "").strip()
+    if not title_id:
+        raise HTTPException(status_code=400, detail="title_id is required")
+    try:
+        res = await asyncio.to_thread(bridge.delete_backport, title_id, rel_path)
+        target_lbl = rel_path if rel_path and rel_path != "*" else "كامل باكبورت اللعبة"
+        txt = f"🗑️ تم حذف {target_lbl} من {title_id}"
         cid = _upsert_chat_message("notify", txt, status="done")
         await broadcast({"type": "notify", "chat_id": cid, "text": txt})
         return res
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/workspace/usage")
+async def api_workspace_usage():
+    items = []
+    if WORKSPACE_DIR.exists():
+        for entry in sorted(WORKSPACE_DIR.iterdir(), key=lambda p: p.name):
+            if not entry.is_dir():
+                continue
+            if entry.name in ("exchange", "screenshots"):
+                continue
+            sz = _dir_size_bytes(entry)
+            items.append({
+                "name": entry.name,
+                "bytes": sz,
+                "mb": round(sz / (1024 * 1024), 2),
+            })
+    total_bytes = sum(x["bytes"] for x in items)
+    return {"ok": True, "folders": items, "total_bytes": total_bytes, "total_mb": round(total_bytes / (1024 * 1024), 2)}
+
+
+@app.post("/api/workspace/clean")
+async def api_workspace_clean(body: dict):
+    folder = (body.get("folder") or "").strip()
+    if not folder or "/" in folder or "\\" in folder or ".." in folder or folder in ("exchange", "screenshots", "studio", ".agents", "ps5_hub"):
+        raise HTTPException(status_code=400, detail="اسم مجلد غير صالح أو محمي")
+    target = (WORKSPACE_DIR / folder).resolve()
+    ws_root = WORKSPACE_DIR.resolve()
+    if target.parent != ws_root or not target.exists() or not target.is_dir():
+        raise HTTPException(status_code=404, detail="المجلد غير موجود في workspace/")
+    freed = _remove_path_safe(target)
+    return {"ok": True, "folder": folder, "freed_bytes": freed, "freed_mb": round(freed / (1024 * 1024), 2)}
 
 
 @app.post("/api/ps5/pull_file")
@@ -1081,7 +1159,7 @@ async def api_ps5_pull_file(body: dict):
 @app.post("/api/ps5/push_pkg")
 async def api_ps5_push_pkg(body: dict):
     try:
-        res = bridge.push_pkg(body["local_file"], body.get("filename", ""))
+        res = await asyncio.to_thread(bridge.push_pkg, body["local_file"], body.get("filename", ""))
         txt = f"📦 تم دفع الحزمة إلى السوني: {res['remote_path']} ({res['bytes']:,} بايت)"
         cid = _upsert_chat_message("notify", txt, status="done")
         await broadcast({"type": "notify", "chat_id": cid, "text": txt})
@@ -1093,7 +1171,7 @@ async def api_ps5_push_pkg(body: dict):
 @app.get("/api/ps5/pkg_stat")
 async def api_ps5_pkg_stat(title_id: str = ""):
     try:
-        return bridge.refresh_pkg_stat(title_id)
+        return await asyncio.to_thread(bridge.refresh_pkg_stat, title_id)
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 

@@ -481,13 +481,14 @@
         </svg>
       </div>
       <div class="brand-text">
-        <div class="brand-title">Antigravity <span class="brand-badge">v2.2 Pro</span></div>
+        <div class="brand-title">Antigravity <span class="brand-badge">v3.1 LTS</span></div>
         <div class="ps5-pill"><span id="ps5Dot" class="dot"></span><span id="ps5Label">بانتظار اتصال السوني...</span></div>
       </div>
     </div>
     <div class="top-actions">
+      <button class="icon-btn" id="backportsBtn" onclick="openBackportsModal()" title="إدارة الباكبورت على السوني">📂 الباكبورت</button>
       <button class="icon-btn" id="usageBtn" onclick="openUsageModal()" title="رصيد النماذج">📊 الرصيد</button>
-      <button class="icon-btn" id="cleanupBtn" onclick="cleanupCache(this)" title="تنظيف الكاش المؤقت">🧹</button>
+      <button class="icon-btn" id="cleanupBtn" onclick="openCleanModal()" title="تنظيف الكاش وملفات الألعاب">🧹</button>
       <button class="icon-btn" onclick="openDrawer()" title="تبادل الملفات">📁</button>
       <button class="icon-btn primary" onclick="saveToGithub()" title="حفظ في GitHub">☁️ حفظ</button>
       <button class="icon-btn" onclick="createNewConversation()" title="محادثة جديدة">✨</button>
@@ -501,6 +502,15 @@
     <span class="strip-item" id="freeGbStat">💾 حر: -- GB</span>
     <span class="strip-item" id="tgStat">🤖 تليجرام: جاري الفحص</span>
     <span class="space-warn" id="spaceWarn">⚠️ مساحة حرة منخفضة</span>
+  </div>
+
+  <!-- Live Transfer Progress Bar -->
+  <div id="transferBar" style="display:none;padding:6px 14px;background:rgba(16,185,129,0.10);border-bottom:1px solid rgba(16,185,129,0.28);font-size:12px;gap:10px;align-items:center;justify-content:space-between;">
+    <span id="transferLabel" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:65%;">⏳ جاري النقل...</span>
+    <div style="flex:1;max-width:180px;height:7px;background:rgba(255,255,255,0.12);border-radius:99px;overflow:hidden;">
+      <div id="transferFill" style="height:100%;width:0%;background:linear-gradient(90deg,#10b981,#38bdf8);transition:width 0.25s;"></div>
+    </div>
+    <span id="transferSpeed" style="font-family:monospace;color:#34d399;white-space:nowrap;">0.0 MB/s</span>
   </div>
 
   <!-- WebSocket Disconnect Alert Banner -->
@@ -659,6 +669,47 @@
   </div>
 </div>
 
+<!-- Remote Backports Manager Modal -->
+<div class="modal-backdrop" id="backportsModalBg" onclick="if (event.target === this) closeBackportsModal()">
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="backportsModalTitle">
+    <div class="modal-head">
+      <h3 id="backportsModalTitle">📂 إدارة الباكبورت على السوني</h3>
+      <div style="display:flex;gap:6px">
+        <button class="icon-btn" onclick="loadBackports()">🔄 تحديث</button>
+        <button class="icon-btn" onclick="closeBackportsModal()">✕</button>
+      </div>
+    </div>
+    <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;">
+      <input id="bpTitleInput" type="text" placeholder="رمز اللعبة (مثل PPSA24589)" style="flex:1;padding:7px 10px;border-radius:8px;border:1px solid var(--border);background:rgba(255,255,255,0.05);color:var(--text);font-size:13px;" />
+      <button class="icon-btn primary" onclick="loadBackports()">عرض</button>
+      <button class="icon-btn" style="background:rgba(239,68,68,0.18);border-color:rgba(239,68,68,0.45);color:#fca5a5;" onclick="deleteBackportItem('*')">🗑️ مسح كامل</button>
+    </div>
+    <div id="backportsBody" style="display:flex;flex-direction:column;gap:8px;max-height:55vh;overflow-y:auto;">
+      <div style="color:var(--muted);font-size:12.5px;text-align:center;padding:16px 0">اختر رمز اللعبة واضغط عرض...</div>
+    </div>
+  </div>
+</div>
+
+<!-- Workspace & Cache Cleaner Modal -->
+<div class="modal-backdrop" id="cleanModalBg" onclick="if (event.target === this) closeCleanModal()">
+  <div class="modal-card" role="dialog" aria-modal="true" aria-labelledby="cleanModalTitle">
+    <div class="modal-head">
+      <h3 id="cleanModalTitle">🧹 تنظيف الكاش وملفات الألعاب</h3>
+      <div style="display:flex;gap:6px">
+        <button class="icon-btn" onclick="loadWorkspaceUsage()">🔄 تحديث</button>
+        <button class="icon-btn" onclick="closeCleanModal()">✕</button>
+      </div>
+    </div>
+    <div style="display:flex;justify-content:space-between;align-items:center;padding:8px 10px;border-radius:10px;background:rgba(255,255,255,0.04);margin-bottom:10px;">
+      <span style="font-size:12.5px;">كاش الجسر المؤقت (`/tmp/ps5_cache`)</span>
+      <button class="icon-btn" onclick="cleanupCache(this)">🧹 تنظيف الكاش</button>
+    </div>
+    <div id="cleanBody" style="display:flex;flex-direction:column;gap:8px;max-height:50vh;overflow-y:auto;">
+      <div style="color:var(--muted);font-size:12.5px;text-align:center;padding:16px 0">جاري فحص مجلدات workspace/...</div>
+    </div>
+  </div>
+</div>
+
 <script>
 const timeline = document.getElementById('timeline');
 const promptInput = document.getElementById('promptInput');
@@ -677,6 +728,7 @@ let currentBootId = '';
 let activeConvId = '';
 let conversationsCache = [];
 let lastSeenSeq = 0;
+let currentPs5TitleId = '';
 const seenSeqs = new Set();
 const msgNodesByKey = new Map();
 const userMsgsById = new Map();
@@ -1736,6 +1788,7 @@ async function pollStatus() {
     }
     const dot = document.getElementById('ps5Dot');
     const lbl = document.getElementById('ps5Label');
+    currentPs5TitleId = (d.ps5 && d.ps5.title_id && d.ps5.title_id !== 'IDLE') ? d.ps5.title_id : '';
     if (d.ps5 && d.ps5.connected) {
       dot.className = 'dot online';
       if (!d.ps5.title_id || d.ps5.title_id === 'IDLE') {
@@ -1746,6 +1799,23 @@ async function pollStatus() {
     } else {
       dot.className = 'dot';
       lbl.textContent = 'PS5 غير متصل (أو مفصول لتوفير النت)';
+    }
+
+    const tr = d.transfer || d.ps5?.transfer || {};
+    const tBar = document.getElementById('transferBar');
+    if (tBar) {
+      if (tr.active && tr.bytes_total > 0) {
+        const pct = Math.min(100, Math.round((tr.bytes_done / tr.bytes_total) * 100));
+        const doneMb = (tr.bytes_done / (1024 * 1024)).toFixed(1);
+        const totMb = (tr.bytes_total / (1024 * 1024)).toFixed(1);
+        const icon = tr.mode === 'pull' ? '⬇️ سحب' : '⬆️ دفع';
+        document.getElementById('transferLabel').textContent = `${icon} ${tr.active_file || ''} (${doneMb}/${totMb} MB — ${pct}%)`;
+        document.getElementById('transferFill').style.width = `${pct}%`;
+        document.getElementById('transferSpeed').textContent = `${(tr.speed_mbps || 0).toFixed(2)} MB/s`;
+        tBar.style.display = 'flex';
+      } else {
+        tBar.style.display = 'none';
+      }
     }
     currentTunnel = d.tunnel || '';
     const tunnelLabel = currentTunnel || (d.tunnel_port ? `bore.pub:${d.tunnel_port}` : 'غير جاهز بعد');
@@ -2432,6 +2502,114 @@ window.addEventListener('pageshow', () => {
     pollStatus();
   }
 });
+
+function openBackportsModal() {
+  const inp = document.getElementById('bpTitleInput');
+  if (inp && !inp.value && currentPs5TitleId) inp.value = currentPs5TitleId;
+  document.getElementById('backportsModalBg').classList.add('open');
+  if (inp && inp.value) loadBackports();
+}
+function closeBackportsModal() {
+  document.getElementById('backportsModalBg').classList.remove('open');
+}
+async function loadBackports() {
+  const tid = (document.getElementById('bpTitleInput').value || currentPs5TitleId || '').trim();
+  const body = document.getElementById('backportsBody');
+  if (!tid) {
+    body.innerHTML = '<div style="color:var(--muted);text-align:center;padding:16px 0">يرجى إدخال رمز اللعبة (مثل PPSA24589)</div>';
+    return;
+  }
+  body.innerHTML = '<div style="color:var(--muted);text-align:center;padding:16px 0">جاري جلب ملفات الباكبورت من السوني...</div>';
+  try {
+    const r = await fetch(`/api/backports/${encodeURIComponent(tid)}`);
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.detail || 'فشل جلب القائمة');
+    const files = (d.files || []).filter(f => !f.is_dir);
+    if (!files.length) {
+      body.innerHTML = `<div style="color:var(--muted);text-align:center;padding:16px 0">لا توجد ملفات باكبورت لـ ${tid}</div>`;
+      return;
+    }
+    body.innerHTML = files.map(f => {
+      const sz = f.size >= 1048576 ? `${(f.size / 1048576).toFixed(2)} MB` : `${(f.size / 1024).toFixed(1)} KB`;
+      const escPath = f.path.replace(/'/g, "\\'");
+      return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:8px;background:rgba(255,255,255,0.04);font-size:12.5px;">
+        <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;direction:ltr;">${f.path}</span>
+        <div style="display:flex;align-items:center;gap:8px;flex-shrink:0;">
+          <span style="color:var(--muted);font-family:monospace;">${sz}</span>
+          <button class="icon-btn" style="padding:3px 8px;background:rgba(239,68,68,0.18);color:#fca5a5;" onclick="deleteBackportItem('${escPath}')">🗑️</button>
+        </div>
+      </div>`;
+    }).join('');
+  } catch (e) {
+    body.innerHTML = `<div style="color:#fca5a5;text-align:center;padding:14px 0">❌ ${e.message}</div>`;
+  }
+}
+async function deleteBackportItem(relPath) {
+  const tid = (document.getElementById('bpTitleInput').value || currentPs5TitleId || '').trim();
+  if (!tid) return alert('يرجى إدخال رمز اللعبة أولاً');
+  const msg = relPath === '*' ? `هل أنت متأكد من مسح كامل باكبورت ${tid} من السوني؟` : `هل تريد حذف الملف ${relPath} من السوني؟`;
+  if (!confirm(msg)) return;
+  try {
+    const r = await fetch('/api/backports/delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title_id: tid, rel_path: relPath }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.detail || 'فشل الحذف');
+    loadBackports();
+  } catch (e) {
+    alert('❌ ' + e.message);
+  }
+}
+
+function openCleanModal() {
+  document.getElementById('cleanModalBg').classList.add('open');
+  loadWorkspaceUsage();
+}
+function closeCleanModal() {
+  document.getElementById('cleanModalBg').classList.remove('open');
+}
+async function loadWorkspaceUsage() {
+  const body = document.getElementById('cleanBody');
+  body.innerHTML = '<div style="color:var(--muted);text-align:center;padding:14px 0">جاري فحص مجلدات workspace/...</div>';
+  try {
+    const r = await fetch('/api/workspace/usage');
+    const d = await r.json();
+    const folders = d.folders || [];
+    if (!folders.length) {
+      body.innerHTML = '<div style="color:var(--muted);text-align:center;padding:14px 0">لا توجد مجلدات ألعاب في workspace/ حالياً</div>';
+      return;
+    }
+    body.innerHTML = folders.map(f => {
+      const escName = f.name.replace(/'/g, "\\'");
+      return `<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 10px;border-radius:8px;background:rgba(255,255,255,0.04);font-size:12.5px;">
+        <span style="direction:ltr;">📁 ${f.name}</span>
+        <div style="display:flex;align-items:center;gap:8px;">
+          <span style="color:var(--muted);font-family:monospace;">${f.mb.toFixed(1)} MB</span>
+          <button class="icon-btn" style="padding:3px 8px;background:rgba(239,68,68,0.18);color:#fca5a5;" onclick="deleteWorkspaceFolder('${escName}')">🗑️</button>
+        </div>
+      </div>`;
+    }).join('');
+  } catch (e) {
+    body.innerHTML = `<div style="color:#fca5a5;text-align:center;padding:14px 0">❌ ${e.message}</div>`;
+  }
+}
+async function deleteWorkspaceFolder(folder) {
+  if (!confirm(`هل تريد حذف مجلد ${folder} من workspace/ نهائياً؟`)) return;
+  try {
+    const r = await fetch('/api/workspace/clean', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ folder }),
+    });
+    const d = await r.json();
+    if (!r.ok || !d.ok) throw new Error(d.detail || 'فشل الحذف');
+    loadWorkspaceUsage();
+  } catch (e) {
+    alert('❌ ' + e.message);
+  }
+}
 
 autoResizeComposer();
 connectWS();
