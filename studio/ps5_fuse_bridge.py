@@ -276,9 +276,10 @@ class PS5ReverseBridge:
                 break
         return bytes(out)
 
-    def push_backport(self, title_id: str, local_file: str, rel_dest: str) -> dict:
+    def push_backport(self, title_id: str, local_file: str, rel_dest: str, target: str = "backport") -> dict:
         if not os.path.isfile(local_file):
             raise FileNotFoundError(f"الملف غير موجود: {local_file}")
+        tgt = (target or "backport").strip() or "backport"
         total = os.path.getsize(local_file)
         chunk_size = 512 * 1024
         sent = 0
@@ -302,6 +303,7 @@ class PS5ReverseBridge:
                         "cmd": "PUSH",
                         "title_id": title_id,
                         "path": rel_dest.lstrip("/"),
+                        "target": tgt,
                         "offset": sent,
                         "bin_len": len(data),
                         "final": 1 if is_last else 0,
@@ -322,16 +324,17 @@ class PS5ReverseBridge:
                             raise RuntimeError(f"عدم تطابق حجم الملف على السوني: متوقع {total} بايت والمكتوب {wsz} بايت")
             elapsed = max(0.01, time.time() - t0)
             speed_mbps = round((sent / (1024 * 1024)) / elapsed, 2)
-            return {"ok": True, "title_id": title_id, "path": rel_dest, "bytes": sent, "speed_mbps": speed_mbps}
+            return {"ok": True, "title_id": title_id, "path": rel_dest, "target": tgt, "bytes": sent, "speed_mbps": speed_mbps}
         finally:
             self.transfer_state["active"] = False
 
-    def list_backport(self, title_id: str = "") -> List[dict]:
+    def list_backport(self, title_id: str = "", target: str = "backport") -> List[dict]:
         tid = (title_id or self.title_id or "").strip()
         if not tid:
             raise ValueError("يرجى تحديد رمز اللعبة (title_id)")
+        tgt = (target or "backport").strip() or "backport"
         try:
-            resp, raw = self._rpc({"cmd": "LIST_BACKPORT", "title_id": tid})
+            resp, raw = self._rpc({"cmd": "LIST_BACKPORT", "title_id": tid, "target": tgt})
         except ConnectionError:
             raise ConnectionError("نسخة arabi_hub.elf على السوني قديمة أو انقطع الاتصال — حدّث arabi_hub.elf لدعم إدارة الباكبورت.")
         if not resp.get("ok"):
@@ -345,12 +348,13 @@ class PS5ReverseBridge:
             for item in entries
         ]
 
-    def delete_backport(self, title_id: str, rel_path: str = "") -> dict:
+    def delete_backport(self, title_id: str, rel_path: str = "", target: str = "backport") -> dict:
         tid = (title_id or self.title_id or "").strip()
         if not tid:
             raise ValueError("يرجى تحديد رمز اللعبة (title_id)")
+        tgt = (target or "backport").strip() or "backport"
         try:
-            resp, _ = self._rpc({"cmd": "DELETE_BACKPORT", "title_id": tid, "rel_path": rel_path.lstrip("/")})
+            resp, _ = self._rpc({"cmd": "DELETE_BACKPORT", "title_id": tid, "rel_path": rel_path.lstrip("/"), "target": tgt})
         except ConnectionError:
             raise ConnectionError("نسخة arabi_hub.elf على السوني قديمة أو انقطع الاتصال — حدّث arabi_hub.elf لدعم حذف الباكبورت.")
         if not resp.get("ok"):
@@ -358,7 +362,7 @@ class PS5ReverseBridge:
             if "unknown" in err.lower():
                 raise RuntimeError("نسخة arabi_hub.elf على السوني قديمة ولا تدعم DELETE_BACKPORT — يرجى تحديث arabi_hub.elf.")
             raise RuntimeError(err)
-        return {"ok": True, "title_id": tid, "rel_path": rel_path}
+        return {"ok": True, "title_id": tid, "rel_path": rel_path, "target": tgt}
 
     def _pull_file_once(self, clean_rel: str, out_path: str, progress_cb=None) -> dict:
         offset = os.path.getsize(out_path) if os.path.isfile(out_path) else 0

@@ -1042,7 +1042,8 @@ def _send_tg_sync(text: str):
 @app.post("/api/ps5/push")
 async def api_ps5_push(body: dict):
     try:
-        res = await asyncio.to_thread(bridge.push_backport, body["title_id"], body["local_file"], body["rel_dest"])
+        target = (body.get("target") or "backport").strip() or "backport"
+        res = await asyncio.to_thread(bridge.push_backport, body["title_id"], body["local_file"], body["rel_dest"], target)
         mb = res["bytes"] / (1024 * 1024)
         spd = res.get("speed_mbps", 0.0)
         txt = f"🚀 تم دفع الباتش إلى {body['title_id']}: {body['rel_dest']} ({mb:.2f} MB — {spd:.2f} MB/s)"
@@ -1055,10 +1056,11 @@ async def api_ps5_push(body: dict):
 
 
 @app.get("/api/backports/{title_id}")
-async def api_backports_list(title_id: str):
+async def api_backports_list(title_id: str, target: str = "backport"):
     try:
-        items = await asyncio.to_thread(bridge.list_backport, title_id)
-        return {"ok": True, "title_id": title_id, "files": items}
+        tgt = (target or "backport").strip() or "backport"
+        items = await asyncio.to_thread(bridge.list_backport, title_id, tgt)
+        return {"ok": True, "title_id": title_id, "target": tgt, "files": items}
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 
@@ -1067,10 +1069,11 @@ async def api_backports_list(title_id: str):
 async def api_backports_delete(body: dict):
     title_id = (body.get("title_id") or "").strip()
     rel_path = (body.get("rel_path") or "").strip()
+    target = (body.get("target") or "backport").strip() or "backport"
     if not title_id:
         raise HTTPException(status_code=400, detail="title_id is required")
     try:
-        res = await asyncio.to_thread(bridge.delete_backport, title_id, rel_path)
+        res = await asyncio.to_thread(bridge.delete_backport, title_id, rel_path, target)
         target_lbl = rel_path if rel_path and rel_path != "*" else "كامل باكبورت اللعبة"
         txt = f"🗑️ تم حذف {target_lbl} من {title_id}"
         cid = _upsert_chat_message("notify", txt, status="done")

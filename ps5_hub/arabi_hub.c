@@ -15,9 +15,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mount.h>
+#include <sys/proc.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
+#include <sys/sysctl.h>
 #include <sys/time.h>
+#include <sys/uio.h>
+#include <sys/user.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -33,6 +38,9 @@ static char g_tunnel_host[128] = "141.147.135.41";
 static int g_tunnel_port = 47855;
 static volatile int g_bridge_running = 1;
 static volatile int g_bridge_connected = 0;
+static volatile int g_overlay_running = 1;
+static pthread_mutex_t g_overlay_lock = PTHREAD_MUTEX_INITIALIZER;
+static char g_overlay_mount_path[MAX_PATH_LEN] = "";
 static pthread_mutex_t g_sock_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_active_sock = -1;
 static char g_active_title[64] = "";
@@ -72,6 +80,236 @@ static int is_safe_rel_path(const char *s) {
     if (strstr(s, "..") != NULL) return 0;
     if (strchr(s, '\\') != NULL) return 0;
     return 1;
+}
+
+static int resolve_target_root(const char *target, char *root_out, size_t root_sz) {
+    if (!target || !target[0] || strcmp(target, "backport") == 0) {
+        snprintf(root_out, root_sz, "/data/homebrew/backports");
+        return 1;
+    }
+    if (strcmp(target, "kraken") == 0) {
+        snprintf(root_out, root_sz, "/data/krakenmount/caches");
+        return 1;
+    }
+    if (strcmp(target, "overlay") == 0) {
+        snprintf(root_out, root_sz, "/data/arabi_overlay");
+        return 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    char unused[45];
+    char message[3075];
+} arabi_notify_req_t;
+
+int sceKernelSendNotificationRequest(int device, arabi_notify_req_t *req, size_t size, int blocking);
+
+static void send_ps5_toast(const char *msg) {
+    arabi_notify_req_t req;
+    memset(&req, 0, sizeof(req));
+    snprintf(req.message, sizeof(req.message) - 1, "%s", msg);
+    sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+}
+
+typedef struct {
+    uint32_t app_id;
+    uint64_t unknown1;
+    uint32_t app_type;
+    char     title_id[10];
+    char     unknown2[0x3c];
+} arabi_app_info_t;
+
+int sceKernelGetAppInfo(pid_t pid, arabi_app_info_t *info);
+
+static int dir_has_actual_file(const char *dir_path) {
+    struct stat st;
+    if (stat(dir_path, &st) != 0 || !S_ISDIR(st.st_mode)) return 0;
+    DIR *d = opendir(dir_path);
+    if (!d) return 0;
+    struct dirent *ent;
+    int found = 0;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        char full[MAX_PATH_LEN];
+        snprintf(full, sizeof(full), "%s/%s", dir_path, ent->d_name);
+        if (lstat(full, &st) != 0) continue;
+        if (S_ISREG(st.st_mode)) {
+            found = 1;
+            break;
+        }
+        if (S_ISDIR(st.st_mode) && dir_has_actual_file(full)) {
+            found = 1;
+            break;
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+static int find_sandbox_app0(const char *title_id, char *app0_out, size_t out_sz) {
+    if (!title_id || !title_id[0]) return 0;
+    DIR *d = opendir("/mnt/sandbox");
+    if (!d) return 0;
+    size_t tlen = strlen(title_id);
+    struct dirent *ent;
+    int found = 0;
+    while ((ent = readdir(d)) != NULL) {
+        if (ent->d_name[0] == '.') continue;
+        if (strncmp(ent->d_name, title_id, tlen) == 0 && ent->d_name[tlen] == '_') {
+            char cand[MAX_PATH_LEN];
+            snprintf(cand, sizeof(cand), "/mnt/sandbox/%s/app0", ent->d_name);
+            struct stat st;
+            if (stat(cand, &st) == 0 && S_ISDIR(st.st_mode)) {
+                snprintf(app0_out, out_sz, "%s", cand);
+                found = 1;
+                break;
+            }
+        }
+    }
+    closedir(d);
+    return found;
+}
+
+static pid_t find_game_pid(const char *title_id) {
+    if (!title_id || !title_id[0]) return -1;
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
+    size_t buf_size = 0;
+    if (sysctl(mib, 4, NULL, &buf_size, NULL, 0) != 0 || buf_size == 0) return -1;
+    void *buf = malloc(buf_size);
+    if (!buf) return -1;
+    pid_t found_pid = -1;
+    if (sysctl(mib, 4, buf, &buf_size, NULL, 0) == 0) {
+        for (char *ptr = (char *)buf; ptr < (char *)buf + buf_size;) {
+            struct kinfo_proc *ki = (struct kinfo_proc *)ptr;
+            if (ki->ki_structsize <= 0) break;
+            ptr += ki->ki_structsize;
+            arabi_app_info_t info;
+            memset(&info, 0, sizeof(info));
+            if (sceKernelGetAppInfo(ki->ki_pid, &info) == 0) {
+                if (strncmp(info.title_id, title_id, 9) == 0) {
+                    found_pid = ki->ki_pid;
+                    break;
+                }
+            }
+        }
+    }
+    free(buf);
+    return found_pid;
+}
+
+static int is_pid_alive(pid_t pid) {
+    if (pid <= 0) return 0;
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+    size_t buf_size = 0;
+    if (sysctl(mib, 4, NULL, &buf_size, NULL, 0) != 0) return 0;
+    return buf_size > 0;
+}
+
+static int safe_unmount_overlay(const char *mount_path) {
+    if (!mount_path || !mount_path[0]) return 0;
+    /* Strict safety: NEVER use MNT_FORCE; always unmount(path, 0) */
+    for (int i = 0; i < 3; i++) {
+        if (unmount(mount_path, 0) == 0) {
+            return 0;
+        }
+        if (errno == EINVAL || errno == ENOENT) {
+            return 0;
+        }
+        usleep(100000);
+    }
+    return -1;
+}
+
+static int mount_unionfs_overlay(const char *from_dir, const char *fspath_dir) {
+    struct iovec iov[12];
+    iov[0].iov_base = (void *)"fstype";    iov[0].iov_len = sizeof("fstype");
+    iov[1].iov_base = (void *)"unionfs";   iov[1].iov_len = sizeof("unionfs");
+    iov[2].iov_base = (void *)"from";      iov[2].iov_len = sizeof("from");
+    iov[3].iov_base = (void *)from_dir;    iov[3].iov_len = strlen(from_dir) + 1;
+    iov[4].iov_base = (void *)"fspath";    iov[4].iov_len = sizeof("fspath");
+    iov[5].iov_base = (void *)fspath_dir;  iov[5].iov_len = strlen(fspath_dir) + 1;
+    iov[6].iov_base = (void *)"copymode";  iov[6].iov_len = sizeof("copymode");
+    iov[7].iov_base = (void *)"transparent"; iov[7].iov_len = sizeof("transparent");
+    iov[8].iov_base = (void *)"notime";    iov[8].iov_len = sizeof("notime");
+    iov[9].iov_base = NULL;                iov[9].iov_len = 0;
+    iov[10].iov_base = (void *)"fnodup";   iov[10].iov_len = sizeof("fnodup");
+    iov[11].iov_base = NULL;               iov[11].iov_len = 0;
+    return nmount(iov, 12, MNT_RDONLY);
+}
+
+static int detect_running_game(char *title_out, size_t tsz, char *app0_out, size_t asz);
+
+static void *unionfs_watcher_thread(void *arg) {
+    (void)arg;
+    int mounted = 0;
+    int attempted = 0;
+    char active_tid[64] = "";
+    pid_t active_pid = -1;
+    char mount_path[MAX_PATH_LEN] = "";
+
+    while (g_overlay_running) {
+        if (mounted) {
+            struct stat st;
+            int pid_dead = (active_pid > 0 && !is_pid_alive(active_pid));
+            int path_gone = (stat(mount_path, &st) != 0);
+            if (pid_dead || path_gone) {
+                safe_unmount_overlay(mount_path);
+                pthread_mutex_lock(&g_overlay_lock);
+                g_overlay_mount_path[0] = '\0';
+                pthread_mutex_unlock(&g_overlay_lock);
+                mounted = 0;
+                attempted = 0;
+                active_tid[0] = '\0';
+                active_pid = -1;
+                mount_path[0] = '\0';
+            }
+        } else {
+            char cur_tid[64] = "", cur_pfsmnt[MAX_PATH_LEN] = "";
+            if (!detect_running_game(cur_tid, sizeof(cur_tid), cur_pfsmnt, sizeof(cur_pfsmnt))) {
+                if (attempted) {
+                    attempted = 0;
+                    active_tid[0] = '\0';
+                }
+            } else if (!(attempted && strcmp(cur_tid, active_tid) == 0)) {
+                char overlay_dir[MAX_PATH_LEN];
+                snprintf(overlay_dir, sizeof(overlay_dir), "/data/arabi_overlay/%s", cur_tid);
+                if (dir_has_actual_file(overlay_dir)) {
+                    char sandbox_app0[MAX_PATH_LEN];
+                    if (find_sandbox_app0(cur_tid, sandbox_app0, sizeof(sandbox_app0))) {
+                        snprintf(active_tid, sizeof(active_tid), "%s", cur_tid);
+                        attempted = 1;
+                        active_pid = find_game_pid(cur_tid);
+                        if (mount_unionfs_overlay(overlay_dir, sandbox_app0) == 0) {
+                            mounted = 1;
+                            snprintf(mount_path, sizeof(mount_path), "%s", sandbox_app0);
+                            pthread_mutex_lock(&g_overlay_lock);
+                            snprintf(g_overlay_mount_path, sizeof(g_overlay_mount_path), "%s", sandbox_app0);
+                            pthread_mutex_unlock(&g_overlay_lock);
+                            char msg[256];
+                            snprintf(msg, sizeof(msg), "Arabi Overlay: تم تفعيل %s", cur_tid);
+                            send_ps5_toast(msg);
+                        } else {
+                            int err = errno;
+                            char msg[256];
+                            snprintf(msg, sizeof(msg), "Arabi Overlay (%s) فشل: errno=%d (%s)", cur_tid, err, strerror(err));
+                            send_ps5_toast(msg);
+                            active_pid = -1;
+                        }
+                    }
+                }
+            }
+        }
+        usleep(100000);
+    }
+
+    if (mounted && mount_path[0]) {
+        safe_unmount_overlay(mount_path);
+        pthread_mutex_lock(&g_overlay_lock);
+        g_overlay_mount_path[0] = '\0';
+        pthread_mutex_unlock(&g_overlay_lock);
+    }
+    return NULL;
 }
 
 static void set_nonblock(int fd) {
@@ -561,9 +799,10 @@ static void *bridge_thread_fn(void *arg) {
                 if (stream_err) break;
                 last_rx = time(NULL);
             } else if (strcmp(cmd, "PUSH") == 0) {
-                char tid[64] = "", rel[MAX_PATH_LEN] = "";
+                char tid[64] = "", rel[MAX_PATH_LEN] = "", target_kind[32] = "";
                 json_get_str(line, "title_id", tid, sizeof(tid));
                 json_get_str(line, "path", rel, sizeof(rel));
+                json_get_str(line, "target", target_kind, sizeof(target_kind));
                 long long off = json_get_ll(line, "offset", 0);
                 long long blen = json_get_ll(line, "bin_len", 0);
                 long long is_final = json_get_ll(line, "final", 0);
@@ -572,14 +811,21 @@ static void *bridge_thread_fn(void *arg) {
 
                 const char *p_rel = rel;
                 while (*p_rel == '/') p_rel++;
+                char root_dir[128] = "";
                 char final_path[MAX_PATH_LEN] = "", tmp_path[MAX_PATH_LEN] = "", parent_dir[MAX_PATH_LEN] = "";
-                int valid = is_safe_name(tid) && is_safe_rel_path(p_rel) && off >= 0;
+                int valid = is_safe_name(tid) && is_safe_rel_path(p_rel) && off >= 0 &&
+                            resolve_target_root(target_kind, root_dir, sizeof(root_dir));
                 if (valid) {
-                    snprintf(final_path, sizeof(final_path), "/data/homebrew/backports/%s/%s", tid, p_rel);
-                    snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", final_path);
-                    snprintf(parent_dir, sizeof(parent_dir), "%s", final_path);
-                    char *slash = strrchr(parent_dir, '/');
-                    if (slash) { *slash = '\0'; mkdir_p(parent_dir); }
+                    snprintf(final_path, sizeof(final_path), "%s/%s/%s", root_dir, tid, p_rel);
+                    size_t rlen = strlen(root_dir);
+                    if (strncmp(final_path, root_dir, rlen) != 0 || final_path[rlen] != '/') {
+                        valid = 0;
+                    } else {
+                        snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", final_path);
+                        snprintf(parent_dir, sizeof(parent_dir), "%s", final_path);
+                        char *slash = strrchr(parent_dir, '/');
+                        if (slash) { *slash = '\0'; mkdir_p(parent_dir); }
+                    }
                 }
 
                 if (blen > 0 && recv_exact(sock, io_buf, (size_t)blen) != 0) {
@@ -623,15 +869,20 @@ static void *bridge_thread_fn(void *arg) {
                 }
                 send_all(sock, resp, strlen(resp));
             } else if (strcmp(cmd, "LIST_BACKPORT") == 0) {
-                char tid[64] = "";
+                char tid[64] = "", target_kind[32] = "";
                 json_get_str(line, "title_id", tid, sizeof(tid));
+                json_get_str(line, "target", target_kind, sizeof(target_kind));
                 if (!tid[0]) snprintf(tid, sizeof(tid), "%s", g_active_title);
+                char root_dir[128] = "";
                 if (!is_safe_name(tid)) {
                     const char *err = "{\"ok\":false,\"error\":\"invalid title_id\"}\n";
                     send_all(sock, err, strlen(err));
+                } else if (!resolve_target_root(target_kind, root_dir, sizeof(root_dir))) {
+                    const char *err = "{\"ok\":false,\"error\":\"invalid target\"}\n";
+                    send_all(sock, err, strlen(err));
                 } else {
                     char base[MAX_PATH_LEN];
-                    snprintf(base, sizeof(base), "/data/homebrew/backports/%s", tid);
+                    snprintf(base, sizeof(base), "%s/%s", root_dir, tid);
                     StrBuf sb = {0};
                     sb_append(&sb, "[");
                     int first = 1;
@@ -644,21 +895,27 @@ static void *bridge_thread_fn(void *arg) {
                     free(sb.data);
                 }
             } else if (strcmp(cmd, "DELETE_BACKPORT") == 0) {
-                char tid[64] = "", rel[MAX_PATH_LEN] = "";
+                char tid[64] = "", rel[MAX_PATH_LEN] = "", target_kind[32] = "";
                 json_get_str(line, "title_id", tid, sizeof(tid));
                 if (!tid[0]) snprintf(tid, sizeof(tid), "%s", g_active_title);
                 json_get_str(line, "rel_path", rel, sizeof(rel));
                 if (!rel[0]) json_get_str(line, "path", rel, sizeof(rel));
+                json_get_str(line, "target", target_kind, sizeof(target_kind));
                 const char *p_rel = rel;
                 while (*p_rel == '/') p_rel++;
+                char root_dir[128] = "";
 
                 if (!is_safe_name(tid)) {
                     const char *err = "{\"ok\":false,\"error\":\"invalid title_id\"}\n";
                     send_all(sock, err, strlen(err));
+                } else if (!resolve_target_root(target_kind, root_dir, sizeof(root_dir))) {
+                    const char *err = "{\"ok\":false,\"error\":\"invalid target\"}\n";
+                    send_all(sock, err, strlen(err));
                 } else if (!p_rel[0] || strcmp(p_rel, "*") == 0) {
                     char base[MAX_PATH_LEN];
-                    snprintf(base, sizeof(base), "/data/homebrew/backports/%s", tid);
-                    int ok = (rm_rf_contents(base, 0) == 0);
+                    snprintf(base, sizeof(base), "%s/%s", root_dir, tid);
+                    size_t rlen = strlen(root_dir);
+                    int ok = (strncmp(base, root_dir, rlen) == 0 && base[rlen] == '/') ? (rm_rf_contents(base, 0) == 0) : 0;
                     const char *resp = ok ? "{\"ok\":true}\n" : "{\"ok\":false,\"error\":\"delete failed\"}\n";
                     send_all(sock, resp, strlen(resp));
                 } else if (!is_safe_rel_path(p_rel)) {
@@ -666,9 +923,10 @@ static void *bridge_thread_fn(void *arg) {
                     send_all(sock, err, strlen(err));
                 } else {
                     char target[MAX_PATH_LEN];
-                    snprintf(target, sizeof(target), "/data/homebrew/backports/%s/%s", tid, p_rel);
+                    snprintf(target, sizeof(target), "%s/%s/%s", root_dir, tid, p_rel);
+                    size_t rlen = strlen(root_dir);
                     int ok = 0;
-                    if (strncmp(target, "/data/homebrew/backports/", 25) == 0) {
+                    if (strncmp(target, root_dir, rlen) == 0 && target[rlen] == '/') {
                         struct stat st;
                         if (lstat(target, &st) == 0) {
                             if (S_ISDIR(st.st_mode)) ok = (rm_rf_contents(target, 1) == 0);
@@ -1079,8 +1337,25 @@ static void *http_client_thread(void *arg) {
     return NULL;
 }
 
+static void handle_shutdown_sig(int sig) {
+    (void)sig;
+    g_bridge_running = 0;
+    g_overlay_running = 0;
+    if (g_overlay_mount_path[0]) {
+        safe_unmount_overlay(g_overlay_mount_path);
+    }
+    _exit(0);
+}
+
 int main(void) {
     signal(SIGPIPE, SIG_IGN);
+    signal(SIGTERM, handle_shutdown_sig);
+    signal(SIGINT, handle_shutdown_sig);
+
+    pthread_t oth;
+    if (pthread_create(&oth, NULL, unionfs_watcher_thread, NULL) == 0) {
+        pthread_detach(oth);
+    }
 
     if (g_bridge_running) {
         pthread_t th;
