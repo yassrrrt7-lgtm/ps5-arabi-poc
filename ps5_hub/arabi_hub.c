@@ -17,12 +17,17 @@
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/proc.h>
+#include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/user.h>
+#include <sys/wait.h>
+#include <machine/reg.h>
+#include <ps5/kernel.h>
+#include <ps5/mdbg.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -92,7 +97,535 @@ static int resolve_target_root(const char *target, char *root_out, size_t root_s
         snprintf(root_out, root_sz, "/data/arabi_overlay");
         return 1;
     }
+    if (strcmp(target, "afr") == 0) {
+        snprintf(root_out, root_sz, "/data/arabi_afr");
+        return 1;
+    }
     return 0;
+}
+
+/* ==================== Arabi-AFR v0.1 (Data-Only GOT/PLT Hook) ==================== */
+#define AFR_MAX_PAIRS 32
+#define AFR_MAX_HOOKS 64
+#define AFR_STUB_PAGE_SIZE 0x4000
+
+static volatile int g_afr_running = 1;
+static pthread_mutex_t g_afr_lock = PTHREAD_MUTEX_INITIALIZER;
+static pid_t g_afr_hooked_pid = -1;
+static char g_afr_hooked_tid[16] = "";
+static int g_afr_hooks_installed = 0;
+static uint64_t g_afr_stub_page = 0;
+static char g_afr_last_error[128] = "";
+
+typedef struct {
+    char orig[256];
+    char alt[256];
+} AfrPair;
+
+typedef struct {
+    uint64_t got_addr;
+    uint64_t stub_addr;
+    int prot;
+} AfrGotTarget;
+
+typedef struct {
+    uint32_t app_id;
+    uint64_t unknown1;
+    uint32_t app_type;
+    char     title_id[10];
+    char     unknown2[0x3c];
+} afr_app_info_t;
+
+int sceKernelGetAppInfo(pid_t pid, afr_app_info_t *info);
+
+typedef struct {
+    char unused[45];
+    char message[3075];
+} afr_notify_req_t;
+
+int sceKernelSendNotificationRequest(int device, afr_notify_req_t *req, size_t size, int blocking);
+
+static void afr_toast(const char *msg) {
+    afr_notify_req_t req;
+    memset(&req, 0, sizeof(req));
+    snprintf(req.message, sizeof(req.message) - 1, "%s", msg);
+    sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
+}
+
+static int afr_collect_pairs(const char *base_dir, const char *rel_prefix, AfrPair *pairs, int *count, int max_pairs) {
+    if (*count >= max_pairs) return 0;
+    DIR *d = opendir(base_dir);
+    if (!d) return 0;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL && *count < max_pairs) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        char full[MAX_PATH_LEN];
+        snprintf(full, sizeof(full), "%s/%s", base_dir, ent->d_name);
+        char rel[MAX_PATH_LEN];
+        if (rel_prefix[0]) {
+            snprintf(rel, sizeof(rel), "%s/%s", rel_prefix, ent->d_name);
+        } else {
+            snprintf(rel, sizeof(rel), "%s", ent->d_name);
+        }
+        struct stat st;
+        if (stat(full, &st) != 0) continue;
+        if (S_ISREG(st.st_mode)) {
+            int idx = *count;
+            snprintf(pairs[idx].orig, sizeof(pairs[idx].orig), "/app0/%s", rel);
+            snprintf(pairs[idx].alt, sizeof(pairs[idx].alt), "%s", full);
+            (*count)++;
+        } else if (S_ISDIR(st.st_mode)) {
+            afr_collect_pairs(full, rel, pairs, count, max_pairs);
+        }
+    }
+    closedir(d);
+    return *count;
+}
+
+static pid_t afr_find_game_pid(const char *req_tid, char *tid_out, size_t tid_sz) {
+    pid_t game_pid = -1;
+    pid_t eboot_pid = -1;
+    int mib_p[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
+    size_t pbuf_sz = 0;
+    if (sysctl(mib_p, 4, NULL, &pbuf_sz, NULL, 0) == 0 && pbuf_sz > 0) {
+        void *pbuf = malloc(pbuf_sz);
+        if (pbuf) {
+            if (sysctl(mib_p, 4, pbuf, &pbuf_sz, NULL, 0) == 0) {
+                for (char *ptr = (char *)pbuf; ptr < (char *)pbuf + pbuf_sz;) {
+                    struct kinfo_proc *ki = (struct kinfo_proc *)ptr;
+                    if (ki->ki_structsize <= 0) break;
+                    ptr += ki->ki_structsize;
+                    if (ki->ki_pid <= 1 || ki->ki_pid == getpid()) continue;
+                    afr_app_info_t ainfo;
+                    memset(&ainfo, 0, sizeof(ainfo));
+                    if (sceKernelGetAppInfo(ki->ki_pid, &ainfo) == 0) {
+                        int is_game = (strncmp(ainfo.title_id, "PPSA", 4) == 0 ||
+                                       strncmp(ainfo.title_id, "CUSA", 4) == 0);
+                        if (is_game && (!req_tid || !req_tid[0] || strncmp(ainfo.title_id, req_tid, 9) == 0)) {
+                            game_pid = ki->ki_pid;
+                            if (tid_out) snprintf(tid_out, tid_sz, "%.9s", ainfo.title_id);
+                            break;
+                        }
+                    }
+                    if (eboot_pid <= 0 && strcmp(ki->ki_comm, "eboot.bin") == 0) {
+                        eboot_pid = ki->ki_pid;
+                    }
+                }
+            }
+            free(pbuf);
+        }
+    }
+    if (game_pid <= 0 && eboot_pid > 0) {
+        game_pid = eboot_pid;
+        if (tid_out) snprintf(tid_out, tid_sz, "%s", (req_tid && req_tid[0]) ? req_tid : (g_active_title[0] ? g_active_title : "eboot.bin"));
+    }
+    return game_pid;
+}
+
+static uint64_t afr_alloc_remote_rwx(pid_t pid, uint64_t remote_mmap, char *err_out, size_t err_sz) {
+    if (!remote_mmap) {
+        snprintf(err_out, err_sz, "mmap not resolved");
+        return 0;
+    }
+    if (ptrace(PT_ATTACH, pid, NULL, 0) != 0) {
+        snprintf(err_out, err_sz, "PT_ATTACH failed: errno=%d", errno);
+        return 0;
+    }
+    int st = 0;
+    if (waitpid(pid, &st, 0) < 0) {
+        ptrace(PT_DETACH, pid, (caddr_t)1, 0);
+        snprintf(err_out, err_sz, "waitpid1 failed: errno=%d", errno);
+        return 0;
+    }
+    struct reg saved_regs, regs, out_regs;
+    if (ptrace(PT_GETREGS, pid, (caddr_t)&saved_regs, 0) != 0) {
+        ptrace(PT_DETACH, pid, (caddr_t)1, 0);
+        snprintf(err_out, err_sz, "PT_GETREGS failed: errno=%d", errno);
+        return 0;
+    }
+    regs = saved_regs;
+    uint64_t call_rsp = ((uint64_t)saved_regs.r_rsp & ~0xFULL) - 8;
+    uint64_t saved_stack_qword = 0;
+    if (mdbg_copyout(pid, (intptr_t)call_rsp, &saved_stack_qword, 8) != 0) {
+        ptrace(PT_DETACH, pid, (caddr_t)1, 0);
+        snprintf(err_out, err_sz, "stack read failed");
+        return 0;
+    }
+    uint64_t zero_ret = 0;
+    if (mdbg_copyin(pid, &zero_ret, (intptr_t)call_rsp, 8) != 0) {
+        ptrace(PT_DETACH, pid, (caddr_t)1, 0);
+        snprintf(err_out, err_sz, "stack write failed");
+        return 0;
+    }
+    regs.r_rsp = (register_t)call_rsp;
+    regs.r_rip = (register_t)remote_mmap;
+    regs.r_rdi = 0;
+    regs.r_rsi = AFR_STUB_PAGE_SIZE;
+    regs.r_rdx = 7;      /* PROT_READ | PROT_WRITE | PROT_EXEC */
+    regs.r_rcx = 0x1002; /* MAP_PRIVATE | MAP_ANON */
+    regs.r_r8  = (register_t)-1;
+    regs.r_r9  = 0;
+
+    if (ptrace(PT_SETREGS, pid, (caddr_t)&regs, 0) != 0 ||
+        ptrace(PT_CONTINUE, pid, (caddr_t)1, 0) != 0) {
+        mdbg_copyin(pid, &saved_stack_qword, (intptr_t)call_rsp, 8);
+        ptrace(PT_SETREGS, pid, (caddr_t)&saved_regs, 0);
+        ptrace(PT_DETACH, pid, (caddr_t)1, 0);
+        snprintf(err_out, err_sz, "PT_SETREGS/CONTINUE failed");
+        return 0;
+    }
+    if (waitpid(pid, &st, 0) < 0 || ptrace(PT_GETREGS, pid, (caddr_t)&out_regs, 0) != 0) {
+        mdbg_copyin(pid, &saved_stack_qword, (intptr_t)call_rsp, 8);
+        ptrace(PT_SETREGS, pid, (caddr_t)&saved_regs, 0);
+        ptrace(PT_DETACH, pid, (caddr_t)1, 0);
+        snprintf(err_out, err_sz, "waitpid2/GETREGS failed");
+        return 0;
+    }
+    uint64_t alloc_addr = (uint64_t)out_regs.r_rax;
+    mdbg_copyin(pid, &saved_stack_qword, (intptr_t)call_rsp, 8);
+    ptrace(PT_SETREGS, pid, (caddr_t)&saved_regs, 0);
+    ptrace(PT_DETACH, pid, (caddr_t)1, 0);
+    if (alloc_addr == 0 || alloc_addr == (uint64_t)-1) {
+        snprintf(err_out, err_sz, "remote mmap returned 0x%llx", (unsigned long long)alloc_addr);
+        return 0;
+    }
+    return alloc_addr;
+}
+
+static void afr_build_stub_page(
+    uint8_t *page, uint64_t remote_base,
+    uint64_t orig_open, uint64_t orig_sce_open, uint64_t orig_fopen,
+    const AfrPair *pairs, int num_pairs
+) {
+    memset(page, 0xCC, AFR_STUB_PAGE_SIZE);
+    /* Layout:
+     * 0x0000: stub_open (call afr_lookup; jmp [rip+SLOT_OPEN])
+     * 0x0020: stub_sce_open
+     * 0x0040: stub_fopen
+     * 0x0060: afr_lookup
+     * 0x0200: SLOT_OPEN, 0x0208: SLOT_SCE, 0x0210: SLOT_FOPEN, 0x0218: NUM_PAIRS
+     * 0x0300: PAIRS[32] (16 bytes each: orig_ptr, alt_ptr) -> 512 bytes (0x300..0x4FF)
+     * 0x0500: strings pool
+     */
+    const size_t OFF_STUB_OPEN = 0x0000;
+    const size_t OFF_STUB_SCE  = 0x0020;
+    const size_t OFF_STUB_FOPN = 0x0040;
+    const size_t OFF_LOOKUP    = 0x0060;
+    const size_t OFF_SLOT_OPEN = 0x0200;
+    const size_t OFF_SLOT_SCE  = 0x0208;
+    const size_t OFF_SLOT_FOPN = 0x0210;
+    const size_t OFF_NUM_PAIRS = 0x0218;
+    const size_t OFF_PAIRS     = 0x0300;
+    const size_t OFF_STRINGS   = 0x0500;
+
+    memcpy(page + OFF_SLOT_OPEN, &orig_open, 8);
+    memcpy(page + OFF_SLOT_SCE,  &orig_sce_open, 8);
+    memcpy(page + OFF_SLOT_FOPN, &orig_fopen, 8);
+    uint64_t np64 = (uint64_t)num_pairs;
+    memcpy(page + OFF_NUM_PAIRS, &np64, 8);
+
+    size_t str_cur = OFF_STRINGS;
+    for (int i = 0; i < num_pairs; i++) {
+        size_t olen = strlen(pairs[i].orig) + 1;
+        size_t alen = strlen(pairs[i].alt) + 1;
+        if (str_cur + olen + alen > AFR_STUB_PAGE_SIZE) {
+            np64 = (uint64_t)i;
+            memcpy(page + OFF_NUM_PAIRS, &np64, 8);
+            break;
+        }
+        uint64_t r_orig = remote_base + str_cur;
+        memcpy(page + str_cur, pairs[i].orig, olen);
+        str_cur += olen;
+        uint64_t r_alt = remote_base + str_cur;
+        memcpy(page + str_cur, pairs[i].alt, alen);
+        str_cur += alen;
+        memcpy(page + OFF_PAIRS + i * 16, &r_orig, 8);
+        memcpy(page + OFF_PAIRS + i * 16 + 8, &r_alt, 8);
+    }
+
+    /* Emit 3 entry stubs: call afr_lookup; jmp qword ptr [rip + slot] */
+    const size_t stub_offs[3] = {OFF_STUB_OPEN, OFF_STUB_SCE, OFF_STUB_FOPN};
+    const size_t slot_offs[3] = {OFF_SLOT_OPEN, OFF_SLOT_SCE, OFF_SLOT_FOPN};
+    for (int i = 0; i < 3; i++) {
+        size_t p = stub_offs[i];
+        int32_t call_disp = (int32_t)((int64_t)OFF_LOOKUP - (int64_t)(p + 5));
+        page[p + 0] = 0xE8;
+        memcpy(page + p + 1, &call_disp, 4);
+        int32_t jmp_disp = (int32_t)((int64_t)slot_offs[i] - (int64_t)(p + 11));
+        page[p + 5] = 0xFF;
+        page[p + 6] = 0x25;
+        memcpy(page + p + 7, &jmp_disp, 4);
+    }
+
+    /* Emit afr_lookup at OFF_LOOKUP */
+    size_t c = OFF_LOOKUP;
+    /* test rdi, rdi; jz ret_early */
+    page[c++] = 0x48; page[c++] = 0x85; page[c++] = 0xFF;
+    size_t jz_ret_pos = c;
+    page[c++] = 0x74; page[c++] = 0x00;
+    /* push rax, rcx, rdx, r10, r11 */
+    page[c++] = 0x50; page[c++] = 0x51; page[c++] = 0x52;
+    page[c++] = 0x41; page[c++] = 0x52;
+    page[c++] = 0x41; page[c++] = 0x53;
+
+    /* Byte-by-byte prefix check for "/app0/" */
+    size_t jne_done_pos[6];
+    /* [rdi+0] == '/' */
+    page[c++] = 0x80; page[c++] = 0x3F; page[c++] = '/';
+    jne_done_pos[0] = c; page[c++] = 0x75; page[c++] = 0x00;
+    const char pfx[5] = {'a', 'p', 'p', '0', '/'};
+    for (int k = 0; k < 5; k++) {
+        page[c++] = 0x80; page[c++] = 0x7F; page[c++] = (uint8_t)(k + 1); page[c++] = (uint8_t)pfx[k];
+        jne_done_pos[k + 1] = c; page[c++] = 0x75; page[c++] = 0x00;
+    }
+
+    /* lea r10, [rip + OFF_PAIRS] */
+    int32_t pairs_disp = (int32_t)((int64_t)OFF_PAIRS - (int64_t)(c + 7));
+    page[c++] = 0x4C; page[c++] = 0x8D; page[c++] = 0x15;
+    memcpy(page + c, &pairs_disp, 4); c += 4;
+    /* mov rcx, [rip + OFF_NUM_PAIRS] */
+    int32_t num_disp = (int32_t)((int64_t)OFF_NUM_PAIRS - (int64_t)(c + 7));
+    page[c++] = 0x48; page[c++] = 0x8B; page[c++] = 0x0D;
+    memcpy(page + c, &num_disp, 4); c += 4;
+
+    /* pair_loop: */
+    size_t pair_loop_off = c;
+    /* test rcx, rcx; jz done */
+    page[c++] = 0x48; page[c++] = 0x85; page[c++] = 0xC9;
+    size_t jz_done_pos = c;
+    page[c++] = 0x74; page[c++] = 0x00;
+    /* mov r11, [r10]; xor edx, edx */
+    page[c++] = 0x4D; page[c++] = 0x8B; page[c++] = 0x1A;
+    page[c++] = 0x31; page[c++] = 0xD2;
+
+    /* cmp_loop: */
+    size_t cmp_loop_off = c;
+    /* mov al, [rdi + rdx] */
+    page[c++] = 0x8A; page[c++] = 0x04; page[c++] = 0x17;
+    /* cmp al, [r11 + rdx] */
+    page[c++] = 0x41; page[c++] = 0x3A; page[c++] = 0x04; page[c++] = 0x13;
+    /* jne next_pair */
+    size_t jne_next_pos = c;
+    page[c++] = 0x75; page[c++] = 0x00;
+    /* test al, al; jz matched */
+    page[c++] = 0x84; page[c++] = 0xC0;
+    size_t jz_match_pos = c;
+    page[c++] = 0x74; page[c++] = 0x00;
+    /* inc rdx; jmp cmp_loop */
+    page[c++] = 0x48; page[c++] = 0xFF; page[c++] = 0xC2;
+    page[c] = 0xEB; c++;
+    page[c] = (uint8_t)((int8_t)((int64_t)cmp_loop_off - (int64_t)(c + 1))); c++;
+
+    /* matched: mov rdi, [r10 + 8]; jmp done */
+    size_t matched_off = c;
+    page[c++] = 0x49; page[c++] = 0x8B; page[c++] = 0x7A; page[c++] = 0x08;
+    size_t jmp_done_pos = c;
+    page[c++] = 0xEB; page[c++] = 0x00;
+
+    /* next_pair: add r10, 16; dec rcx; jmp pair_loop */
+    size_t next_pair_off = c;
+    page[c++] = 0x49; page[c++] = 0x83; page[c++] = 0xC2; page[c++] = 0x10;
+    page[c++] = 0x48; page[c++] = 0xFF; page[c++] = 0xC9;
+    page[c] = 0xEB; c++;
+    page[c] = (uint8_t)((int8_t)((int64_t)pair_loop_off - (int64_t)(c + 1))); c++;
+
+    /* done: pop r11, r10, rdx, rcx, rax */
+    size_t done_off = c;
+    page[c++] = 0x41; page[c++] = 0x5B;
+    page[c++] = 0x41; page[c++] = 0x5A;
+    page[c++] = 0x5A; page[c++] = 0x59; page[c++] = 0x58;
+    /* ret_early: ret */
+    size_t ret_early_off = c;
+    page[c++] = 0xC3;
+
+    /* Patch rel8 branches */
+    page[jz_ret_pos + 1]   = (uint8_t)((int8_t)((int64_t)ret_early_off - (int64_t)(jz_ret_pos + 2)));
+    for (int k = 0; k < 6; k++) {
+        page[jne_done_pos[k] + 1] = (uint8_t)((int8_t)((int64_t)done_off - (int64_t)(jne_done_pos[k] + 2)));
+    }
+    page[jz_done_pos + 1]  = (uint8_t)((int8_t)((int64_t)done_off - (int64_t)(jz_done_pos + 2)));
+    page[jne_next_pos + 1] = (uint8_t)((int8_t)((int64_t)next_pair_off - (int64_t)(jne_next_pos + 2)));
+    page[jz_match_pos + 1] = (uint8_t)((int8_t)((int64_t)matched_off - (int64_t)(jz_match_pos + 2)));
+    page[jmp_done_pos + 1] = (uint8_t)((int8_t)((int64_t)done_off - (int64_t)(jmp_done_pos + 2)));
+}
+
+static int afr_install_hooks(pid_t pid, const char *tid, char *err_out, size_t err_sz) {
+    char afr_dir[MAX_PATH_LEN];
+    snprintf(afr_dir, sizeof(afr_dir), "/data/arabi_afr/%s", tid);
+    AfrPair pairs[AFR_MAX_PAIRS];
+    int num_pairs = 0;
+    afr_collect_pairs(afr_dir, "", pairs, &num_pairs, AFR_MAX_PAIRS);
+    if (num_pairs <= 0) {
+        snprintf(err_out, err_sz, "no files in %s", afr_dir);
+        return -1;
+    }
+
+    uint32_t hk = 0;
+    const char *lk_cands[3] = {"libkernel.sprx", "libkernel_web.sprx", "libkernel_sys.sprx"};
+    for (int li = 0; li < 3; li++) {
+        if (kernel_dynlib_handle(pid, lk_cands[li], &hk) == 0 && hk != 0) break;
+    }
+    if (!hk) {
+        snprintf(err_out, err_sz, "libkernel handle not found");
+        return -1;
+    }
+    uint64_t orig_open = 0, orig_sce_open = 0, orig_fopen = 0, remote_mmap = 0;
+    intptr_t p;
+    if ((p = kernel_dynlib_dlsym(pid, hk, "open")) > 0) orig_open = (uint64_t)p;
+    if ((p = kernel_dynlib_dlsym(pid, hk, "sceKernelOpen")) > 0) orig_sce_open = (uint64_t)p;
+    if ((p = kernel_dynlib_dlsym(pid, hk, "mmap")) > 0) remote_mmap = (uint64_t)p;
+
+    uint32_t hc = 0;
+    const char *libc_cands[3] = {"libc.prx", "libSceLibcInternal.sprx", "libc.sprx"};
+    for (int ci = 0; ci < 3; ci++) {
+        if (kernel_dynlib_handle(pid, libc_cands[ci], &hc) == 0 && hc != 0) {
+            if ((p = kernel_dynlib_dlsym(pid, hc, "fopen")) > 0) {
+                orig_fopen = (uint64_t)p;
+                break;
+            }
+        }
+    }
+
+    uint64_t stub_page = afr_alloc_remote_rwx(pid, remote_mmap, err_out, err_sz);
+    if (!stub_page) return -1;
+
+    uint8_t *local_page = (uint8_t *)malloc(AFR_STUB_PAGE_SIZE);
+    uint8_t *scan_buf = (uint8_t *)malloc(CHUNK_BUF_SIZE);
+    if (!local_page || !scan_buf) {
+        free(local_page);
+        free(scan_buf);
+        snprintf(err_out, err_sz, "oom");
+        return -1;
+    }
+    afr_build_stub_page(local_page, stub_page, orig_open, orig_sce_open, orig_fopen, pairs, num_pairs);
+    if (mdbg_copyin(pid, local_page, (intptr_t)stub_page, AFR_STUB_PAGE_SIZE) != 0) {
+        free(local_page);
+        free(scan_buf);
+        snprintf(err_out, err_sz, "mdbg_copyin stub_page failed");
+        return -1;
+    }
+    free(local_page);
+
+    AfrGotTarget targets[AFR_MAX_HOOKS];
+    int n_targets = 0;
+    int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
+    size_t vmsz = 0;
+    if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) == 0 && vmsz > 0) {
+        void *vmbuf = malloc(vmsz);
+        if (vmbuf) {
+            if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
+                for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz && n_targets < AFR_MAX_HOOKS;) {
+                    struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+                    if (kve->kve_structsize <= 0) break;
+                    vp += kve->kve_structsize;
+                    int prot = kve->kve_protection;
+                    if (!((prot & KVME_PROT_READ) && !(prot & KVME_PROT_EXEC))) continue;
+                    uint64_t seg_sz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
+                    if (seg_sz == 0 || seg_sz > 16ULL * 1024 * 1024) continue;
+                    if (kve->kve_start == stub_page) continue;
+
+                    for (uint64_t off = 0; off < seg_sz && n_targets < AFR_MAX_HOOKS; off += CHUNK_BUF_SIZE) {
+                        size_t to_rd = CHUNK_BUF_SIZE;
+                        if (off + to_rd > seg_sz) to_rd = (size_t)(seg_sz - off);
+                        if (mdbg_copyout(pid, (intptr_t)(kve->kve_start + off), scan_buf, to_rd) != 0) break;
+                        for (size_t b = 0; b + 8 <= to_rd && n_targets < AFR_MAX_HOOKS; b += 8) {
+                            uint64_t val = 0;
+                            memcpy(&val, scan_buf + b, 8);
+                            uint64_t new_stub = 0;
+                            if (orig_open && val == orig_open) new_stub = stub_page + 0x0000;
+                            else if (orig_sce_open && val == orig_sce_open) new_stub = stub_page + 0x0020;
+                            else if (orig_fopen && val == orig_fopen) new_stub = stub_page + 0x0040;
+                            if (new_stub) {
+                                targets[n_targets].got_addr = kve->kve_start + off + b;
+                                targets[n_targets].stub_addr = new_stub;
+                                targets[n_targets].prot = prot;
+                                n_targets++;
+                            }
+                        }
+                    }
+                }
+            }
+            free(vmbuf);
+        }
+    }
+    free(scan_buf);
+
+    int patched = 0;
+    for (int i = 0; i < n_targets; i++) {
+        uint64_t page_base = targets[i].got_addr & ~0x3FFFULL;
+        int need_prot = !(targets[i].prot & KVME_PROT_WRITE);
+        if (need_prot) {
+            if (kernel_set_vmem_protection(pid, (intptr_t)page_base, 0x4000, targets[i].prot | KVME_PROT_WRITE) != 0)
+                continue;
+        }
+        if (mdbg_copyin(pid, &targets[i].stub_addr, (intptr_t)targets[i].got_addr, 8) == 0) {
+            patched++;
+        }
+        if (need_prot) {
+            kernel_set_vmem_protection(pid, (intptr_t)page_base, 0x4000, targets[i].prot);
+        }
+    }
+
+    pthread_mutex_lock(&g_afr_lock);
+    g_afr_hooked_pid = pid;
+    snprintf(g_afr_hooked_tid, sizeof(g_afr_hooked_tid), "%s", tid);
+    g_afr_hooks_installed = patched;
+    g_afr_stub_page = stub_page;
+    g_afr_last_error[0] = '\0';
+    pthread_mutex_unlock(&g_afr_lock);
+
+    char tmsg[256];
+    snprintf(tmsg, sizeof(tmsg), "Arabi AFR: %s (%d hooks)", tid, patched);
+    afr_toast(tmsg);
+    return patched;
+}
+
+static int detect_running_game(char *title_out, size_t tsz, char *app0_out, size_t asz);
+
+static void *afr_watcher_thread(void *arg) {
+    (void)arg;
+    pid_t last_hooked_pid = -1;
+    while (g_afr_running) {
+        char cur_tid[64] = "", cur_app0[MAX_PATH_LEN] = "";
+        if (!detect_running_game(cur_tid, sizeof(cur_tid), cur_app0, sizeof(cur_app0))) {
+            if (last_hooked_pid > 0) {
+                pthread_mutex_lock(&g_afr_lock);
+                g_afr_hooked_pid = -1;
+                g_afr_hooked_tid[0] = '\0';
+                g_afr_hooks_installed = 0;
+                g_afr_stub_page = 0;
+                pthread_mutex_unlock(&g_afr_lock);
+                last_hooked_pid = -1;
+            }
+        } else {
+            char afr_dir[MAX_PATH_LEN];
+            snprintf(afr_dir, sizeof(afr_dir), "/data/arabi_afr/%s", cur_tid);
+            AfrPair tmp_pairs[1];
+            int has_files = 0;
+            afr_collect_pairs(afr_dir, "", tmp_pairs, &has_files, 1);
+            if (has_files > 0) {
+                char found_tid[16] = "";
+                pid_t pid = afr_find_game_pid(cur_tid, found_tid, sizeof(found_tid));
+                if (pid > 0 && pid != last_hooked_pid) {
+                    /* Wait 1000ms for dynamic linker & Il2CppUserAssemblies.prx to load */
+                    for (int w = 0; w < 10 && g_afr_running; w++) usleep(100000);
+                    if (!g_afr_running) break;
+                    char err[128] = "";
+                    int n = afr_install_hooks(pid, cur_tid, err, sizeof(err));
+                    if (n >= 0) {
+                        last_hooked_pid = pid;
+                    } else {
+                        pthread_mutex_lock(&g_afr_lock);
+                        snprintf(g_afr_last_error, sizeof(g_afr_last_error), "%s", err);
+                        pthread_mutex_unlock(&g_afr_lock);
+                        last_hooked_pid = pid; /* avoid tight retry loop on error */
+                    }
+                }
+            }
+        }
+        usleep(100000);
+    }
+    return NULL;
 }
 
 static void set_nonblock(int fd) {
@@ -962,55 +1495,8 @@ static void *bridge_thread_fn(void *arg) {
                 char req_tid[64] = "";
                 json_get_str(line, "title_id", req_tid, sizeof(req_tid));
 
-                typedef struct {
-                    uint32_t app_id;
-                    uint64_t unknown1;
-                    uint32_t app_type;
-                    char     title_id[10];
-                    char     unknown2[0x3c];
-                } afr_app_info_t;
-                extern int sceKernelGetAppInfo(pid_t pid, afr_app_info_t *info);
-                extern int mdbg_copyout(pid_t pid, intptr_t addr, void *buf, size_t len);
-                extern int kernel_dynlib_handle(pid_t pid, const char *basename, uint32_t *handle);
-                extern intptr_t kernel_dynlib_dlsym(pid_t pid, uint32_t handle, const char *sym);
-
-                pid_t game_pid = -1;
-                pid_t eboot_pid = -1;
                 char game_tid[16] = "";
-                int mib_p[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
-                size_t pbuf_sz = 0;
-                if (sysctl(mib_p, 4, NULL, &pbuf_sz, NULL, 0) == 0 && pbuf_sz > 0) {
-                    void *pbuf = malloc(pbuf_sz);
-                    if (pbuf) {
-                        if (sysctl(mib_p, 4, pbuf, &pbuf_sz, NULL, 0) == 0) {
-                            for (char *ptr = (char *)pbuf; ptr < (char *)pbuf + pbuf_sz;) {
-                                struct kinfo_proc *ki = (struct kinfo_proc *)ptr;
-                                if (ki->ki_structsize <= 0) break;
-                                ptr += ki->ki_structsize;
-                                if (ki->ki_pid <= 1 || ki->ki_pid == getpid()) continue;
-                                afr_app_info_t ainfo;
-                                memset(&ainfo, 0, sizeof(ainfo));
-                                if (sceKernelGetAppInfo(ki->ki_pid, &ainfo) == 0) {
-                                    int is_game = (strncmp(ainfo.title_id, "PPSA", 4) == 0 ||
-                                                   strncmp(ainfo.title_id, "CUSA", 4) == 0);
-                                    if (is_game && (!req_tid[0] || strncmp(ainfo.title_id, req_tid, 9) == 0)) {
-                                        game_pid = ki->ki_pid;
-                                        snprintf(game_tid, sizeof(game_tid), "%.9s", ainfo.title_id);
-                                        break;
-                                    }
-                                }
-                                if (eboot_pid <= 0 && strcmp(ki->ki_comm, "eboot.bin") == 0) {
-                                    eboot_pid = ki->ki_pid;
-                                }
-                            }
-                        }
-                        free(pbuf);
-                    }
-                }
-                if (game_pid <= 0 && eboot_pid > 0) {
-                    game_pid = eboot_pid;
-                    snprintf(game_tid, sizeof(game_tid), "%s", g_active_title[0] ? g_active_title : "eboot.bin");
-                }
+                pid_t game_pid = afr_find_game_pid(req_tid, game_tid, sizeof(game_tid));
 
                 if (game_pid <= 0) {
                     const char *err = "{\"ok\":false,\"error\":\"no running game (PPSA/CUSA) found\"}\n";
@@ -1146,12 +1632,42 @@ static void *bridge_thread_fn(void *arg) {
                                  (unsigned long long)hits[hi].addr, hits[hi].sym, hits[hi].prot, hits[hi].path);
                         sb_append(&sb, tmp);
                     }
-                    sb_append(&sb, "]}");
+                    sb_append(&sb, "],");
+                    pthread_mutex_lock(&g_afr_lock);
+                    snprintf(tmp, sizeof(tmp),
+                             "\"afr_status\":{\"hooked_pid\":%d,\"hooked_tid\":\"%s\","
+                             "\"hooks_installed\":%d,\"stub_page\":\"0x%llx\",\"last_error\":\"%s\"}}",
+                             (int)g_afr_hooked_pid, g_afr_hooked_tid,
+                             g_afr_hooks_installed, (unsigned long long)g_afr_stub_page, g_afr_last_error);
+                    pthread_mutex_unlock(&g_afr_lock);
+                    sb_append(&sb, tmp);
                     char hdr[128];
                     snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"bin_len\":%zu}\n", sb.len);
                     send_all(sock, hdr, strlen(hdr));
                     if (sb.len > 0) send_all(sock, sb.data, sb.len);
                     free(sb.data);
+                }
+            } else if (strcmp(cmd, "AFR_HOOK") == 0) {
+                char req_tid[64] = "", found_tid[16] = "";
+                json_get_str(line, "title_id", req_tid, sizeof(req_tid));
+                pid_t gpid = afr_find_game_pid(req_tid, found_tid, sizeof(found_tid));
+                if (gpid <= 0) {
+                    const char *err = "{\"ok\":false,\"error\":\"no running game (PPSA/CUSA) found\"}\n";
+                    send_all(sock, err, strlen(err));
+                } else {
+                    char err[128] = "";
+                    int n = afr_install_hooks(gpid, found_tid, err, sizeof(err));
+                    char resp[384];
+                    if (n >= 0) {
+                        pthread_mutex_lock(&g_afr_lock);
+                        snprintf(resp, sizeof(resp),
+                                 "{\"ok\":true,\"pid\":%d,\"title_id\":\"%s\",\"hooks_installed\":%d,\"stub_page\":\"0x%llx\"}\n",
+                                 (int)gpid, found_tid, g_afr_hooks_installed, (unsigned long long)g_afr_stub_page);
+                        pthread_mutex_unlock(&g_afr_lock);
+                    } else {
+                        snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}\n", err[0] ? err : "afr_install_hooks failed");
+                    }
+                    send_all(sock, resp, strlen(resp));
                 }
             }
         }
@@ -1452,6 +1968,7 @@ static void *http_client_thread(void *arg) {
 static void handle_shutdown_sig(int sig) {
     (void)sig;
     g_bridge_running = 0;
+    g_afr_running = 0;
     _exit(0);
 }
 
@@ -1459,6 +1976,11 @@ int main(void) {
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, handle_shutdown_sig);
     signal(SIGINT, handle_shutdown_sig);
+
+    pthread_t ath;
+    if (pthread_create(&ath, NULL, afr_watcher_thread, NULL) == 0) {
+        pthread_detach(ath);
+    }
 
     if (g_bridge_running) {
         pthread_t th;

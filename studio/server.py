@@ -1217,6 +1217,15 @@ async def api_ps5_afr_probe(title_id: str = ""):
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@app.post("/api/ps5/afr_hook")
+async def api_ps5_afr_hook(body: dict = None):
+    try:
+        tid = (body or {}).get("title_id", "") if isinstance(body, dict) else ""
+        return await asyncio.to_thread(bridge.afr_hook, tid)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.get("/api/ps5/pkg_stat")
 async def api_ps5_pkg_stat(title_id: str = ""):
     try:

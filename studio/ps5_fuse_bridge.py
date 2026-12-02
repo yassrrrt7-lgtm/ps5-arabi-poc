@@ -667,6 +667,13 @@ class PS5ReverseBridge:
             return json.loads(raw.decode("utf-8", errors="replace"))
         return resp
 
+    def afr_hook(self, title_id: str = "") -> dict:
+        """Install Arabi-AFR Data-Only GOT/PLT hooks on the running PS5 game process."""
+        resp, _ = self._rpc({"cmd": "AFR_HOOK", "title_id": (title_id or "").strip()})
+        if not resp.get("ok"):
+            raise RuntimeError(resp.get("error", "فشل AFR_HOOK"))
+        return resp
+
     @staticmethod
     def _cleanup_mount(mount_point: str = MOUNT_POINT):
         for cmd in (["fusermount", "-uz", mount_point], ["fusermount3", "-uz", mount_point], ["umount", "-l", mount_point]):
