@@ -1171,6 +1171,20 @@ async def api_ps5_push_pkg(body: dict):
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@app.post("/api/ps5/update_hub")
+async def api_ps5_update_hub(body: dict = None):
+    try:
+        local_elf = (body or {}).get("local_elf", "") if isinstance(body, dict) else ""
+        res = await asyncio.to_thread(bridge.self_update_hub, local_elf)
+        txt = f"🔄 تم إرسال التحديث الذاتي لـ arabi_hub.elf ({res['bytes']:,} بايت) — جاري إعادة التشغيل التلقائي على السوني..."
+        cid = _upsert_chat_message("notify", txt, status="done")
+        await broadcast({"type": "notify", "chat_id": cid, "text": txt})
+        asyncio.create_task(asyncio.to_thread(_send_tg_sync, txt))
+        return res
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.get("/api/ps5/pkg_stat")
 async def api_ps5_pkg_stat(title_id: str = ""):
     try:

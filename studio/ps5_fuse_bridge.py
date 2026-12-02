@@ -588,6 +588,39 @@ class PS5ReverseBridge:
                 self.bytes_pushed += len(data)
         return {"ok": True, "filename": fname, "remote_path": remote_path, "bytes": sent}
 
+    def self_update_hub(self, local_elf: str = "") -> dict:
+        """Push a new arabi_hub.elf to the PS5 and trigger hot-reload via 127.0.0.1:9021."""
+        elf_path = local_elf.strip() if local_elf else os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ps5_hub", "arabi_hub.elf"
+        )
+        if not os.path.isfile(elf_path):
+            raise FileNotFoundError(f"الملف غير موجود: {elf_path}")
+        total = os.path.getsize(elf_path)
+        if total <= 0:
+            raise ValueError(f"ملف ELF فارغ: {elf_path}")
+        chunk_size = 512 * 1024
+        sent = 0
+        reloading = False
+        with open(elf_path, "rb") as f:
+            while True:
+                data = f.read(chunk_size)
+                if not data:
+                    break
+                is_last = (sent + len(data) >= total)
+                resp, _ = self._rpc({
+                    "cmd": "SELF_UPDATE",
+                    "offset": sent,
+                    "bin_len": len(data),
+                    "final": 1 if is_last else 0,
+                }, payload=data)
+                if not resp.get("ok"):
+                    raise RuntimeError(resp.get("error", "فشل التحديث الذاتي لـ arabi_hub.elf"))
+                sent += len(data)
+                self.bytes_pushed += len(data)
+                if is_last:
+                    reloading = bool(resp.get("reloading", False))
+        return {"ok": True, "elf_path": elf_path, "bytes": sent, "reloading": reloading}
+
     @staticmethod
     def _cleanup_mount(mount_point: str = MOUNT_POINT):
         for cmd in (["fusermount", "-uz", mount_point], ["fusermount3", "-uz", mount_point], ["umount", "-l", mount_point]):

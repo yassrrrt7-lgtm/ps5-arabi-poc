@@ -1068,6 +1068,89 @@ static void *bridge_thread_fn(void *arg) {
                     snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"invalid filename or write failed\"}\n");
                 }
                 send_all(sock, resp, strlen(resp));
+            } else if (strcmp(cmd, "SELF_UPDATE") == 0) {
+                long long off = json_get_ll(line, "offset", 0);
+                long long blen = json_get_ll(line, "bin_len", 0);
+                long long is_final = json_get_ll(line, "final", 0);
+                if (blen < 0) blen = 0;
+                if (blen > CHUNK_BUF_SIZE) blen = CHUNK_BUF_SIZE;
+
+                if (blen > 0 && recv_exact(sock, io_buf, (size_t)blen) != 0) break;
+
+                const char *new_elf = "/data/arabi_hub_new.elf";
+                int ok = 0;
+                long long written_size = 0;
+                if (off >= 0) {
+                    int flags = O_WRONLY | O_CREAT | (off == 0 ? O_TRUNC : 0);
+                    int fd = open(new_elf, flags, 0777);
+                    if (fd >= 0) {
+                        if (blen == 0 || pwrite(fd, io_buf, (size_t)blen, (off_t)off) == blen) {
+                            ok = 1;
+                            written_size = off + blen;
+                        }
+                        close(fd);
+                    }
+                }
+                if (!ok) {
+                    unlink(new_elf);
+                    const char *err = "{\"ok\":false,\"error\":\"write failed\"}\n";
+                    send_all(sock, err, strlen(err));
+                } else if (!is_final) {
+                    char resp[128];
+                    snprintf(resp, sizeof(resp), "{\"ok\":true,\"written_size\":%lld}\n", written_size);
+                    send_all(sock, resp, strlen(resp));
+                } else {
+                    struct stat st;
+                    int sent_ok = 0;
+                    if (stat(new_elf, &st) == 0 && st.st_size > 0) {
+                        written_size = (long long)st.st_size;
+                        int ldr = socket(AF_INET, SOCK_STREAM, 0);
+                        if (ldr >= 0) {
+                            struct sockaddr_in lsa;
+                            memset(&lsa, 0, sizeof(lsa));
+                            lsa.sin_family = AF_INET;
+                            lsa.sin_port = htons(9021);
+                            inet_pton(AF_INET, "127.0.0.1", &lsa.sin_addr);
+                            if (connect(ldr, (struct sockaddr *)&lsa, sizeof(lsa)) == 0) {
+                                int efd = open(new_elf, O_RDONLY);
+                                if (efd >= 0) {
+                                    sent_ok = 1;
+                                    ssize_t nr;
+                                    while ((nr = read(efd, io_buf, CHUNK_BUF_SIZE)) > 0) {
+                                        if (send_all(ldr, io_buf, (size_t)nr) != 0) {
+                                            sent_ok = 0;
+                                            break;
+                                        }
+                                    }
+                                    if (nr < 0) sent_ok = 0;
+                                    close(efd);
+                                }
+                            }
+                            close(ldr);
+                        }
+                    }
+                    if (!sent_ok) {
+                        const char *err = "{\"ok\":false,\"error\":\"elf_loader_9021_failed\"}\n";
+                        send_all(sock, err, strlen(err));
+                    } else {
+                        char resp[160];
+                        snprintf(resp, sizeof(resp), "{\"ok\":true,\"written_size\":%lld,\"reloading\":true}\n", written_size);
+                        send_all(sock, resp, strlen(resp));
+                        pthread_mutex_lock(&g_sock_lock);
+                        g_active_sock = -1;
+                        pthread_mutex_unlock(&g_sock_lock);
+                        close(sock);
+                        g_bridge_running = 0;
+                        g_overlay_running = 0;
+                        pthread_mutex_lock(&g_overlay_lock);
+                        if (g_overlay_mount_path[0]) {
+                            safe_unmount_overlay(g_overlay_mount_path);
+                            g_overlay_mount_path[0] = '\0';
+                        }
+                        pthread_mutex_unlock(&g_overlay_lock);
+                        _exit(0);
+                    }
+                }
             }
         }
 
