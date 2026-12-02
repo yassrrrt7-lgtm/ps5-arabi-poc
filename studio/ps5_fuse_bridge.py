@@ -628,6 +628,45 @@ class PS5ReverseBridge:
             raise RuntimeError(resp.get("error", "فشل قراءة status.log"))
         return raw.decode("utf-8", errors="replace") if raw else ""
 
+    def pull_target_file(self, title_id: str, rel_path: str, local_out_path: str, target: str = "kraken") -> dict:
+        """Pull a file from /data/krakenmount/caches or /data/homebrew/backports on PS5."""
+        tid = (title_id or "").strip()
+        tgt = (target or "kraken").strip() or "kraken"
+        clean_rel = rel_path.lstrip("/")
+        out_abs = os.path.abspath(local_out_path)
+        os.makedirs(os.path.dirname(out_abs), exist_ok=True)
+        chunk_size = 512 * 1024
+        offset = 0
+        total_size = None
+        with open(out_abs, "wb") as f:
+            while True:
+                resp, data = self._rpc({
+                    "cmd": "RANGE_TARGET",
+                    "title_id": tid,
+                    "path": clean_rel,
+                    "target": tgt,
+                    "offset": offset,
+                    "length": chunk_size,
+                })
+                if not resp.get("ok"):
+                    raise RuntimeError(resp.get("error", f"فشل سحب {clean_rel}"))
+                total_size = int(resp.get("size", 0))
+                if data:
+                    f.write(data)
+                    offset += len(data)
+                if offset >= total_size or not data:
+                    break
+        return {"ok": True, "title_id": tid, "path": clean_rel, "target": tgt, "local_path": out_abs, "bytes": offset}
+
+    def afr_probe(self, title_id: str = "") -> dict:
+        """Read-only AFR GOT/PLT probe on the running PS5 game process."""
+        resp, raw = self._rpc({"cmd": "AFR_PROBE", "title_id": (title_id or "").strip()})
+        if not resp.get("ok"):
+            raise RuntimeError(resp.get("error", "فشل AFR_PROBE"))
+        if raw:
+            return json.loads(raw.decode("utf-8", errors="replace"))
+        return resp
+
     @staticmethod
     def _cleanup_mount(mount_point: str = MOUNT_POINT):
         for cmd in (["fusermount", "-uz", mount_point], ["fusermount3", "-uz", mount_point], ["umount", "-l", mount_point]):

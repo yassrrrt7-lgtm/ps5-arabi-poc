@@ -1194,6 +1194,29 @@ async def api_ps5_overlay_log():
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@app.post("/api/ps5/pull_target")
+async def api_ps5_pull_target(body: dict):
+    try:
+        res = await asyncio.to_thread(
+            bridge.pull_target_file,
+            body["title_id"],
+            body["rel_path"],
+            body["local_out_path"],
+            body.get("target", "kraken"),
+        )
+        return res
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/ps5/afr_probe")
+async def api_ps5_afr_probe(title_id: str = ""):
+    try:
+        return await asyncio.to_thread(bridge.afr_probe, title_id)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.get("/api/ps5/pkg_stat")
 async def api_ps5_pkg_stat(title_id: str = ""):
     try:

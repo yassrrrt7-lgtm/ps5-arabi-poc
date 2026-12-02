@@ -922,6 +922,199 @@ static void *bridge_thread_fn(void *arg) {
                     send_all(sock, hdr, strlen(hdr));
                     if (got > 0) send_all(sock, io_buf, (size_t)got);
                 }
+            } else if (strcmp(cmd, "RANGE_TARGET") == 0) {
+                char tid[64] = "", rel[MAX_PATH_LEN] = "", target_kind[32] = "";
+                json_get_str(line, "title_id", tid, sizeof(tid));
+                json_get_str(line, "path", rel, sizeof(rel));
+                json_get_str(line, "target", target_kind, sizeof(target_kind));
+                long long off = json_get_ll(line, "offset", 0);
+                long long req_len = json_get_ll(line, "length", CHUNK_BUF_SIZE);
+                if (req_len < 0) req_len = 0;
+                if (req_len > CHUNK_BUF_SIZE) req_len = CHUNK_BUF_SIZE;
+                const char *p_rel = rel;
+                while (*p_rel == '/') p_rel++;
+                char root_dir[128] = "";
+                if (!is_safe_name(tid) || !is_safe_rel_path(p_rel) || off < 0 ||
+                    !resolve_target_root(target_kind, root_dir, sizeof(root_dir))) {
+                    const char *err = "{\"ok\":false,\"error\":\"invalid args\"}\n";
+                    send_all(sock, err, strlen(err));
+                } else {
+                    char full[MAX_PATH_LEN];
+                    snprintf(full, sizeof(full), "%s/%s/%s", root_dir, tid, p_rel);
+                    int tfd = open(full, O_RDONLY);
+                    struct stat tst;
+                    if (tfd < 0 || fstat(tfd, &tst) != 0 || !S_ISREG(tst.st_mode)) {
+                        if (tfd >= 0) close(tfd);
+                        const char *err = "{\"ok\":false,\"error\":\"cannot open file\"}\n";
+                        send_all(sock, err, strlen(err));
+                    } else {
+                        long long fsz = (long long)tst.st_size;
+                        ssize_t got = (req_len > 0 && off < fsz) ? pread(tfd, io_buf, (size_t)req_len, (off_t)off) : 0;
+                        if (got < 0) got = 0;
+                        close(tfd);
+                        char hdr[160];
+                        snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"size\":%lld,\"bin_len\":%zd}\n", fsz, got);
+                        send_all(sock, hdr, strlen(hdr));
+                        if (got > 0) send_all(sock, io_buf, (size_t)got);
+                    }
+                }
+            } else if (strcmp(cmd, "AFR_PROBE") == 0) {
+                char req_tid[64] = "";
+                json_get_str(line, "title_id", req_tid, sizeof(req_tid));
+
+                typedef struct {
+                    uint32_t app_id;
+                    uint64_t unknown1;
+                    uint32_t app_type;
+                    char     title_id[10];
+                    char     unknown2[0x3c];
+                } afr_app_info_t;
+                extern int sceKernelGetAppInfo(pid_t pid, afr_app_info_t *info);
+                extern int mdbg_copyout(pid_t pid, intptr_t addr, void *buf, size_t len);
+                extern int kernel_dynlib_handle(pid_t pid, const char *basename, uint32_t *handle);
+                extern intptr_t kernel_dynlib_dlsym(pid_t pid, uint32_t handle, const char *sym);
+
+                pid_t game_pid = -1;
+                char game_tid[16] = "";
+                int mib_p[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
+                size_t pbuf_sz = 0;
+                if (sysctl(mib_p, 4, NULL, &pbuf_sz, NULL, 0) == 0 && pbuf_sz > 0) {
+                    void *pbuf = malloc(pbuf_sz);
+                    if (pbuf) {
+                        if (sysctl(mib_p, 4, pbuf, &pbuf_sz, NULL, 0) == 0) {
+                            for (char *ptr = (char *)pbuf; ptr < (char *)pbuf + pbuf_sz;) {
+                                struct kinfo_proc *ki = (struct kinfo_proc *)ptr;
+                                if (ki->ki_structsize <= 0) break;
+                                ptr += ki->ki_structsize;
+                                afr_app_info_t ainfo;
+                                memset(&ainfo, 0, sizeof(ainfo));
+                                if (sceKernelGetAppInfo(ki->ki_pid, &ainfo) == 0) {
+                                    int is_game = (strncmp(ainfo.title_id, "PPSA", 4) == 0 ||
+                                                   strncmp(ainfo.title_id, "CUSA", 4) == 0);
+                                    if (is_game && (!req_tid[0] || strncmp(ainfo.title_id, req_tid, 9) == 0)) {
+                                        game_pid = ki->ki_pid;
+                                        snprintf(game_tid, sizeof(game_tid), "%.9s", ainfo.title_id);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        free(pbuf);
+                    }
+                }
+
+                if (game_pid <= 0) {
+                    const char *err = "{\"ok\":false,\"error\":\"no running game (PPSA/CUSA) found\"}\n";
+                    send_all(sock, err, strlen(err));
+                } else {
+                    uint32_t hk = 0;
+                    const char *lk_name = "";
+                    const char *lk_cands[3] = {"libkernel.sprx", "libkernel_web.sprx", "libkernel_sys.sprx"};
+                    for (int li = 0; li < 3; li++) {
+                        if (kernel_dynlib_handle(game_pid, lk_cands[li], &hk) == 0 && hk != 0) {
+                            lk_name = lk_cands[li];
+                            break;
+                        }
+                    }
+                    uint64_t orig_open = 0, orig_sce_open = 0;
+                    if (hk != 0) {
+                        intptr_t p1 = kernel_dynlib_dlsym(game_pid, hk, "open");
+                        intptr_t p2 = kernel_dynlib_dlsym(game_pid, hk, "sceKernelOpen");
+                        if (p1 > 0) orig_open = (uint64_t)p1;
+                        if (p2 > 0) orig_sce_open = (uint64_t)p2;
+                    }
+
+                    int total_matches = 0;
+                    int open_matches = 0;
+                    int sce_open_matches = 0;
+                    int rw_segs_scanned = 0;
+                    typedef struct {
+                        uint64_t addr;
+                        const char *sym;
+                        int prot;
+                        char path[128];
+                    } afr_hit_t;
+                    afr_hit_t hits[10];
+                    int n_hits = 0;
+
+                    int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, game_pid};
+                    size_t vmsz = 0;
+                    if ((orig_open || orig_sce_open) && sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) == 0 && vmsz > 0) {
+                        void *vmbuf = malloc(vmsz);
+                        if (vmbuf) {
+                            if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
+                                for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz;) {
+                                    struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+                                    if (kve->kve_structsize <= 0) break;
+                                    vp += kve->kve_structsize;
+                                    int prot = kve->kve_protection;
+                                    if ((prot & (KVME_PROT_READ | KVME_PROT_WRITE)) != (KVME_PROT_READ | KVME_PROT_WRITE))
+                                        continue;
+                                    if (prot & KVME_PROT_EXEC)
+                                        continue;
+                                    uint64_t seg_sz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
+                                    if (seg_sz == 0 || seg_sz > 16ULL * 1024 * 1024)
+                                        continue;
+                                    rw_segs_scanned++;
+                                    for (uint64_t off = 0; off < seg_sz; off += CHUNK_BUF_SIZE) {
+                                        size_t to_rd = CHUNK_BUF_SIZE;
+                                        if (off + to_rd > seg_sz) to_rd = (size_t)(seg_sz - off);
+                                        if (mdbg_copyout(game_pid, (intptr_t)(kve->kve_start + off), io_buf, to_rd) != 0)
+                                            break;
+                                        for (size_t b = 0; b + 8 <= to_rd; b += 8) {
+                                            uint64_t val = 0;
+                                            memcpy(&val, io_buf + b, 8);
+                                            const char *msym = NULL;
+                                            if (orig_open && val == orig_open) {
+                                                msym = "open";
+                                                open_matches++;
+                                            } else if (orig_sce_open && val == orig_sce_open) {
+                                                msym = "sceKernelOpen";
+                                                sce_open_matches++;
+                                            }
+                                            if (msym) {
+                                                total_matches++;
+                                                if (n_hits < 10) {
+                                                    hits[n_hits].addr = kve->kve_start + off + b;
+                                                    hits[n_hits].sym = msym;
+                                                    hits[n_hits].prot = prot;
+                                                    snprintf(hits[n_hits].path, sizeof(hits[n_hits].path), "%s",
+                                                             kve->kve_path[0] ? kve->kve_path : "(anon)");
+                                                    n_hits++;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            free(vmbuf);
+                        }
+                    }
+
+                    StrBuf sb = {0};
+                    char tmp[512];
+                    snprintf(tmp, sizeof(tmp),
+                             "{\"ok\":true,\"pid\":%d,\"title_id\":\"%s\",\"libkernel\":\"%s\","
+                             "\"orig_open_addr\":\"0x%llx\",\"orig_sceKernelOpen_addr\":\"0x%llx\","
+                             "\"rw_segs_scanned\":%d,\"total_matches\":%d,\"open_matches\":%d,\"sceKernelOpen_matches\":%d,\"matches\":[",
+                             (int)game_pid, game_tid, lk_name,
+                             (unsigned long long)orig_open, (unsigned long long)orig_sce_open,
+                             rw_segs_scanned, total_matches, open_matches, sce_open_matches);
+                    sb_append(&sb, tmp);
+                    for (int hi = 0; hi < n_hits; hi++) {
+                        if (hi > 0) sb_append(&sb, ",");
+                        snprintf(tmp, sizeof(tmp),
+                                 "{\"addr\":\"0x%llx\",\"sym\":\"%s\",\"prot\":%d,\"path\":\"%s\"}",
+                                 (unsigned long long)hits[hi].addr, hits[hi].sym, hits[hi].prot, hits[hi].path);
+                        sb_append(&sb, tmp);
+                    }
+                    sb_append(&sb, "]}");
+                    char hdr[128];
+                    snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"bin_len\":%zu}\n", sb.len);
+                    send_all(sock, hdr, strlen(hdr));
+                    if (sb.len > 0) send_all(sock, sb.data, sb.len);
+                    free(sb.data);
+                }
             }
         }
 
