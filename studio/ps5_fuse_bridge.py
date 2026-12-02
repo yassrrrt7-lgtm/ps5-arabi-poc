@@ -621,6 +621,13 @@ class PS5ReverseBridge:
                     reloading = bool(resp.get("reloading", False))
         return {"ok": True, "elf_path": elf_path, "bytes": sent, "reloading": reloading}
 
+    def read_overlay_log(self) -> str:
+        """Read the tail (last 4 KB) of /data/arabi_overlay/status.log from PS5."""
+        resp, raw = self._rpc({"cmd": "READ_OVERLAY_LOG"})
+        if not resp.get("ok"):
+            raise RuntimeError(resp.get("error", "فشل قراءة status.log"))
+        return raw.decode("utf-8", errors="replace") if raw else ""
+
     @staticmethod
     def _cleanup_mount(mount_point: str = MOUNT_POINT):
         for cmd in (["fusermount", "-uz", mount_point], ["fusermount3", "-uz", mount_point], ["umount", "-l", mount_point]):

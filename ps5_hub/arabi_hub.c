@@ -299,11 +299,10 @@ static void *unionfs_watcher_thread(void *arg) {
                         }
                         if (!g_overlay_running) break;
                         struct stat st_app0;
-                        pid_t cur_pid = find_game_pid(cur_tid);
-                        if (cur_pid > 0 && stat(sandbox_app0, &st_app0) == 0) {
+                        if (stat(sandbox_app0, &st_app0) == 0) {
                             snprintf(active_tid, sizeof(active_tid), "%s", cur_tid);
                             attempted = 1;
-                            active_pid = cur_pid;
+                            active_pid = find_game_pid(cur_tid);
                             if (mount_unionfs_overlay(overlay_dir, sandbox_app0) == 0) {
                                 mounted = 1;
                                 snprintf(mount_path, sizeof(mount_path), "%s", sandbox_app0);
@@ -1150,6 +1149,28 @@ static void *bridge_thread_fn(void *arg) {
                         pthread_mutex_unlock(&g_overlay_lock);
                         _exit(0);
                     }
+                }
+            } else if (strcmp(cmd, "READ_OVERLAY_LOG") == 0) {
+                const char *log_path = "/data/arabi_overlay/status.log";
+                int lfd = open(log_path, O_RDONLY);
+                if (lfd < 0) {
+                    const char *hdr = "{\"ok\":true,\"bin_len\":0}\n";
+                    send_all(sock, hdr, strlen(hdr));
+                } else {
+                    struct stat lst;
+                    long long fsz = (fstat(lfd, &lst) == 0) ? (long long)lst.st_size : 0;
+                    long long to_read = (fsz > 4096) ? 4096 : fsz;
+                    long long off = (fsz > 4096) ? (fsz - 4096) : 0;
+                    ssize_t got = 0;
+                    if (to_read > 0) {
+                        got = pread(lfd, io_buf, (size_t)to_read, (off_t)off);
+                        if (got < 0) got = 0;
+                    }
+                    close(lfd);
+                    char hdr[128];
+                    snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"bin_len\":%zd}\n", got);
+                    send_all(sock, hdr, strlen(hdr));
+                    if (got > 0) send_all(sock, io_buf, (size_t)got);
                 }
             }
         }

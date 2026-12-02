@@ -1185,6 +1185,15 @@ async def api_ps5_update_hub(body: dict = None):
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@app.get("/api/ps5/overlay_log")
+async def api_ps5_overlay_log():
+    try:
+        log_text = await asyncio.to_thread(bridge.read_overlay_log)
+        return {"ok": True, "log": log_text}
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.get("/api/ps5/pkg_stat")
 async def api_ps5_pkg_stat(title_id: str = ""):
     try:
