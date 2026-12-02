@@ -238,6 +238,22 @@ static int mount_unionfs_overlay(const char *from_dir, const char *fspath_dir) {
     return nmount(iov, 12, MNT_RDONLY);
 }
 
+static void log_overlay_status(const char *tid, int result, int err_no) {
+    FILE *f = fopen("/data/arabi_overlay/status.log", "a");
+    if (!f) return;
+    time_t now = time(NULL);
+    struct tm tm_now;
+    localtime_r(&now, &tm_now);
+    char tbuf[32];
+    strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M:%S", &tm_now);
+    if (result == 0) {
+        fprintf(f, "[%s] %s mount_unionfs=0 (OK)\n", tbuf, tid);
+    } else {
+        fprintf(f, "[%s] %s mount_unionfs=%d errno=%d (%s)\n", tbuf, tid, result, err_no, strerror(err_no));
+    }
+    fclose(f);
+}
+
 static int detect_running_game(char *title_out, size_t tsz, char *app0_out, size_t asz);
 
 static void *unionfs_watcher_thread(void *arg) {
@@ -277,24 +293,35 @@ static void *unionfs_watcher_thread(void *arg) {
                 if (dir_has_actual_file(overlay_dir)) {
                     char sandbox_app0[MAX_PATH_LEN];
                     if (find_sandbox_app0(cur_tid, sandbox_app0, sizeof(sandbox_app0))) {
-                        snprintf(active_tid, sizeof(active_tid), "%s", cur_tid);
-                        attempted = 1;
-                        active_pid = find_game_pid(cur_tid);
-                        if (mount_unionfs_overlay(overlay_dir, sandbox_app0) == 0) {
-                            mounted = 1;
-                            snprintf(mount_path, sizeof(mount_path), "%s", sandbox_app0);
-                            pthread_mutex_lock(&g_overlay_lock);
-                            snprintf(g_overlay_mount_path, sizeof(g_overlay_mount_path), "%s", sandbox_app0);
-                            pthread_mutex_unlock(&g_overlay_lock);
-                            char msg[256];
-                            snprintf(msg, sizeof(msg), "Arabi Overlay: تم تفعيل %s", cur_tid);
-                            send_ps5_toast(msg);
-                        } else {
-                            int err = errno;
-                            char msg[256];
-                            snprintf(msg, sizeof(msg), "Arabi Overlay (%s) فشل: errno=%d (%s)", cur_tid, err, strerror(err));
-                            send_ps5_toast(msg);
-                            active_pid = -1;
+                        /* Wait 1500ms so rtld finishes loading all .prx modules from original /app0 */
+                        for (int w = 0; w < 15 && g_overlay_running; w++) {
+                            usleep(100000);
+                        }
+                        if (!g_overlay_running) break;
+                        struct stat st_app0;
+                        pid_t cur_pid = find_game_pid(cur_tid);
+                        if (cur_pid > 0 && stat(sandbox_app0, &st_app0) == 0) {
+                            snprintf(active_tid, sizeof(active_tid), "%s", cur_tid);
+                            attempted = 1;
+                            active_pid = cur_pid;
+                            if (mount_unionfs_overlay(overlay_dir, sandbox_app0) == 0) {
+                                mounted = 1;
+                                snprintf(mount_path, sizeof(mount_path), "%s", sandbox_app0);
+                                pthread_mutex_lock(&g_overlay_lock);
+                                snprintf(g_overlay_mount_path, sizeof(g_overlay_mount_path), "%s", sandbox_app0);
+                                pthread_mutex_unlock(&g_overlay_lock);
+                                log_overlay_status(cur_tid, 0, 0);
+                                char msg[256];
+                                snprintf(msg, sizeof(msg), "Arabi Overlay: تم تفعيل %s", cur_tid);
+                                send_ps5_toast(msg);
+                            } else {
+                                int err = errno;
+                                log_overlay_status(cur_tid, -1, err);
+                                char msg[256];
+                                snprintf(msg, sizeof(msg), "Arabi Overlay (%s) فشل: errno=%d (%s)", cur_tid, err, strerror(err));
+                                send_ps5_toast(msg);
+                                active_pid = -1;
+                            }
                         }
                     }
                 }
