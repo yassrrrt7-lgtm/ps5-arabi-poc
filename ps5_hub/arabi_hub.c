@@ -1025,30 +1025,51 @@ static void *bridge_thread_fn(void *arg) {
                             break;
                         }
                     }
-                    uint64_t orig_open = 0, orig_sce_open = 0;
+                    uint64_t orig_open = 0, orig_sce_open = 0, orig_fopen = 0, orig_fios_open = 0;
                     if (hk != 0) {
                         intptr_t p1 = kernel_dynlib_dlsym(game_pid, hk, "open");
                         intptr_t p2 = kernel_dynlib_dlsym(game_pid, hk, "sceKernelOpen");
                         if (p1 > 0) orig_open = (uint64_t)p1;
                         if (p2 > 0) orig_sce_open = (uint64_t)p2;
                     }
+                    uint32_t hc = 0;
+                    const char *libc_name = "";
+                    const char *libc_cands[3] = {"libc.prx", "libSceLibcInternal.sprx", "libc.sprx"};
+                    for (int ci = 0; ci < 3; ci++) {
+                        if (kernel_dynlib_handle(game_pid, libc_cands[ci], &hc) == 0 && hc != 0) {
+                            intptr_t pf = kernel_dynlib_dlsym(game_pid, hc, "fopen");
+                            if (pf > 0) {
+                                orig_fopen = (uint64_t)pf;
+                                libc_name = libc_cands[ci];
+                                break;
+                            }
+                        }
+                    }
+                    uint32_t hf = 0;
+                    if (kernel_dynlib_handle(game_pid, "libSceFios2.sprx", &hf) == 0 && hf != 0) {
+                        intptr_t pfios = kernel_dynlib_dlsym(game_pid, hf, "sceFiosFHOpenSync");
+                        if (pfios > 0) orig_fios_open = (uint64_t)pfios;
+                    }
 
                     int total_matches = 0;
                     int open_matches = 0;
                     int sce_open_matches = 0;
-                    int rw_segs_scanned = 0;
+                    int fopen_matches = 0;
+                    int fios_matches = 0;
+                    int ro_rw_segs_scanned = 0;
                     typedef struct {
                         uint64_t addr;
                         const char *sym;
                         int prot;
                         char path[128];
                     } afr_hit_t;
-                    afr_hit_t hits[10];
+                    afr_hit_t hits[20];
                     int n_hits = 0;
 
                     int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, game_pid};
                     size_t vmsz = 0;
-                    if ((orig_open || orig_sce_open) && sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) == 0 && vmsz > 0) {
+                    if ((orig_open || orig_sce_open || orig_fopen || orig_fios_open) &&
+                        sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) == 0 && vmsz > 0) {
                         void *vmbuf = malloc(vmsz);
                         if (vmbuf) {
                             if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
@@ -1057,14 +1078,12 @@ static void *bridge_thread_fn(void *arg) {
                                     if (kve->kve_structsize <= 0) break;
                                     vp += kve->kve_structsize;
                                     int prot = kve->kve_protection;
-                                    if ((prot & (KVME_PROT_READ | KVME_PROT_WRITE)) != (KVME_PROT_READ | KVME_PROT_WRITE))
-                                        continue;
-                                    if (prot & KVME_PROT_EXEC)
+                                    if (!((prot & KVME_PROT_READ) && !(prot & KVME_PROT_EXEC)))
                                         continue;
                                     uint64_t seg_sz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
                                     if (seg_sz == 0 || seg_sz > 16ULL * 1024 * 1024)
                                         continue;
-                                    rw_segs_scanned++;
+                                    ro_rw_segs_scanned++;
                                     for (uint64_t off = 0; off < seg_sz; off += CHUNK_BUF_SIZE) {
                                         size_t to_rd = CHUNK_BUF_SIZE;
                                         if (off + to_rd > seg_sz) to_rd = (size_t)(seg_sz - off);
@@ -1080,10 +1099,16 @@ static void *bridge_thread_fn(void *arg) {
                                             } else if (orig_sce_open && val == orig_sce_open) {
                                                 msym = "sceKernelOpen";
                                                 sce_open_matches++;
+                                            } else if (orig_fopen && val == orig_fopen) {
+                                                msym = "fopen";
+                                                fopen_matches++;
+                                            } else if (orig_fios_open && val == orig_fios_open) {
+                                                msym = "sceFiosFHOpenSync";
+                                                fios_matches++;
                                             }
                                             if (msym) {
                                                 total_matches++;
-                                                if (n_hits < 10) {
+                                                if (n_hits < 20) {
                                                     hits[n_hits].addr = kve->kve_start + off + b;
                                                     hits[n_hits].sym = msym;
                                                     hits[n_hits].prot = prot;
@@ -1101,14 +1126,18 @@ static void *bridge_thread_fn(void *arg) {
                     }
 
                     StrBuf sb = {0};
-                    char tmp[512];
+                    char tmp[640];
                     snprintf(tmp, sizeof(tmp),
-                             "{\"ok\":true,\"pid\":%d,\"title_id\":\"%s\",\"libkernel\":\"%s\","
+                             "{\"ok\":true,\"pid\":%d,\"title_id\":\"%s\",\"libkernel\":\"%s\",\"libc\":\"%s\","
                              "\"orig_open_addr\":\"0x%llx\",\"orig_sceKernelOpen_addr\":\"0x%llx\","
-                             "\"rw_segs_scanned\":%d,\"total_matches\":%d,\"open_matches\":%d,\"sceKernelOpen_matches\":%d,\"matches\":[",
-                             (int)game_pid, game_tid, lk_name,
+                             "\"orig_fopen_addr\":\"0x%llx\",\"orig_sceFiosFHOpenSync_addr\":\"0x%llx\","
+                             "\"segs_scanned\":%d,\"total_matches\":%d,"
+                             "\"open_matches\":%d,\"sceKernelOpen_matches\":%d,\"fopen_matches\":%d,\"sceFiosFHOpenSync_matches\":%d,\"matches\":[",
+                             (int)game_pid, game_tid, lk_name, libc_name,
                              (unsigned long long)orig_open, (unsigned long long)orig_sce_open,
-                             rw_segs_scanned, total_matches, open_matches, sce_open_matches);
+                             (unsigned long long)orig_fopen, (unsigned long long)orig_fios_open,
+                             ro_rw_segs_scanned, total_matches,
+                             open_matches, sce_open_matches, fopen_matches, fios_matches);
                     sb_append(&sb, tmp);
                     for (int hi = 0; hi < n_hits; hi++) {
                         if (hi > 0) sb_append(&sb, ",");
