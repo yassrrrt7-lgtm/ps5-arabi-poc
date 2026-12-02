@@ -17,15 +17,12 @@
 #include <string.h>
 #include <sys/mount.h>
 #include <sys/proc.h>
-#include <sys/ptrace.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/sysctl.h>
 #include <sys/time.h>
 #include <sys/uio.h>
 #include <sys/user.h>
-#include <sys/wait.h>
-#include <machine/reg.h>
 #include <ps5/kernel.h>
 #include <ps5/mdbg.h>
 #include <time.h>
@@ -104,10 +101,10 @@ static int resolve_target_root(const char *target, char *root_out, size_t root_s
     return 0;
 }
 
-/* ==================== Arabi-AFR v0.1 (Data-Only GOT/PLT Hook) ==================== */
-#define AFR_MAX_PAIRS 32
+/* ==================== Arabi-AFR v0.2 (Data-Only GOT/PLT Hook, No ptrace) ==================== */
+#define AFR_MAX_PAIRS 16
 #define AFR_MAX_HOOKS 64
-#define AFR_STUB_PAGE_SIZE 0x4000
+#define AFR_STUB_SIZE 4096
 
 static volatile int g_afr_running = 1;
 static pthread_mutex_t g_afr_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -222,74 +219,69 @@ static pid_t afr_find_game_pid(const char *req_tid, char *tid_out, size_t tid_sz
     return game_pid;
 }
 
-static uint64_t afr_alloc_remote_rwx(pid_t pid, uint64_t remote_mmap, char *err_out, size_t err_sz) {
-    if (!remote_mmap) {
-        snprintf(err_out, err_sz, "mmap not resolved");
-        return 0;
-    }
-    if (ptrace(PT_ATTACH, pid, NULL, 0) != 0) {
-        snprintf(err_out, err_sz, "PT_ATTACH failed: errno=%d", errno);
-        return 0;
-    }
-    int st = 0;
-    if (waitpid(pid, &st, 0) < 0) {
-        ptrace(PT_DETACH, pid, (caddr_t)1, 0);
-        snprintf(err_out, err_sz, "waitpid1 failed: errno=%d", errno);
-        return 0;
-    }
-    struct reg saved_regs, regs, out_regs;
-    if (ptrace(PT_GETREGS, pid, (caddr_t)&saved_regs, 0) != 0) {
-        ptrace(PT_DETACH, pid, (caddr_t)1, 0);
-        snprintf(err_out, err_sz, "PT_GETREGS failed: errno=%d", errno);
-        return 0;
-    }
-    regs = saved_regs;
-    uint64_t call_rsp = ((uint64_t)saved_regs.r_rsp & ~0xFULL) - 8;
-    uint64_t saved_stack_qword = 0;
-    if (mdbg_copyout(pid, (intptr_t)call_rsp, &saved_stack_qword, 8) != 0) {
-        ptrace(PT_DETACH, pid, (caddr_t)1, 0);
-        snprintf(err_out, err_sz, "stack read failed");
-        return 0;
-    }
-    uint64_t zero_ret = 0;
-    if (mdbg_copyin(pid, &zero_ret, (intptr_t)call_rsp, 8) != 0) {
-        ptrace(PT_DETACH, pid, (caddr_t)1, 0);
-        snprintf(err_out, err_sz, "stack write failed");
-        return 0;
-    }
-    regs.r_rsp = (register_t)call_rsp;
-    regs.r_rip = (register_t)remote_mmap;
-    regs.r_rdi = 0;
-    regs.r_rsi = AFR_STUB_PAGE_SIZE;
-    regs.r_rdx = 7;      /* PROT_READ | PROT_WRITE | PROT_EXEC */
-    regs.r_rcx = 0x1002; /* MAP_PRIVATE | MAP_ANON */
-    regs.r_r8  = (register_t)-1;
-    regs.r_r9  = 0;
+static int afr_make_rwx(pid_t pid, uint64_t addr, size_t len, char *err_out, size_t err_sz) {
+    uint64_t page_base = addr & ~0x3FFFULL;
+    uint64_t page_end = (addr + len + 0x3FFFULL) & ~0x3FFFULL;
+    size_t page_sz = (size_t)(page_end - page_base);
+    int r1 = kernel_mprotect(pid, (intptr_t)page_base, page_sz, 7);
+    if (r1 == 0) return 0;
+    int r2 = kernel_set_vmem_protection(pid, (intptr_t)page_base, page_sz, 7);
+    if (r2 == 0) return 0;
+    snprintf(err_out, err_sz, "mprotect(7) failed: km=%d kv=%d at 0x%llx", r1, r2, (unsigned long long)page_base);
+    return -1;
+}
 
-    if (ptrace(PT_SETREGS, pid, (caddr_t)&regs, 0) != 0 ||
-        ptrace(PT_CONTINUE, pid, (caddr_t)1, 0) != 0) {
-        mdbg_copyin(pid, &saved_stack_qword, (intptr_t)call_rsp, 8);
-        ptrace(PT_SETREGS, pid, (caddr_t)&saved_regs, 0);
-        ptrace(PT_DETACH, pid, (caddr_t)1, 0);
-        snprintf(err_out, err_sz, "PT_SETREGS/CONTINUE failed");
+static uint64_t afr_find_zero_cave_and_rwx(pid_t pid, uint8_t *scan_buf, char *err_out, size_t err_sz) {
+    int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
+    size_t vmsz = 0;
+    if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) != 0 || vmsz == 0) {
+        snprintf(err_out, err_sz, "KERN_PROC_VMMAP size failed");
         return 0;
     }
-    if (waitpid(pid, &st, 0) < 0 || ptrace(PT_GETREGS, pid, (caddr_t)&out_regs, 0) != 0) {
-        mdbg_copyin(pid, &saved_stack_qword, (intptr_t)call_rsp, 8);
-        ptrace(PT_SETREGS, pid, (caddr_t)&saved_regs, 0);
-        ptrace(PT_DETACH, pid, (caddr_t)1, 0);
-        snprintf(err_out, err_sz, "waitpid2/GETREGS failed");
+    void *vmbuf = malloc(vmsz);
+    if (!vmbuf) {
+        snprintf(err_out, err_sz, "oom vmbuf");
         return 0;
     }
-    uint64_t alloc_addr = (uint64_t)out_regs.r_rax;
-    mdbg_copyin(pid, &saved_stack_qword, (intptr_t)call_rsp, 8);
-    ptrace(PT_SETREGS, pid, (caddr_t)&saved_regs, 0);
-    ptrace(PT_DETACH, pid, (caddr_t)1, 0);
-    if (alloc_addr == 0 || alloc_addr == (uint64_t)-1) {
-        snprintf(err_out, err_sz, "remote mmap returned 0x%llx", (unsigned long long)alloc_addr);
-        return 0;
+    uint64_t found_addr = 0;
+    if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
+        for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz && !found_addr;) {
+            struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+            if (kve->kve_structsize <= 0) break;
+            vp += kve->kve_structsize;
+            int prot = kve->kve_protection;
+            /* Scan tail (last 16 KB) of PROT_READ non-exec segments (RELRO / RODATA) */
+            if (!((prot & KVME_PROT_READ) && !(prot & KVME_PROT_EXEC))) continue;
+            uint64_t seg_sz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
+            if (seg_sz < AFR_STUB_SIZE || seg_sz > 16ULL * 1024 * 1024) continue;
+
+            size_t tail_sz = (seg_sz > 16384) ? 16384 : (size_t)seg_sz;
+            uint64_t tail_va = kve->kve_end - tail_sz;
+            if (mdbg_copyout(pid, (intptr_t)tail_va, scan_buf, tail_sz) != 0) continue;
+
+            /* Search backwards for AFR_STUB_SIZE (4096) contiguous 0x00 bytes, 16-byte aligned */
+            size_t zeros = 0;
+            for (size_t i = tail_sz; i > 0; i--) {
+                if (scan_buf[i - 1] == 0x00) {
+                    zeros++;
+                    if (zeros >= AFR_STUB_SIZE && (((tail_va + i - 1) & 0xFULL) == 0)) {
+                        uint64_t cand = tail_va + i - 1;
+                        if (afr_make_rwx(pid, cand, AFR_STUB_SIZE, err_out, err_sz) == 0) {
+                            found_addr = cand;
+                            break;
+                        }
+                    }
+                } else {
+                    zeros = 0;
+                }
+            }
+        }
     }
-    return alloc_addr;
+    free(vmbuf);
+    if (!found_addr && !err_out[0]) {
+        snprintf(err_out, err_sz, "no 4096-byte zero cave found in RO/RW segments");
+    }
+    return found_addr;
 }
 
 static void afr_build_stub_page(
@@ -297,15 +289,15 @@ static void afr_build_stub_page(
     uint64_t orig_open, uint64_t orig_sce_open, uint64_t orig_fopen,
     const AfrPair *pairs, int num_pairs
 ) {
-    memset(page, 0xCC, AFR_STUB_PAGE_SIZE);
-    /* Layout:
+    memset(page, 0xCC, AFR_STUB_SIZE);
+    /* Layout inside 4096-byte zero cave:
      * 0x0000: stub_open (call afr_lookup; jmp [rip+SLOT_OPEN])
      * 0x0020: stub_sce_open
      * 0x0040: stub_fopen
      * 0x0060: afr_lookup
      * 0x0200: SLOT_OPEN, 0x0208: SLOT_SCE, 0x0210: SLOT_FOPEN, 0x0218: NUM_PAIRS
-     * 0x0300: PAIRS[32] (16 bytes each: orig_ptr, alt_ptr) -> 512 bytes (0x300..0x4FF)
-     * 0x0500: strings pool
+     * 0x0240: PAIRS[16] (16 bytes each: orig_ptr, alt_ptr) -> 256 bytes (0x240..0x33F)
+     * 0x0340..0x0FFF: strings pool (3264 bytes)
      */
     const size_t OFF_STUB_OPEN = 0x0000;
     const size_t OFF_STUB_SCE  = 0x0020;
@@ -315,8 +307,8 @@ static void afr_build_stub_page(
     const size_t OFF_SLOT_SCE  = 0x0208;
     const size_t OFF_SLOT_FOPN = 0x0210;
     const size_t OFF_NUM_PAIRS = 0x0218;
-    const size_t OFF_PAIRS     = 0x0300;
-    const size_t OFF_STRINGS   = 0x0500;
+    const size_t OFF_PAIRS     = 0x0240;
+    const size_t OFF_STRINGS   = 0x0340;
 
     memcpy(page + OFF_SLOT_OPEN, &orig_open, 8);
     memcpy(page + OFF_SLOT_SCE,  &orig_sce_open, 8);
@@ -328,7 +320,7 @@ static void afr_build_stub_page(
     for (int i = 0; i < num_pairs; i++) {
         size_t olen = strlen(pairs[i].orig) + 1;
         size_t alen = strlen(pairs[i].alt) + 1;
-        if (str_cur + olen + alen > AFR_STUB_PAGE_SIZE) {
+        if (str_cur + olen + alen > AFR_STUB_SIZE) {
             np64 = (uint64_t)i;
             memcpy(page + OFF_NUM_PAIRS, &np64, 8);
             break;
@@ -469,11 +461,10 @@ static int afr_install_hooks(pid_t pid, const char *tid, char *err_out, size_t e
         snprintf(err_out, err_sz, "libkernel handle not found");
         return -1;
     }
-    uint64_t orig_open = 0, orig_sce_open = 0, orig_fopen = 0, remote_mmap = 0;
+    uint64_t orig_open = 0, orig_sce_open = 0, orig_fopen = 0;
     intptr_t p;
     if ((p = kernel_dynlib_dlsym(pid, hk, "open")) > 0) orig_open = (uint64_t)p;
     if ((p = kernel_dynlib_dlsym(pid, hk, "sceKernelOpen")) > 0) orig_sce_open = (uint64_t)p;
-    if ((p = kernel_dynlib_dlsym(pid, hk, "mmap")) > 0) remote_mmap = (uint64_t)p;
 
     uint32_t hc = 0;
     const char *libc_cands[3] = {"libc.prx", "libSceLibcInternal.sprx", "libc.sprx"};
@@ -486,10 +477,7 @@ static int afr_install_hooks(pid_t pid, const char *tid, char *err_out, size_t e
         }
     }
 
-    uint64_t stub_page = afr_alloc_remote_rwx(pid, remote_mmap, err_out, err_sz);
-    if (!stub_page) return -1;
-
-    uint8_t *local_page = (uint8_t *)malloc(AFR_STUB_PAGE_SIZE);
+    uint8_t *local_page = (uint8_t *)malloc(AFR_STUB_SIZE);
     uint8_t *scan_buf = (uint8_t *)malloc(CHUNK_BUF_SIZE);
     if (!local_page || !scan_buf) {
         free(local_page);
@@ -497,8 +485,16 @@ static int afr_install_hooks(pid_t pid, const char *tid, char *err_out, size_t e
         snprintf(err_out, err_sz, "oom");
         return -1;
     }
+
+    uint64_t stub_page = afr_find_zero_cave_and_rwx(pid, scan_buf, err_out, err_sz);
+    if (!stub_page) {
+        free(local_page);
+        free(scan_buf);
+        return -1;
+    }
+
     afr_build_stub_page(local_page, stub_page, orig_open, orig_sce_open, orig_fopen, pairs, num_pairs);
-    if (mdbg_copyin(pid, local_page, (intptr_t)stub_page, AFR_STUB_PAGE_SIZE) != 0) {
+    if (mdbg_copyin(pid, local_page, (intptr_t)stub_page, AFR_STUB_SIZE) != 0) {
         free(local_page);
         free(scan_buf);
         snprintf(err_out, err_sz, "mdbg_copyin stub_page failed");
@@ -551,18 +547,22 @@ static int afr_install_hooks(pid_t pid, const char *tid, char *err_out, size_t e
     free(scan_buf);
 
     int patched = 0;
+    uint64_t stub_page_base = stub_page & ~0x3FFFULL;
     for (int i = 0; i < n_targets; i++) {
         uint64_t page_base = targets[i].got_addr & ~0x3FFFULL;
         int need_prot = !(targets[i].prot & KVME_PROT_WRITE);
-        if (need_prot) {
-            if (kernel_set_vmem_protection(pid, (intptr_t)page_base, 0x4000, targets[i].prot | KVME_PROT_WRITE) != 0)
+        if (need_prot && page_base != stub_page_base) {
+            if (kernel_mprotect(pid, (intptr_t)page_base, 0x4000, targets[i].prot | KVME_PROT_WRITE) != 0 &&
+                kernel_set_vmem_protection(pid, (intptr_t)page_base, 0x4000, targets[i].prot | KVME_PROT_WRITE) != 0)
                 continue;
         }
         if (mdbg_copyin(pid, &targets[i].stub_addr, (intptr_t)targets[i].got_addr, 8) == 0) {
             patched++;
         }
-        if (need_prot) {
-            kernel_set_vmem_protection(pid, (intptr_t)page_base, 0x4000, targets[i].prot);
+        if (need_prot && page_base != stub_page_base) {
+            if (kernel_mprotect(pid, (intptr_t)page_base, 0x4000, targets[i].prot) != 0) {
+                kernel_set_vmem_protection(pid, (intptr_t)page_base, 0x4000, targets[i].prot);
+            }
         }
     }
 
