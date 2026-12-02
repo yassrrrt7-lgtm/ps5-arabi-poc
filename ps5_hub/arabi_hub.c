@@ -975,6 +975,7 @@ static void *bridge_thread_fn(void *arg) {
                 extern intptr_t kernel_dynlib_dlsym(pid_t pid, uint32_t handle, const char *sym);
 
                 pid_t game_pid = -1;
+                pid_t eboot_pid = -1;
                 char game_tid[16] = "";
                 int mib_p[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
                 size_t pbuf_sz = 0;
@@ -986,6 +987,7 @@ static void *bridge_thread_fn(void *arg) {
                                 struct kinfo_proc *ki = (struct kinfo_proc *)ptr;
                                 if (ki->ki_structsize <= 0) break;
                                 ptr += ki->ki_structsize;
+                                if (ki->ki_pid <= 1 || ki->ki_pid == getpid()) continue;
                                 afr_app_info_t ainfo;
                                 memset(&ainfo, 0, sizeof(ainfo));
                                 if (sceKernelGetAppInfo(ki->ki_pid, &ainfo) == 0) {
@@ -997,10 +999,17 @@ static void *bridge_thread_fn(void *arg) {
                                         break;
                                     }
                                 }
+                                if (eboot_pid <= 0 && strcmp(ki->ki_comm, "eboot.bin") == 0) {
+                                    eboot_pid = ki->ki_pid;
+                                }
                             }
                         }
                         free(pbuf);
                     }
+                }
+                if (game_pid <= 0 && eboot_pid > 0) {
+                    game_pid = eboot_pid;
+                    snprintf(game_tid, sizeof(game_tid), "%s", g_active_title[0] ? g_active_title : "eboot.bin");
                 }
 
                 if (game_pid <= 0) {
