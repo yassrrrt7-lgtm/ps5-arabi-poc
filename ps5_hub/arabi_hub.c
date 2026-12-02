@@ -38,9 +38,6 @@ static char g_tunnel_host[128] = "141.147.135.41";
 static int g_tunnel_port = 47855;
 static volatile int g_bridge_running = 1;
 static volatile int g_bridge_connected = 0;
-static volatile int g_overlay_running = 1;
-static pthread_mutex_t g_overlay_lock = PTHREAD_MUTEX_INITIALIZER;
-static char g_overlay_mount_path[MAX_PATH_LEN] = "";
 static pthread_mutex_t g_sock_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_active_sock = -1;
 static char g_active_title[64] = "";
@@ -96,246 +93,6 @@ static int resolve_target_root(const char *target, char *root_out, size_t root_s
         return 1;
     }
     return 0;
-}
-
-typedef struct {
-    char unused[45];
-    char message[3075];
-} arabi_notify_req_t;
-
-int sceKernelSendNotificationRequest(int device, arabi_notify_req_t *req, size_t size, int blocking);
-
-static void send_ps5_toast(const char *msg) {
-    arabi_notify_req_t req;
-    memset(&req, 0, sizeof(req));
-    snprintf(req.message, sizeof(req.message) - 1, "%s", msg);
-    sceKernelSendNotificationRequest(0, &req, sizeof(req), 0);
-}
-
-typedef struct {
-    uint32_t app_id;
-    uint64_t unknown1;
-    uint32_t app_type;
-    char     title_id[10];
-    char     unknown2[0x3c];
-} arabi_app_info_t;
-
-int sceKernelGetAppInfo(pid_t pid, arabi_app_info_t *info);
-
-static int dir_has_actual_file(const char *dir_path) {
-    struct stat st;
-    if (stat(dir_path, &st) != 0 || !S_ISDIR(st.st_mode)) return 0;
-    DIR *d = opendir(dir_path);
-    if (!d) return 0;
-    struct dirent *ent;
-    int found = 0;
-    while ((ent = readdir(d)) != NULL) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-        char full[MAX_PATH_LEN];
-        snprintf(full, sizeof(full), "%s/%s", dir_path, ent->d_name);
-        if (lstat(full, &st) != 0) continue;
-        if (S_ISREG(st.st_mode)) {
-            found = 1;
-            break;
-        }
-        if (S_ISDIR(st.st_mode) && dir_has_actual_file(full)) {
-            found = 1;
-            break;
-        }
-    }
-    closedir(d);
-    return found;
-}
-
-static int find_sandbox_app0(const char *title_id, char *app0_out, size_t out_sz) {
-    if (!title_id || !title_id[0]) return 0;
-    DIR *d = opendir("/mnt/sandbox");
-    if (!d) return 0;
-    size_t tlen = strlen(title_id);
-    struct dirent *ent;
-    int found = 0;
-    while ((ent = readdir(d)) != NULL) {
-        if (ent->d_name[0] == '.') continue;
-        if (strncmp(ent->d_name, title_id, tlen) == 0 && ent->d_name[tlen] == '_') {
-            char cand[MAX_PATH_LEN];
-            snprintf(cand, sizeof(cand), "/mnt/sandbox/%s/app0", ent->d_name);
-            struct stat st;
-            if (stat(cand, &st) == 0 && S_ISDIR(st.st_mode)) {
-                snprintf(app0_out, out_sz, "%s", cand);
-                found = 1;
-                break;
-            }
-        }
-    }
-    closedir(d);
-    return found;
-}
-
-static pid_t find_game_pid(const char *title_id) {
-    if (!title_id || !title_id[0]) return -1;
-    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
-    size_t buf_size = 0;
-    if (sysctl(mib, 4, NULL, &buf_size, NULL, 0) != 0 || buf_size == 0) return -1;
-    void *buf = malloc(buf_size);
-    if (!buf) return -1;
-    pid_t found_pid = -1;
-    if (sysctl(mib, 4, buf, &buf_size, NULL, 0) == 0) {
-        for (char *ptr = (char *)buf; ptr < (char *)buf + buf_size;) {
-            struct kinfo_proc *ki = (struct kinfo_proc *)ptr;
-            if (ki->ki_structsize <= 0) break;
-            ptr += ki->ki_structsize;
-            arabi_app_info_t info;
-            memset(&info, 0, sizeof(info));
-            if (sceKernelGetAppInfo(ki->ki_pid, &info) == 0) {
-                if (strncmp(info.title_id, title_id, 9) == 0) {
-                    found_pid = ki->ki_pid;
-                    break;
-                }
-            }
-        }
-    }
-    free(buf);
-    return found_pid;
-}
-
-static int is_pid_alive(pid_t pid) {
-    if (pid <= 0) return 0;
-    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
-    size_t buf_size = 0;
-    if (sysctl(mib, 4, NULL, &buf_size, NULL, 0) != 0) return 0;
-    return buf_size > 0;
-}
-
-static int safe_unmount_overlay(const char *mount_path) {
-    if (!mount_path || !mount_path[0]) return 0;
-    /* Strict safety: NEVER use MNT_FORCE; always unmount(path, 0) */
-    for (int i = 0; i < 3; i++) {
-        if (unmount(mount_path, 0) == 0) {
-            return 0;
-        }
-        if (errno == EINVAL || errno == ENOENT) {
-            return 0;
-        }
-        usleep(100000);
-    }
-    return -1;
-}
-
-static int mount_unionfs_overlay(const char *from_dir, const char *fspath_dir) {
-    struct iovec iov[12];
-    iov[0].iov_base = (void *)"fstype";    iov[0].iov_len = sizeof("fstype");
-    iov[1].iov_base = (void *)"unionfs";   iov[1].iov_len = sizeof("unionfs");
-    iov[2].iov_base = (void *)"from";      iov[2].iov_len = sizeof("from");
-    iov[3].iov_base = (void *)from_dir;    iov[3].iov_len = strlen(from_dir) + 1;
-    iov[4].iov_base = (void *)"fspath";    iov[4].iov_len = sizeof("fspath");
-    iov[5].iov_base = (void *)fspath_dir;  iov[5].iov_len = strlen(fspath_dir) + 1;
-    iov[6].iov_base = (void *)"copymode";  iov[6].iov_len = sizeof("copymode");
-    iov[7].iov_base = (void *)"transparent"; iov[7].iov_len = sizeof("transparent");
-    iov[8].iov_base = (void *)"notime";    iov[8].iov_len = sizeof("notime");
-    iov[9].iov_base = NULL;                iov[9].iov_len = 0;
-    iov[10].iov_base = (void *)"fnodup";   iov[10].iov_len = sizeof("fnodup");
-    iov[11].iov_base = NULL;               iov[11].iov_len = 0;
-    return nmount(iov, 12, MNT_RDONLY);
-}
-
-static void log_overlay_status(const char *tid, int result, int err_no) {
-    FILE *f = fopen("/data/arabi_overlay/status.log", "a");
-    if (!f) return;
-    time_t now = time(NULL);
-    struct tm tm_now;
-    localtime_r(&now, &tm_now);
-    char tbuf[32];
-    strftime(tbuf, sizeof(tbuf), "%Y-%m-%d %H:%M:%S", &tm_now);
-    if (result == 0) {
-        fprintf(f, "[%s] %s mount_unionfs=0 (OK)\n", tbuf, tid);
-    } else {
-        fprintf(f, "[%s] %s mount_unionfs=%d errno=%d (%s)\n", tbuf, tid, result, err_no, strerror(err_no));
-    }
-    fclose(f);
-}
-
-static int detect_running_game(char *title_out, size_t tsz, char *app0_out, size_t asz);
-
-static void *unionfs_watcher_thread(void *arg) {
-    (void)arg;
-    int mounted = 0;
-    int attempted = 0;
-    char active_tid[64] = "";
-    pid_t active_pid = -1;
-    char mount_path[MAX_PATH_LEN] = "";
-
-    while (g_overlay_running) {
-        if (mounted) {
-            struct stat st;
-            int pid_dead = (active_pid > 0 && !is_pid_alive(active_pid));
-            int path_gone = (stat(mount_path, &st) != 0);
-            if (pid_dead || path_gone) {
-                safe_unmount_overlay(mount_path);
-                pthread_mutex_lock(&g_overlay_lock);
-                g_overlay_mount_path[0] = '\0';
-                pthread_mutex_unlock(&g_overlay_lock);
-                mounted = 0;
-                attempted = 0;
-                active_tid[0] = '\0';
-                active_pid = -1;
-                mount_path[0] = '\0';
-            }
-        } else {
-            char cur_tid[64] = "", cur_pfsmnt[MAX_PATH_LEN] = "";
-            if (!detect_running_game(cur_tid, sizeof(cur_tid), cur_pfsmnt, sizeof(cur_pfsmnt))) {
-                if (attempted) {
-                    attempted = 0;
-                    active_tid[0] = '\0';
-                }
-            } else if (!(attempted && strcmp(cur_tid, active_tid) == 0)) {
-                char overlay_dir[MAX_PATH_LEN];
-                snprintf(overlay_dir, sizeof(overlay_dir), "/data/arabi_overlay/%s", cur_tid);
-                if (dir_has_actual_file(overlay_dir)) {
-                    char sandbox_app0[MAX_PATH_LEN];
-                    if (find_sandbox_app0(cur_tid, sandbox_app0, sizeof(sandbox_app0))) {
-                        /* Wait 1500ms so rtld finishes loading all .prx modules from original /app0 */
-                        for (int w = 0; w < 15 && g_overlay_running; w++) {
-                            usleep(100000);
-                        }
-                        if (!g_overlay_running) break;
-                        struct stat st_app0;
-                        if (stat(sandbox_app0, &st_app0) == 0) {
-                            snprintf(active_tid, sizeof(active_tid), "%s", cur_tid);
-                            attempted = 1;
-                            active_pid = find_game_pid(cur_tid);
-                            if (mount_unionfs_overlay(overlay_dir, sandbox_app0) == 0) {
-                                mounted = 1;
-                                snprintf(mount_path, sizeof(mount_path), "%s", sandbox_app0);
-                                pthread_mutex_lock(&g_overlay_lock);
-                                snprintf(g_overlay_mount_path, sizeof(g_overlay_mount_path), "%s", sandbox_app0);
-                                pthread_mutex_unlock(&g_overlay_lock);
-                                log_overlay_status(cur_tid, 0, 0);
-                                char msg[256];
-                                snprintf(msg, sizeof(msg), "Arabi Overlay: تم تفعيل %s", cur_tid);
-                                send_ps5_toast(msg);
-                            } else {
-                                int err = errno;
-                                log_overlay_status(cur_tid, -1, err);
-                                char msg[256];
-                                snprintf(msg, sizeof(msg), "Arabi Overlay (%s) فشل: errno=%d (%s)", cur_tid, err, strerror(err));
-                                send_ps5_toast(msg);
-                                active_pid = -1;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        usleep(100000);
-    }
-
-    if (mounted && mount_path[0]) {
-        safe_unmount_overlay(mount_path);
-        pthread_mutex_lock(&g_overlay_lock);
-        g_overlay_mount_path[0] = '\0';
-        pthread_mutex_unlock(&g_overlay_lock);
-    }
-    return NULL;
 }
 
 static void set_nonblock(int fd) {
@@ -1140,13 +897,6 @@ static void *bridge_thread_fn(void *arg) {
                         pthread_mutex_unlock(&g_sock_lock);
                         close(sock);
                         g_bridge_running = 0;
-                        g_overlay_running = 0;
-                        pthread_mutex_lock(&g_overlay_lock);
-                        if (g_overlay_mount_path[0]) {
-                            safe_unmount_overlay(g_overlay_mount_path);
-                            g_overlay_mount_path[0] = '\0';
-                        }
-                        pthread_mutex_unlock(&g_overlay_lock);
                         _exit(0);
                     }
                 }
@@ -1471,10 +1221,6 @@ static void *http_client_thread(void *arg) {
 static void handle_shutdown_sig(int sig) {
     (void)sig;
     g_bridge_running = 0;
-    g_overlay_running = 0;
-    if (g_overlay_mount_path[0]) {
-        safe_unmount_overlay(g_overlay_mount_path);
-    }
     _exit(0);
 }
 
@@ -1482,11 +1228,6 @@ int main(void) {
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, handle_shutdown_sig);
     signal(SIGINT, handle_shutdown_sig);
-
-    pthread_t oth;
-    if (pthread_create(&oth, NULL, unionfs_watcher_thread, NULL) == 0) {
-        pthread_detach(oth);
-    }
 
     if (g_bridge_running) {
         pthread_t th;
