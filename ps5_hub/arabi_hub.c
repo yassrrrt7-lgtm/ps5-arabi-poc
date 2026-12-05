@@ -321,24 +321,25 @@ static uint64_t afr_find_zero_cave_sized(pid_t pid, uint8_t *scan_buf, size_t re
             int prot = kve->kve_protection;
             if (kve->kve_end > 0x100000000ULL) continue;
             if (pass == 0) {
+                /* Pass 0: .rodata (R only, no W/X) exact tail page alignment padding */
                 if (!((prot & KVME_PROT_READ) && !(prot & KVME_PROT_WRITE) && !(prot & KVME_PROT_EXEC))) continue;
             } else {
-                if (!((prot & KVME_PROT_READ) && (prot & KVME_PROT_EXEC) && !(prot & KVME_PROT_WRITE))) continue;
+                /* Pass 1: large .bss (R|W, no X) exact tail OS page-alignment slack (4K/2K/1.5K only) */
+                if (!((prot & KVME_PROT_READ) && (prot & KVME_PROT_WRITE) && !(prot & KVME_PROT_EXEC))) continue;
             }
             uint64_t seg_sz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
-            if (seg_sz < req_size || seg_sz > 64ULL * 1024 * 1024) continue;
+            uint64_t min_seg = (pass == 0) ? req_size : 65536ULL;
+            if (seg_sz < min_seg || seg_sz > 64ULL * 1024 * 1024) continue;
 
             uint64_t cand = kve->kve_end - req_size;
-            if ((cand & 0x3FFULL) != 0) continue;
+            if ((cand & 0xFFULL) != 0) continue;
             if (mdbg_copyout(pid, (intptr_t)cand, scan_buf, req_size) != 0) continue;
 
-            uint8_t pad_byte = scan_buf[0];
-            if (pad_byte != 0x00 && !(pass == 1 && pad_byte == 0xCC)) continue;
-            int all_pad = 1;
-            for (size_t z = 1; z < req_size; z++) {
-                if (scan_buf[z] != pad_byte) { all_pad = 0; break; }
+            int all_zero = 1;
+            for (size_t z = 0; z < req_size; z++) {
+                if (scan_buf[z] != 0x00) { all_zero = 0; break; }
             }
-            if (all_pad) {
+            if (all_zero) {
                 if (afr_make_rwx(pid, cand, req_size, err_out, err_sz) == 0) {
                     found_addr = cand;
                     break;
@@ -351,15 +352,22 @@ static uint64_t afr_find_zero_cave_sized(pid_t pid, uint8_t *scan_buf, size_t re
 }
 
 static uint64_t afr_find_zero_cave_and_rwx(pid_t pid, uint8_t *scan_buf, size_t *cave_size_out, char *err_out, size_t err_sz) {
-    const size_t sizes[4] = {AFR_STUB_SIZE_16K, AFR_STUB_SIZE_8K, AFR_STUB_SIZE_4K, 2560};
-    for (int pass = 0; pass < 2; pass++) {
-        for (int s = 0; s < 4; s++) {
-            uint64_t addr = afr_find_zero_cave_sized(pid, scan_buf, sizes[s], pass, err_out, err_sz);
-            if (addr) {
-                *cave_size_out = sizes[s];
-                err_out[0] = '\0';
-                return addr;
-            }
+    const size_t ro_sizes[5] = {AFR_STUB_SIZE_16K, AFR_STUB_SIZE_8K, AFR_STUB_SIZE_4K, 2048, 1536};
+    for (int s = 0; s < 5; s++) {
+        uint64_t addr = afr_find_zero_cave_sized(pid, scan_buf, ro_sizes[s], 0, err_out, err_sz);
+        if (addr) {
+            *cave_size_out = ro_sizes[s];
+            err_out[0] = '\0';
+            return addr;
+        }
+    }
+    const size_t bss_sizes[3] = {AFR_STUB_SIZE_4K, 2048, 1536};
+    for (int s = 0; s < 3; s++) {
+        uint64_t addr = afr_find_zero_cave_sized(pid, scan_buf, bss_sizes[s], 1, err_out, err_sz);
+        if (addr) {
+            *cave_size_out = bss_sizes[s];
+            err_out[0] = '\0';
+            return addr;
         }
     }
     if (!err_out[0]) {
@@ -387,13 +395,13 @@ static void afr_build_stub_page(
      * 0x0560..0x073F: afr_lookup_rdi, afr_lookup_rsi, afr_match_path
      * 0x0740..end   : strings pool
      */
-    const size_t OFF_SLOTS     = 0x0200;
-    const size_t OFF_NUM_PAIRS = 0x0248;
-    const size_t OFF_PAIRS     = 0x0260;
-    const size_t OFF_CODE      = 0x0560;
-    const size_t OFF_STRINGS   = 0x0740;
+    const size_t OFF_SLOTS     = (page_size >= AFR_STUB_SIZE_4K) ? 0x0200 : 0x0120;
+    const size_t OFF_NUM_PAIRS = (page_size >= AFR_STUB_SIZE_4K) ? 0x0248 : 0x0168;
+    const size_t OFF_PAIRS     = (page_size >= AFR_STUB_SIZE_4K) ? 0x0260 : 0x0170;
+    const size_t OFF_CODE      = (page_size >= AFR_STUB_SIZE_4K) ? 0x0560 : 0x0230;
+    const size_t OFF_STRINGS   = (page_size >= AFR_STUB_SIZE_4K) ? 0x0740 : 0x03F0;
 
-    int max_pairs_cap = (page_size >= AFR_STUB_SIZE_8K) ? AFR_MAX_PAIRS_LARGE : AFR_MAX_PAIRS_SMALL;
+    int max_pairs_cap = (page_size >= AFR_STUB_SIZE_8K) ? AFR_MAX_PAIRS_LARGE : ((page_size >= AFR_STUB_SIZE_4K) ? AFR_MAX_PAIRS_SMALL : 8);
     if (num_pairs > max_pairs_cap) num_pairs = max_pairs_cap;
 
     for (int i = 0; i < AFR_NUM_FUNCS; i++) {
