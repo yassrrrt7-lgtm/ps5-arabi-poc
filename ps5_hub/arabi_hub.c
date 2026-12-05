@@ -2417,6 +2417,7 @@ static void *bridge_thread_fn(void *arg) {
                     }
 
                     int tcp_sent = -1;
+                    char vreply[512] = "";
                     int tfd = socket(AF_INET, SOCK_STREAM, 0);
                     if (tfd >= 0) {
                         struct timeval tv = { 1, 0 };
@@ -2430,16 +2431,27 @@ static void *bridge_thread_fn(void *arg) {
                         if (connect(tfd, (struct sockaddr *)&tdst, sizeof(tdst)) == 0) {
                             tcp_sent = (int)send(tfd, vtxt, tlen, 0);
                             send(tfd, "\n", 1, 0);
+                            ssize_t rn = recv(tfd, vreply, sizeof(vreply) - 1, 0);
+                            if (rn > 0) {
+                                vreply[rn] = '\0';
+                                while (rn > 0 && (vreply[rn - 1] == '\n' || vreply[rn - 1] == '\r')) vreply[--rn] = '\0';
+                            }
                         }
                         close(tfd);
                     }
 
                     free(vtxt);
-                    char resp[160];
-                    snprintf(resp, sizeof(resp),
-                             "{\"ok\":true,\"udp_sent\":%d,\"tcp_sent\":%d}\n",
+                    StrBuf sb = {0};
+                    char hdr[160];
+                    snprintf(hdr, sizeof(hdr),
+                             "{\"ok\":true,\"udp_sent\":%d,\"tcp_sent\":%d,\"vision_status\":",
                              udp_sent, tcp_sent);
-                    send_all(sock, resp, strlen(resp));
+                    sb_append(&sb, hdr);
+                    if (vreply[0] == '{') sb_append(&sb, vreply);
+                    else sb_append(&sb, "null");
+                    sb_append(&sb, "}\n");
+                    send_all(sock, sb.data, sb.len);
+                    free(sb.data);
                 }
             } else if (strcmp(cmd, "AFR_HOOK") == 0) {
                 char req_tid[64] = "", found_tid[16] = "";

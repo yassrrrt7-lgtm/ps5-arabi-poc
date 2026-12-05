@@ -707,7 +707,13 @@ class PS5ReverseBridge:
         resp, _ = self._rpc({"cmd": "VISION_SHOW", "text": text or ""}, timeout=15.0)
         if not resp.get("ok"):
             raise RuntimeError(resp.get("error", "فشل VISION_SHOW"))
-        return {"ok": True, "text": text, "udp_sent": resp.get("udp_sent", -1), "tcp_sent": resp.get("tcp_sent", -1)}
+        return {
+            "ok": True,
+            "text": text,
+            "udp_sent": resp.get("udp_sent", -1),
+            "tcp_sent": resp.get("tcp_sent", -1),
+            "vision_status": resp.get("vision_status"),
+        }
 
     def afr_hook(self, title_id: str = "") -> dict:
         """Install Arabi-AFR Data-Only GOT/PLT hooks on the running PS5 game process."""
