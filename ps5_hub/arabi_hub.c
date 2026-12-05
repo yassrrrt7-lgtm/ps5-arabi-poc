@@ -314,8 +314,8 @@ static uint64_t afr_find_zero_cave_sized(pid_t pid, uint8_t *scan_buf, size_t re
     }
     uint64_t found_addr = 0;
     if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
-        /* Pass 0: .text (R|X, no W) tail padding (0x00 or 0xCC) in eboot.bin (< 4GB)
-         * Pass 1: .rodata (R only, no W/X) tail padding (0x00) in eboot.bin (< 4GB) */
+        /* Pass 0: .rodata (R only, no W/X) tail padding (0x00) in eboot.bin (< 4GB)
+         * Pass 1: .text (R|X, no W) tail padding (0x00 or 0xCC) in eboot.bin (< 4GB) */
         for (int pass = 0; pass < 2 && !found_addr; pass++) {
             for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz && !found_addr;) {
                 struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
@@ -324,9 +324,9 @@ static uint64_t afr_find_zero_cave_sized(pid_t pid, uint8_t *scan_buf, size_t re
                 int prot = kve->kve_protection;
                 if (kve->kve_end > 0x100000000ULL) continue;
                 if (pass == 0) {
-                    if (!((prot & KVME_PROT_READ) && (prot & KVME_PROT_EXEC) && !(prot & KVME_PROT_WRITE))) continue;
-                } else {
                     if (!((prot & KVME_PROT_READ) && !(prot & KVME_PROT_WRITE) && !(prot & KVME_PROT_EXEC))) continue;
+                } else {
+                    if (!((prot & KVME_PROT_READ) && (prot & KVME_PROT_EXEC) && !(prot & KVME_PROT_WRITE))) continue;
                 }
                 uint64_t seg_sz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
                 if (seg_sz < req_size || seg_sz > 64ULL * 1024 * 1024) continue;
@@ -336,7 +336,7 @@ static uint64_t afr_find_zero_cave_sized(pid_t pid, uint8_t *scan_buf, size_t re
                 if (mdbg_copyout(pid, (intptr_t)cand, scan_buf, req_size) != 0) continue;
 
                 uint8_t pad_byte = scan_buf[0];
-                if (pad_byte != 0x00 && !(pass == 0 && pad_byte == 0xCC)) continue;
+                if (pad_byte != 0x00 && !(pass == 1 && pad_byte == 0xCC)) continue;
                 int all_pad = 1;
                 for (size_t z = 1; z < req_size; z++) {
                     if (scan_buf[z] != pad_byte) { all_pad = 0; break; }
