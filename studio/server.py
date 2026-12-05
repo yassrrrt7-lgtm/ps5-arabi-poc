@@ -1233,6 +1233,17 @@ async def api_ps5_vision_probe(title_id: str = ""):
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@app.post("/api/ps5/vision_show")
+async def api_ps5_vision_show(body: dict = None):
+    try:
+        b = body if isinstance(body, dict) else {}
+        text = str(b.get("text", ""))
+        host = str(b.get("host", ""))
+        return await asyncio.to_thread(bridge.vision_show, text, host)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.post("/api/ps5/afr_hook")
 async def api_ps5_afr_hook(body: dict = None):
     try:

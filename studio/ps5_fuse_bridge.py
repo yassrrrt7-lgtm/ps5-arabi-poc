@@ -702,6 +702,15 @@ class PS5ReverseBridge:
             return json.loads(raw.decode("utf-8", errors="replace"))
         return resp
 
+    def vision_show(self, text: str = "", host: str = "", port: int = 9028) -> dict:
+        """Send UTF-8 subtitle text directly to standalone arabi_vision.elf (TCP :9028)."""
+        target_host = (host or self.ps5_ip or "127.0.0.1").strip()
+        payload = json.dumps({"text": text or ""}, ensure_ascii=False).encode("utf-8") + b"\n"
+        with socket.create_connection((target_host, port), timeout=5.0) as s:
+            s.sendall(payload)
+            raw = s.recv(512).decode("utf-8", errors="replace").strip()
+        return {"ok": True, "host": target_host, "port": port, "text": text, "reply": raw}
+
     def afr_hook(self, title_id: str = "") -> dict:
         """Install Arabi-AFR Data-Only GOT/PLT hooks on the running PS5 game process."""
         resp, _ = self._rpc({"cmd": "AFR_HOOK", "title_id": (title_id or "").strip()})
