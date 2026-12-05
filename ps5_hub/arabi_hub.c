@@ -2394,6 +2394,53 @@ static void *bridge_thread_fn(void *arg) {
                 send_all(sock, hdr, strlen(hdr));
                 if (sb.len > 0) send_all(sock, sb.data, sb.len);
                 free(sb.data);
+            } else if (strcmp(cmd, "VISION_SHOW") == 0) {
+                char *vtxt = (char *)calloc(1, 2048);
+                if (!vtxt) {
+                    const char *err = "{\"ok\":false,\"error\":\"oom\"}\n";
+                    send_all(sock, err, strlen(err));
+                } else {
+                    json_get_str(line, "text", vtxt, 2048);
+                    size_t tlen = strlen(vtxt);
+                    if (tlen > 1800) tlen = 1800;
+
+                    int udp_sent = -1;
+                    int ufd = socket(AF_INET, SOCK_DGRAM, 0);
+                    if (ufd >= 0) {
+                        struct sockaddr_in udst;
+                        memset(&udst, 0, sizeof(udst));
+                        udst.sin_family = AF_INET;
+                        udst.sin_port = htons(9029);
+                        udst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                        udp_sent = (int)sendto(ufd, vtxt, tlen, 0, (struct sockaddr *)&udst, sizeof(udst));
+                        close(ufd);
+                    }
+
+                    int tcp_sent = -1;
+                    int tfd = socket(AF_INET, SOCK_STREAM, 0);
+                    if (tfd >= 0) {
+                        struct timeval tv = { 1, 0 };
+                        setsockopt(tfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+                        setsockopt(tfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+                        struct sockaddr_in tdst;
+                        memset(&tdst, 0, sizeof(tdst));
+                        tdst.sin_family = AF_INET;
+                        tdst.sin_port = htons(9028);
+                        tdst.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+                        if (connect(tfd, (struct sockaddr *)&tdst, sizeof(tdst)) == 0) {
+                            tcp_sent = (int)send(tfd, vtxt, tlen, 0);
+                            send(tfd, "\n", 1, 0);
+                        }
+                        close(tfd);
+                    }
+
+                    free(vtxt);
+                    char resp[160];
+                    snprintf(resp, sizeof(resp),
+                             "{\"ok\":true,\"udp_sent\":%d,\"tcp_sent\":%d}\n",
+                             udp_sent, tcp_sent);
+                    send_all(sock, resp, strlen(resp));
+                }
             } else if (strcmp(cmd, "AFR_HOOK") == 0) {
                 char req_tid[64] = "", found_tid[16] = "";
                 json_get_str(line, "title_id", req_tid, sizeof(req_tid));
