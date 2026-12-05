@@ -784,8 +784,9 @@ static void *afr_watcher_thread(void *arg) {
     struct timespec retry_start_ts = {0, 0};
     uint64_t cached_orig_funcs[AFR_NUM_FUNCS] = {0};
     uint64_t cached_stub_page = 0;
-    int stage = 0; /* 0=idle, 1=stage1_done (wait 350ms), 2=350ms_done (wait 1500ms), 3=all_done */
+    int stage = 0; /* 0=idle, 1=watching late PRXs (every 250ms for 10s), 3=all_done */
     struct timespec hook_ts = {0, 0};
+    long last_scan_ms = 0;
 
     while (g_afr_running) {
         if (last_hooked_pid > 0) {
@@ -796,13 +797,14 @@ static void *afr_watcher_thread(void *arg) {
                 retry_exhausted = 0;
                 cached_stub_page = 0;
                 stage = 0;
+                last_scan_ms = 0;
                 memset(cached_orig_funcs, 0, sizeof(cached_orig_funcs));
-            } else if (stage == 1 || stage == 2) {
+            } else if (stage == 1) {
                 struct timespec now;
                 clock_gettime(CLOCK_MONOTONIC, &now);
                 long elapsed_ms = (now.tv_sec - hook_ts.tv_sec) * 1000L + (now.tv_nsec - hook_ts.tv_nsec) / 1000000L;
-                long target_ms = (stage == 1) ? 350L : 1500L;
-                if (elapsed_ms >= target_ms) {
+                if (elapsed_ms - last_scan_ms >= 250L) {
+                    last_scan_ms = elapsed_ms;
                     if (cached_stub_page) {
                         int cur_total = 0;
                         pthread_mutex_lock(&g_afr_lock);
@@ -819,7 +821,9 @@ static void *afr_watcher_thread(void *arg) {
                             afr_toast(tmsg);
                         }
                     }
-                    stage++;
+                    if (elapsed_ms >= 10000L) {
+                        stage = 3;
+                    }
                 }
                 usleep(25000);
                 continue;
