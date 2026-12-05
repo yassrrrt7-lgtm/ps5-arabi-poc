@@ -341,15 +341,15 @@ static void afr_build_stub_page(
      * 0x0000..0x011F: 9 entry stubs (0x20 apart): 0..7=rdi(open,_open,sceKernelOpen,stat,sceKernelStat,lstat,access,fopen), 8=rsi(openat)
      * 0x0200..0x0247: 9 orig function slots (8 bytes each)
      * 0x0248..0x024F: NUM_PAIRS (uint64_t)
-     * 0x0260..0x045F: PAIRS[32] (16 bytes each: orig_ptr, alt_ptr)
-     * 0x0460..0x05FF: afr_lookup_rdi, afr_lookup_rsi, afr_match_path
-     * 0x0600..end   : strings pool
+     * 0x0260..0x055F: PAIRS[32] (24 bytes each: orig_ptr, alt_ptr, uint64_t hit_count)
+     * 0x0560..0x073F: afr_lookup_rdi, afr_lookup_rsi, afr_match_path
+     * 0x0740..end   : strings pool
      */
     const size_t OFF_SLOTS     = 0x0200;
     const size_t OFF_NUM_PAIRS = 0x0248;
     const size_t OFF_PAIRS     = 0x0260;
-    const size_t OFF_CODE      = 0x0460;
-    const size_t OFF_STRINGS   = 0x0600;
+    const size_t OFF_CODE      = 0x0560;
+    const size_t OFF_STRINGS   = 0x0740;
 
     int max_pairs_cap = (page_size >= AFR_STUB_SIZE_8K) ? AFR_MAX_PAIRS_LARGE : AFR_MAX_PAIRS_SMALL;
     if (num_pairs > max_pairs_cap) num_pairs = max_pairs_cap;
@@ -375,8 +375,10 @@ static void afr_build_stub_page(
         uint64_t r_alt = remote_base + str_cur;
         memcpy(page + str_cur, pairs[i].alt, alen);
         str_cur += alen;
-        memcpy(page + OFF_PAIRS + i * 16, &r_orig, 8);
-        memcpy(page + OFF_PAIRS + i * 16 + 8, &r_alt, 8);
+        uint64_t zero_hits = 0;
+        memcpy(page + OFF_PAIRS + i * 24, &r_orig, 8);
+        memcpy(page + OFF_PAIRS + i * 24 + 8, &r_alt, 8);
+        memcpy(page + OFF_PAIRS + i * 24 + 16, &zero_hits, 8);
     }
 
     size_t c = OFF_CODE;
@@ -542,16 +544,17 @@ static void afr_build_stub_page(
     page[c++] = 0x48; page[c++] = 0xFF; page[c++] = 0xC2;
     page[c++] = 0xE9; afr_emit_rel32_patch(page, c, cmp_loop_off); c += 4;
 
-    /* matched: mov rax, [r10 + 8]; ret */
+    /* matched: lock inc qword ptr [r10 + 16]; mov rax, [r10 + 8]; ret */
     size_t matched_off = c;
     afr_emit_rel32_patch(page, jz_matched, matched_off);
+    page[c++] = 0xF0; page[c++] = 0x49; page[c++] = 0xFF; page[c++] = 0x42; page[c++] = 0x10;
     page[c++] = 0x49; page[c++] = 0x8B; page[c++] = 0x42; page[c++] = 0x08;
     page[c++] = 0xC3;
 
-    /* next_pair: add r10, 16; dec rcx; jmp pair_loop */
+    /* next_pair: add r10, 24; dec rcx; jmp pair_loop */
     size_t next_pair_off = c;
     afr_emit_rel32_patch(page, jne_next_pair, next_pair_off);
-    page[c++] = 0x49; page[c++] = 0x83; page[c++] = 0xC2; page[c++] = 0x10;
+    page[c++] = 0x49; page[c++] = 0x83; page[c++] = 0xC2; page[c++] = 0x18;
     page[c++] = 0x48; page[c++] = 0xFF; page[c++] = 0xC9;
     page[c++] = 0xE9; afr_emit_rel32_patch(page, c, pair_loop_off); c += 4;
 
@@ -1943,13 +1946,39 @@ static void *bridge_thread_fn(void *arg) {
                     }
                     sb_append(&sb, "],");
                     pthread_mutex_lock(&g_afr_lock);
+                    pid_t hpid = g_afr_hooked_pid;
+                    uint64_t hstub = g_afr_stub_page;
                     snprintf(tmp, sizeof(tmp),
                              "\"afr_status\":{\"hooked_pid\":%d,\"hooked_tid\":\"%s\","
-                             "\"hooks_installed\":%d,\"stub_page\":\"0x%llx\",\"last_error\":\"%s\"}}",
+                             "\"hooks_installed\":%d,\"stub_page\":\"0x%llx\",\"last_error\":\"%s\",\"files\":[",
                              (int)g_afr_hooked_pid, g_afr_hooked_tid,
                              g_afr_hooks_installed, (unsigned long long)g_afr_stub_page, g_afr_last_error);
                     pthread_mutex_unlock(&g_afr_lock);
                     sb_append(&sb, tmp);
+                    if (hpid > 0 && hpid == game_pid && hstub != 0) {
+                        uint64_t np = 0;
+                        if (mdbg_copyout(hpid, (intptr_t)(hstub + 0x0248), &np, 8) == 0 && np > 0) {
+                            if (np > AFR_MAX_PAIRS_LARGE) np = AFR_MAX_PAIRS_LARGE;
+                            uint8_t tbl[AFR_MAX_PAIRS_LARGE * 24];
+                            if (mdbg_copyout(hpid, (intptr_t)(hstub + 0x0260), tbl, (size_t)np * 24) == 0) {
+                                for (uint64_t pi = 0; pi < np; pi++) {
+                                    uint64_t orig_ptr = 0, hit_cnt = 0;
+                                    memcpy(&orig_ptr, tbl + pi * 24, 8);
+                                    memcpy(&hit_cnt, tbl + pi * 24 + 16, 8);
+                                    char fpath[256] = "";
+                                    if (orig_ptr) {
+                                        mdbg_copyout(hpid, (intptr_t)orig_ptr, fpath, sizeof(fpath) - 1);
+                                        fpath[sizeof(fpath) - 1] = '\0';
+                                    }
+                                    if (pi > 0) sb_append(&sb, ",");
+                                    snprintf(tmp, sizeof(tmp), "{\"path\":\"%s\",\"hits\":%llu}",
+                                             fpath, (unsigned long long)hit_cnt);
+                                    sb_append(&sb, tmp);
+                                }
+                            }
+                        }
+                    }
+                    sb_append(&sb, "]}}");
                     char hdr[128];
                     snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"bin_len\":%zu}\n", sb.len);
                     send_all(sock, hdr, strlen(hdr));
