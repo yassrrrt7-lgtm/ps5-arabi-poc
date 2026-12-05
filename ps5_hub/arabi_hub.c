@@ -300,7 +300,7 @@ static int afr_make_rwx(pid_t pid, uint64_t addr, size_t len, char *err_out, siz
     return -1;
 }
 
-static uint64_t afr_find_zero_cave_sized(pid_t pid, uint8_t *scan_buf, size_t req_size, int pass, char *err_out, size_t err_sz) {
+static uint64_t afr_find_zero_cave_sized(pid_t pid, uint8_t *scan_buf, size_t req_size, char *err_out, size_t err_sz) {
     int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
     size_t vmsz = 0;
     if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) != 0 || vmsz == 0) {
@@ -319,30 +319,35 @@ static uint64_t afr_find_zero_cave_sized(pid_t pid, uint8_t *scan_buf, size_t re
             if (kve->kve_structsize <= 0) break;
             vp += kve->kve_structsize;
             int prot = kve->kve_protection;
-            if (kve->kve_end > 0x100000000ULL) continue;
-            if (pass == 0) {
-                /* Pass 0: .rodata (R only, no W/X) exact tail page alignment padding */
-                if (!((prot & KVME_PROT_READ) && !(prot & KVME_PROT_WRITE) && !(prot & KVME_PROT_EXEC))) continue;
-            } else {
-                /* Pass 1: large .bss (R|W, no X) exact tail OS page-alignment slack (4K/2K/1.5K only) */
-                if (!((prot & KVME_PROT_READ) && (prot & KVME_PROT_WRITE) && !(prot & KVME_PROT_EXEC))) continue;
-            }
+            /* Scan tail (last 32 KB) of PROT_READ non-exec segments (RELRO / RODATA) */
+            if (!((prot & KVME_PROT_READ) && !(prot & KVME_PROT_EXEC))) continue;
             uint64_t seg_sz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
-            uint64_t min_seg = (pass == 0) ? req_size : 65536ULL;
-            if (seg_sz < min_seg || seg_sz > 64ULL * 1024 * 1024) continue;
+            if (seg_sz < req_size || seg_sz > 16ULL * 1024 * 1024) continue;
 
-            uint64_t cand = kve->kve_end - req_size;
-            if ((cand & 0xFFULL) != 0) continue;
-            if (mdbg_copyout(pid, (intptr_t)cand, scan_buf, req_size) != 0) continue;
+            size_t tail_sz = (seg_sz > 32768) ? 32768 : (size_t)seg_sz;
+            uint64_t tail_va = kve->kve_end - tail_sz;
+            if (mdbg_copyout(pid, (intptr_t)tail_va, scan_buf, tail_sz) != 0) continue;
 
-            int all_zero = 1;
-            for (size_t z = 0; z < req_size; z++) {
-                if (scan_buf[z] != 0x00) { all_zero = 0; break; }
-            }
-            if (all_zero) {
-                if (afr_make_rwx(pid, cand, req_size, err_out, err_sz) == 0) {
-                    found_addr = cand;
-                    break;
+            size_t zeros = 0;
+            for (size_t i = tail_sz; i > 0; i--) {
+                if (scan_buf[i - 1] == 0x00) {
+                    zeros++;
+                    if (zeros >= req_size && (((tail_va + i - 1) & 0xFULL) == 0)) {
+                        size_t off = i - 1;
+                        int all_zero = 1;
+                        for (size_t z = 0; z < req_size; z++) {
+                            if (scan_buf[off + z] != 0x00) { all_zero = 0; break; }
+                        }
+                        if (all_zero) {
+                            uint64_t cand = tail_va + off;
+                            if (afr_make_rwx(pid, cand, req_size, err_out, err_sz) == 0) {
+                                found_addr = cand;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    zeros = 0;
                 }
             }
         }
@@ -352,20 +357,11 @@ static uint64_t afr_find_zero_cave_sized(pid_t pid, uint8_t *scan_buf, size_t re
 }
 
 static uint64_t afr_find_zero_cave_and_rwx(pid_t pid, uint8_t *scan_buf, size_t *cave_size_out, char *err_out, size_t err_sz) {
-    const size_t ro_sizes[5] = {AFR_STUB_SIZE_16K, AFR_STUB_SIZE_8K, AFR_STUB_SIZE_4K, 2048, 1536};
-    for (int s = 0; s < 5; s++) {
-        uint64_t addr = afr_find_zero_cave_sized(pid, scan_buf, ro_sizes[s], 0, err_out, err_sz);
-        if (addr) {
-            *cave_size_out = ro_sizes[s];
-            err_out[0] = '\0';
-            return addr;
-        }
-    }
-    const size_t bss_sizes[3] = {AFR_STUB_SIZE_4K, 2048, 1536};
+    const size_t sizes[3] = {AFR_STUB_SIZE_16K, AFR_STUB_SIZE_8K, AFR_STUB_SIZE_4K};
     for (int s = 0; s < 3; s++) {
-        uint64_t addr = afr_find_zero_cave_sized(pid, scan_buf, bss_sizes[s], 1, err_out, err_sz);
+        uint64_t addr = afr_find_zero_cave_sized(pid, scan_buf, sizes[s], err_out, err_sz);
         if (addr) {
-            *cave_size_out = bss_sizes[s];
+            *cave_size_out = sizes[s];
             err_out[0] = '\0';
             return addr;
         }
@@ -395,13 +391,13 @@ static void afr_build_stub_page(
      * 0x0560..0x073F: afr_lookup_rdi, afr_lookup_rsi, afr_match_path
      * 0x0740..end   : strings pool
      */
-    const size_t OFF_SLOTS     = (page_size >= AFR_STUB_SIZE_4K) ? 0x0200 : 0x0120;
-    const size_t OFF_NUM_PAIRS = (page_size >= AFR_STUB_SIZE_4K) ? 0x0248 : 0x0168;
-    const size_t OFF_PAIRS     = (page_size >= AFR_STUB_SIZE_4K) ? 0x0260 : 0x0170;
-    const size_t OFF_CODE      = (page_size >= AFR_STUB_SIZE_4K) ? 0x0560 : 0x0230;
-    const size_t OFF_STRINGS   = (page_size >= AFR_STUB_SIZE_4K) ? 0x0740 : 0x03F0;
+    const size_t OFF_SLOTS     = 0x0200;
+    const size_t OFF_NUM_PAIRS = 0x0248;
+    const size_t OFF_PAIRS     = 0x0260;
+    const size_t OFF_CODE      = 0x0560;
+    const size_t OFF_STRINGS   = 0x0740;
 
-    int max_pairs_cap = (page_size >= AFR_STUB_SIZE_8K) ? AFR_MAX_PAIRS_LARGE : ((page_size >= AFR_STUB_SIZE_4K) ? AFR_MAX_PAIRS_SMALL : 8);
+    int max_pairs_cap = (page_size >= AFR_STUB_SIZE_8K) ? AFR_MAX_PAIRS_LARGE : AFR_MAX_PAIRS_SMALL;
     if (num_pairs > max_pairs_cap) num_pairs = max_pairs_cap;
 
     for (int i = 0; i < AFR_NUM_FUNCS; i++) {
