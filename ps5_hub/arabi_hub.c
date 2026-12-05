@@ -319,35 +319,23 @@ static uint64_t afr_find_zero_cave_sized(pid_t pid, uint8_t *scan_buf, size_t re
             if (kve->kve_structsize <= 0) break;
             vp += kve->kve_structsize;
             int prot = kve->kve_protection;
-            /* Scan tail (last 32 KB) of PROT_READ non-exec segments (RELRO / RODATA) */
+            /* Check ONLY the very end of PROT_READ non-exec segment (pure page-alignment zero padding) */
             if (!((prot & KVME_PROT_READ) && !(prot & KVME_PROT_EXEC))) continue;
             uint64_t seg_sz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
             if (seg_sz < req_size || seg_sz > 16ULL * 1024 * 1024) continue;
 
-            size_t tail_sz = (seg_sz > 32768) ? 32768 : (size_t)seg_sz;
-            uint64_t tail_va = kve->kve_end - tail_sz;
-            if (mdbg_copyout(pid, (intptr_t)tail_va, scan_buf, tail_sz) != 0) continue;
+            uint64_t cand = kve->kve_end - req_size;
+            if ((cand & 0xFFFULL) != 0) continue;
+            if (mdbg_copyout(pid, (intptr_t)cand, scan_buf, req_size) != 0) continue;
 
-            size_t zeros = 0;
-            for (size_t i = tail_sz; i > 0; i--) {
-                if (scan_buf[i - 1] == 0x00) {
-                    zeros++;
-                    if (zeros >= req_size && (((tail_va + i - 1) & 0xFULL) == 0)) {
-                        size_t off = i - 1;
-                        int all_zero = 1;
-                        for (size_t z = 0; z < req_size; z++) {
-                            if (scan_buf[off + z] != 0x00) { all_zero = 0; break; }
-                        }
-                        if (all_zero) {
-                            uint64_t cand = tail_va + off;
-                            if (afr_make_rwx(pid, cand, req_size, err_out, err_sz) == 0) {
-                                found_addr = cand;
-                                break;
-                            }
-                        }
-                    }
-                } else {
-                    zeros = 0;
+            int all_zero = 1;
+            for (size_t z = 0; z < req_size; z++) {
+                if (scan_buf[z] != 0x00) { all_zero = 0; break; }
+            }
+            if (all_zero) {
+                if (afr_make_rwx(pid, cand, req_size, err_out, err_sz) == 0) {
+                    found_addr = cand;
+                    break;
                 }
             }
         }
