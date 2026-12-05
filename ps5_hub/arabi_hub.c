@@ -81,6 +81,27 @@ static int is_safe_rel_path(const char *s) {
     return 1;
 }
 
+static int pwrite_all(int fd, const void *buf, size_t len, off_t off) {
+    const char *p = (const char *)buf;
+    size_t left = len;
+    off_t cur = off;
+    while (left > 0) {
+        ssize_t w = pwrite(fd, p, left, cur);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (w == 0) {
+            errno = EIO;
+            return -1;
+        }
+        p += (size_t)w;
+        cur += (off_t)w;
+        left -= (size_t)w;
+    }
+    return 0;
+}
+
 static int resolve_target_root(const char *target, char *root_out, size_t root_sz) {
     if (!target || !target[0] || strcmp(target, "backport") == 0) {
         snprintf(root_out, root_sz, "/data/homebrew/backports");
@@ -1488,21 +1509,27 @@ static void *bridge_thread_fn(void *arg) {
                 }
 
                 int ok = 0;
+                int saved_errno = 0;
                 long long written_size = 0;
                 if (valid) {
                     int flags = O_WRONLY | O_CREAT | (off == 0 ? O_TRUNC : 0);
                     int fd = open(tmp_path, flags, 0666);
                     if (fd >= 0) {
-                        if (blen == 0 || pwrite(fd, io_buf, (size_t)blen, (off_t)off) == blen) {
+                        if (blen == 0 || pwrite_all(fd, io_buf, (size_t)blen, (off_t)off) == 0) {
                             ok = 1;
                             written_size = off + blen;
+                        } else {
+                            saved_errno = errno;
                         }
                         close(fd);
+                    } else {
+                        saved_errno = errno;
                     }
                     if (!ok) {
                         unlink(tmp_path);
                     } else if (is_final) {
                         if (rename(tmp_path, final_path) != 0) {
+                            saved_errno = errno;
                             ok = 0;
                             unlink(tmp_path);
                         } else {
@@ -1513,16 +1540,20 @@ static void *bridge_thread_fn(void *arg) {
                                     chmod(final_path, 0644);
                                 }
                             } else {
+                                saved_errno = errno;
                                 ok = 0;
                             }
                         }
                     }
+                } else {
+                    saved_errno = EINVAL;
                 }
-                char resp[256];
+                char resp[512];
                 if (ok) {
                     snprintf(resp, sizeof(resp), "{\"ok\":true,\"written_size\":%lld}\n", written_size);
                 } else {
-                    snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"write failed\"}\n");
+                    snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"write failed (errno=%d: %s)\"}\n",
+                             saved_errno, strerror(saved_errno));
                 }
                 send_all(sock, resp, strlen(resp));
             } else if (strcmp(cmd, "LIST_BACKPORT") == 0) {
@@ -1684,7 +1715,7 @@ static void *bridge_thread_fn(void *arg) {
                     int flags = O_WRONLY | O_CREAT | (off == 0 ? O_TRUNC : 0);
                     int fd = open(tmp_path, flags, 0666);
                     if (fd >= 0) {
-                        if (blen == 0 || pwrite(fd, io_buf, (size_t)blen, (off_t)off) == blen) ok = 1;
+                        if (blen == 0 || pwrite_all(fd, io_buf, (size_t)blen, (off_t)off) == 0) ok = 1;
                         close(fd);
                     }
                     if (ok && is_final) {
@@ -1714,7 +1745,7 @@ static void *bridge_thread_fn(void *arg) {
                     int flags = O_WRONLY | O_CREAT | (off == 0 ? O_TRUNC : 0);
                     int fd = open(new_elf, flags, 0777);
                     if (fd >= 0) {
-                        if (blen == 0 || pwrite(fd, io_buf, (size_t)blen, (off_t)off) == blen) {
+                        if (blen == 0 || pwrite_all(fd, io_buf, (size_t)blen, (off_t)off) == 0) {
                             ok = 1;
                             written_size = off + blen;
                         }
