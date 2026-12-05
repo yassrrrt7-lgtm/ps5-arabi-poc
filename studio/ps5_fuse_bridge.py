@@ -181,11 +181,15 @@ class PS5ReverseBridge:
                 return data.decode("utf-8", errors="replace").strip()
             data.extend(b)
 
-    def _rpc(self, cmd: dict, payload: bytes = b"") -> Tuple[dict, bytes]:
+    def _rpc(self, cmd: dict, payload: bytes = b"", timeout: float = 0.0) -> Tuple[dict, bytes]:
         with self._lock:
             if not self._sock or not self.connected:
                 raise ConnectionError("PS5 غير متصل بالجسر حالياً")
+            old_to = None
             try:
+                if timeout and timeout > 0:
+                    old_to = self._sock.gettimeout()
+                    self._sock.settimeout(timeout)
                 header = (json.dumps(cmd, ensure_ascii=False) + "\n").encode("utf-8")
                 self._sock.sendall(header)
                 if payload:
@@ -204,6 +208,12 @@ class PS5ReverseBridge:
                     pass
                 self._sock = None
                 raise ConnectionError(f"انقطع الاتصال مع السوني: {e}")
+            finally:
+                if old_to is not None and self._sock is not None:
+                    try:
+                        self._sock.settimeout(old_to)
+                    except Exception:
+                        pass
 
     def refresh_tree(self) -> int:
         resp, raw = self._rpc({"cmd": "TREE"})
@@ -666,6 +676,22 @@ class PS5ReverseBridge:
         if raw:
             return json.loads(raw.decode("utf-8", errors="replace"))
         return resp
+
+    def ram_scan_gxt2(self, title_id: str = "") -> dict:
+        """Read-only scan of RW process memory for decrypted RAGE GXT2/YLDB tables."""
+        self._streaming_active = True
+        try:
+            resp, raw = self._rpc(
+                {"cmd": "RAM_SCAN_GXT2", "title_id": (title_id or "").strip()},
+                timeout=120.0,
+            )
+            if not resp.get("ok"):
+                raise RuntimeError(resp.get("error", "فشل RAM_SCAN_GXT2"))
+            if raw:
+                return json.loads(raw.decode("utf-8", errors="replace"))
+            return resp
+        finally:
+            self._streaming_active = False
 
     def afr_hook(self, title_id: str = "") -> dict:
         """Install Arabi-AFR Data-Only GOT/PLT hooks on the running PS5 game process."""

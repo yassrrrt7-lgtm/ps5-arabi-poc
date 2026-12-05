@@ -1989,6 +1989,237 @@ static void *bridge_thread_fn(void *arg) {
                     if (sb.len > 0) send_all(sock, sb.data, sb.len);
                     free(sb.data);
                 }
+            } else if (strcmp(cmd, "RAM_SCAN_GXT2") == 0) {
+                char req_tid[64] = "";
+                json_get_str(line, "title_id", req_tid, sizeof(req_tid));
+                char game_tid[16] = "";
+                pid_t game_pid = afr_find_game_pid(req_tid, game_tid, sizeof(game_tid));
+                if (game_pid <= 0) {
+                    const char *err = "{\"ok\":false,\"error\":\"no running game (PPSA/CUSA) found\"}\n";
+                    send_all(sock, err, strlen(err));
+                } else {
+                    typedef struct {
+                        uint64_t addr;
+                        uint32_t size;
+                        uint32_t count;
+                    } gxt2_hit_t;
+                    typedef struct {
+                        uint64_t addr;
+                        char snippet[48];
+                    } text_hit_t;
+                    typedef struct {
+                        uint64_t addr;
+                        uint64_t size;
+                        int kve_type;
+                    } seg_stat_t;
+                    const size_t SCAN_CHUNK = 256U * 1024U;
+                    const uint64_t MAX_SCAN_BYTES = 4096ULL * 1024ULL * 1024ULL;
+                    const uint64_t MAX_SEG_BYTES = 4096ULL * 1024ULL * 1024ULL;
+                    uint8_t *scan_buf = (uint8_t *)malloc(SCAN_CHUNK);
+                    gxt2_hit_t *hits = (gxt2_hit_t *)calloc(5, sizeof(gxt2_hit_t));
+                    text_hit_t *text_hits = (text_hit_t *)calloc(3, sizeof(text_hit_t));
+                    seg_stat_t *top_segs = (seg_stat_t *)calloc(5, sizeof(seg_stat_t));
+                    char *samples = (char *)calloc(5, 192);
+                    int n_hits = 0;
+                    int n_text_hits = 0;
+                    int total_tables = 0;
+                    int rw_segs_scanned = 0;
+                    uint64_t bytes_scanned = 0;
+                    int n_samples = 0;
+
+                    int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, game_pid};
+                    size_t vmsz = 0;
+                    if (scan_buf && hits && text_hits && top_segs && samples &&
+                        sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) == 0 && vmsz > 0) {
+                        void *vmbuf = malloc(vmsz);
+                        if (vmbuf) {
+                            if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
+                                /* Pass 1: record top 5 largest RW (non-EXEC) segments across all kve_type */
+                                for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz;) {
+                                    struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+                                    if (kve->kve_structsize <= 0) break;
+                                    vp += kve->kve_structsize;
+                                    int prot = kve->kve_protection;
+                                    if ((prot & (KVME_PROT_READ | KVME_PROT_WRITE)) != (KVME_PROT_READ | KVME_PROT_WRITE))
+                                        continue;
+                                    if (prot & KVME_PROT_EXEC)
+                                        continue;
+                                    if (kve->kve_end <= kve->kve_start)
+                                        continue;
+                                    uint64_t seg_sz = kve->kve_end - kve->kve_start;
+                                    if (seg_sz > top_segs[4].size) {
+                                        top_segs[4].addr = kve->kve_start;
+                                        top_segs[4].size = seg_sz;
+                                        top_segs[4].kve_type = kve->kve_type;
+                                        for (int j = 4; j > 0 && top_segs[j].size > top_segs[j - 1].size; j--) {
+                                            seg_stat_t sw = top_segs[j - 1];
+                                            top_segs[j - 1] = top_segs[j];
+                                            top_segs[j] = sw;
+                                        }
+                                    }
+                                }
+                                /* Pass 2: scan all RW (non-EXEC) segments up to 4096 MB regardless of kve_type */
+                                for (char *vp = (char *)vmbuf;
+                                     vp < (char *)vmbuf + vmsz && n_hits < 5 && bytes_scanned < MAX_SCAN_BYTES;) {
+                                    struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+                                    if (kve->kve_structsize <= 0) break;
+                                    vp += kve->kve_structsize;
+                                    int prot = kve->kve_protection;
+                                    if ((prot & (KVME_PROT_READ | KVME_PROT_WRITE)) != (KVME_PROT_READ | KVME_PROT_WRITE))
+                                        continue;
+                                    if (prot & KVME_PROT_EXEC)
+                                        continue;
+                                    if (kve->kve_end <= kve->kve_start)
+                                        continue;
+                                    uint64_t seg_sz = kve->kve_end - kve->kve_start;
+                                    if (seg_sz < 16 || seg_sz > MAX_SEG_BYTES)
+                                        continue;
+                                    rw_segs_scanned++;
+                                    for (uint64_t off = 0;
+                                         off < seg_sz && n_hits < 5 && bytes_scanned < MAX_SCAN_BYTES;
+                                         off += SCAN_CHUNK) {
+                                        size_t to_rd = SCAN_CHUNK;
+                                        if (off + to_rd > seg_sz) to_rd = (size_t)(seg_sz - off);
+                                        if (mdbg_copyout(game_pid, (intptr_t)(kve->kve_start + off), scan_buf, to_rd) != 0)
+                                            break;
+                                        bytes_scanned += to_rd;
+                                        if (n_text_hits < 3 && to_rd >= 8) {
+                                            for (size_t tb = 0; tb + 8 <= to_rd && n_text_hits < 3; tb++) {
+                                                uint8_t c0 = scan_buf[tb];
+                                                if ((c0 == 'D' && memcmp(scan_buf + tb, "DEAD EYE", 8) == 0) ||
+                                                    (c0 == 'R' && memcmp(scan_buf + tb, "Red Dead", 8) == 0)) {
+                                                    text_hits[n_text_hits].addr = kve->kve_start + off + tb;
+                                                    size_t s_start = (tb >= 12) ? (tb - 12) : 0;
+                                                    size_t s_len = (s_start + 40 <= to_rd) ? 40 : (to_rd - s_start);
+                                                    for (size_t k = 0; k < s_len; k++) {
+                                                        unsigned char ch = scan_buf[s_start + k];
+                                                        text_hits[n_text_hits].snippet[k] = (ch >= 0x20 && ch <= 0x7e) ? (char)ch : '.';
+                                                    }
+                                                    text_hits[n_text_hits].snippet[s_len] = '\0';
+                                                    n_text_hits++;
+                                                    tb += 7;
+                                                }
+                                            }
+                                        }
+                                        for (size_t b = 0; b + 8 <= to_rd && n_hits < 5; b += 4) {
+                                            uint32_t magic = 0;
+                                            memcpy(&magic, scan_buf + b, 4);
+                                            if (magic != 0x32545847U && magic != 0x47585432U) continue;
+                                            uint32_t cnt = 0;
+                                            memcpy(&cnt, scan_buf + b + 4, 4);
+                                            if (cnt == 0 || cnt >= 500000U) continue;
+
+                                            uint64_t va = kve->kve_start + off + b;
+                                            uint64_t tail_va = va + 8ULL + (uint64_t)cnt * 8ULL;
+                                            uint32_t tail[2] = {0, 0};
+                                            if (mdbg_copyout(game_pid, (intptr_t)tail_va, tail, 8) != 0)
+                                                continue;
+                                            if (tail[0] != magic) continue;
+                                            uint32_t tsz = tail[1];
+                                            if (tsz < 16U + cnt * 8U || tsz > 128U * 1024U * 1024U)
+                                                continue;
+
+                                            total_tables++;
+                                            if (n_hits < 5) {
+                                                hits[n_hits].addr = va;
+                                                hits[n_hits].size = tsz;
+                                                hits[n_hits].count = cnt;
+                                                n_hits++;
+                                            }
+                                            if (total_tables == 1 && n_samples == 0) {
+                                                uint32_t probe_cnt = cnt < 24 ? cnt : 24;
+                                                uint32_t *ents = (uint32_t *)malloc((size_t)probe_cnt * 8);
+                                                char *sbuf = (char *)malloc(192);
+                                                if (ents && sbuf &&
+                                                    mdbg_copyout(game_pid, (intptr_t)(va + 8ULL), ents, (size_t)probe_cnt * 8) == 0) {
+                                                    for (uint32_t ei = 0; ei < probe_cnt && n_samples < 5; ei++) {
+                                                        uint32_t soff = ents[ei * 2 + 1];
+                                                        if (soff >= tsz || soff < 16U + cnt * 8U) continue;
+                                                        memset(sbuf, 0, 192);
+                                                        size_t rd = (tsz - soff < 191) ? (size_t)(tsz - soff) : 191;
+                                                        if (mdbg_copyout(game_pid, (intptr_t)(va + soff), sbuf, rd) != 0)
+                                                            continue;
+                                                        sbuf[191] = '\0';
+                                                        size_t slen = strlen(sbuf);
+                                                        if (slen < 3) continue;
+                                                        int ok_ascii = 1;
+                                                        for (size_t si = 0; si < slen; si++) {
+                                                            unsigned char ch = (unsigned char)sbuf[si];
+                                                            if (ch < 0x20 || ch > 0x7e) {
+                                                                if (ch != '\n' && ch != '\r' && ch != '\t') {
+                                                                    ok_ascii = 0;
+                                                                    break;
+                                                                }
+                                                            }
+                                                        }
+                                                        if (ok_ascii) {
+                                                            snprintf(samples + n_samples * 192, 192, "%s", sbuf);
+                                                            n_samples++;
+                                                        }
+                                                    }
+                                                }
+                                                free(sbuf);
+                                                free(ents);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            free(vmbuf);
+                        }
+                    }
+
+                    StrBuf sb = {0};
+                    char tmp[384];
+                    snprintf(tmp, sizeof(tmp),
+                             "{\"ok\":true,\"pid\":%d,\"title_id\":\"%s\",\"rw_segs_scanned\":%d,"
+                             "\"bytes_scanned\":%llu,\"gxt2_tables_found\":%d,\"tables\":[",
+                             (int)game_pid, game_tid, rw_segs_scanned,
+                             (unsigned long long)bytes_scanned, total_tables);
+                    sb_append(&sb, tmp);
+                    for (int hi = 0; hi < n_hits; hi++) {
+                        if (hi > 0) sb_append(&sb, ",");
+                        snprintf(tmp, sizeof(tmp),
+                                 "{\"addr\":\"0x%llx\",\"size\":%u,\"entries\":%u}",
+                                 (unsigned long long)hits[hi].addr, hits[hi].size, hits[hi].count);
+                        sb_append(&sb, tmp);
+                    }
+                    sb_append(&sb, "],\"sample_strings\":[");
+                    for (int si = 0; si < n_samples; si++) {
+                        if (si > 0) sb_append(&sb, ",");
+                        sb_append_json_escaped(&sb, samples + si * 192);
+                    }
+                    sb_append(&sb, "],\"text_hits\":[");
+                    for (int ti = 0; ti < n_text_hits; ti++) {
+                        if (ti > 0) sb_append(&sb, ",");
+                        snprintf(tmp, sizeof(tmp), "{\"addr\":\"0x%llx\",\"snippet\":",
+                                 (unsigned long long)text_hits[ti].addr);
+                        sb_append(&sb, tmp);
+                        sb_append_json_escaped(&sb, text_hits[ti].snippet);
+                        sb_append(&sb, "}");
+                    }
+                    sb_append(&sb, "],\"top_rw_segs\":[");
+                    for (int si = 0; si < 5 && top_segs && top_segs[si].size > 0; si++) {
+                        if (si > 0) sb_append(&sb, ",");
+                        snprintf(tmp, sizeof(tmp),
+                                 "{\"addr\":\"0x%llx\",\"size\":%llu,\"kve_type\":%d}",
+                                 (unsigned long long)top_segs[si].addr,
+                                 (unsigned long long)top_segs[si].size,
+                                 top_segs[si].kve_type);
+                        sb_append(&sb, tmp);
+                    }
+                    sb_append(&sb, "]}");
+                    free(top_segs);
+                    free(text_hits);
+                    free(samples);
+                    free(hits);
+                    free(scan_buf);
+                    char hdr[128];
+                    snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"bin_len\":%zu}\n", sb.len);
+                    send_all(sock, hdr, strlen(hdr));
+                    if (sb.len > 0) send_all(sock, sb.data, sb.len);
+                    free(sb.data);
+                }
             } else if (strcmp(cmd, "AFR_HOOK") == 0) {
                 char req_tid[64] = "", found_tid[16] = "";
                 json_get_str(line, "title_id", req_tid, sizeof(req_tid));

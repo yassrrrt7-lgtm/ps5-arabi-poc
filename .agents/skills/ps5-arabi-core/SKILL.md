@@ -49,3 +49,7 @@ description: Compact core reference for PS5/PS4 FUSE paths, ps5_cli.py commands,
 | **FromSoftware** | `.fmg`, `.dcx` (`DFLT`/`ZSTD`) | `studio/engines/fromsoft_tool.py` |
 | **Godot** | `.pck` (`GDPC` v1/v2) | `studio/engines/godot_pck_tool.py` |
 | **Archives & Compression** | `.zst`, `.lz4`, `.7z`/`.zip` | `zstd`, `lz4`, `7z` (`p7zip-full`) |
+
+## 7. Default Font & Font Factory
+- **الخط الافتراضي المعتمد:** `assets/fonts/ArabiUniversal-GameMaster.ttf` (TrueType `glyf`, تغطية 100% ASCII + Arabic Core + Presentation Forms-B `U+FE70..U+FEFC` + حماية BiDi Zero-Width).
+- **مصنع الخطوط:** `python3 studio/arabi_font_factory.py --verify | --export {ttf|ufont|atlas}`.
