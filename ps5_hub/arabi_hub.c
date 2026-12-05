@@ -746,16 +746,18 @@ static int afr_install_hooks(
     int patched = afr_scan_and_patch_got(pid, stub_page, orig_funcs, low_addr_only, 0);
 
     pthread_mutex_lock(&g_afr_lock);
-    g_afr_hooked_pid = pid;
-    snprintf(g_afr_hooked_tid, sizeof(g_afr_hooked_tid), "%s", tid);
+    g_afr_hooked_pid = (patched > 0 || !low_addr_only) ? pid : -1;
+    snprintf(g_afr_hooked_tid, sizeof(g_afr_hooked_tid), "%s", (patched > 0 || !low_addr_only) ? tid : "");
     g_afr_hooks_installed = patched;
     g_afr_stub_page = stub_page;
     g_afr_last_error[0] = '\0';
     pthread_mutex_unlock(&g_afr_lock);
 
-    char tmsg[256];
-    snprintf(tmsg, sizeof(tmsg), "Arabi AFR v1.0: %s (%d hooks)", tid, patched);
-    afr_toast(tmsg);
+    if (patched > 0) {
+        char tmsg[256];
+        snprintf(tmsg, sizeof(tmsg), "Arabi AFR v1.0: %s (%d hooks)", tid, patched);
+        afr_toast(tmsg);
+    }
     return patched;
 }
 
@@ -774,6 +776,9 @@ static void afr_reset_state(void) {
 static void *afr_watcher_thread(void *arg) {
     (void)arg;
     pid_t last_hooked_pid = -1;
+    pid_t retry_pid = -1;
+    int retry_exhausted = 0;
+    struct timespec retry_start_ts = {0, 0};
     uint64_t cached_orig_funcs[AFR_NUM_FUNCS] = {0};
     uint64_t cached_stub_page = 0;
     int stage = 0; /* 0=idle, 1=stage1_done (wait 350ms), 2=350ms_done (wait 1500ms), 3=all_done */
@@ -784,6 +789,8 @@ static void *afr_watcher_thread(void *arg) {
             if (kill(last_hooked_pid, 0) != 0) {
                 afr_reset_state();
                 last_hooked_pid = -1;
+                retry_pid = -1;
+                retry_exhausted = 0;
                 cached_stub_page = 0;
                 stage = 0;
                 memset(cached_orig_funcs, 0, sizeof(cached_orig_funcs));
@@ -819,6 +826,14 @@ static void *afr_watcher_thread(void *arg) {
             }
         }
 
+        if (retry_pid > 0 && kill(retry_pid, 0) != 0) {
+            afr_reset_state();
+            retry_pid = -1;
+            retry_exhausted = 0;
+            cached_stub_page = 0;
+            memset(cached_orig_funcs, 0, sizeof(cached_orig_funcs));
+        }
+
         if (!afr_any_files_exist()) {
             usleep(100000);
             continue;
@@ -830,29 +845,73 @@ static void *afr_watcher_thread(void *arg) {
         const char *use_tid = cur_tid[0] ? cur_tid : found_tid;
 
         if (pid > 0 && use_tid[0]) {
-            char afr_dir[MAX_PATH_LEN];
-            snprintf(afr_dir, sizeof(afr_dir), "/data/arabi_afr/%s", use_tid);
-            AfrPair tmp_pairs[1];
-            int has_files = 0;
-            afr_collect_pairs(afr_dir, "", tmp_pairs, &has_files, 1);
-            if (has_files > 0) {
-                char err[128] = "";
-                /* Stage 1 (< 5ms): immediately hook low-address eboot.bin segments */
-                int n = afr_install_hooks(pid, use_tid, 1, cached_orig_funcs, err, sizeof(err));
-                if (n >= 0) {
+            if (pid != retry_pid) {
+                retry_pid = pid;
+                retry_exhausted = 0;
+                cached_stub_page = 0;
+                memset(cached_orig_funcs, 0, sizeof(cached_orig_funcs));
+                clock_gettime(CLOCK_MONOTONIC, &retry_start_ts);
+            }
+            if (!retry_exhausted) {
+                struct timespec now;
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                long retry_ms = (now.tv_sec - retry_start_ts.tv_sec) * 1000L + (now.tv_nsec - retry_start_ts.tv_nsec) / 1000000L;
+                if (retry_ms >= 5000L) {
+                    retry_exhausted = 1;
                     last_hooked_pid = pid;
-                    pthread_mutex_lock(&g_afr_lock);
-                    cached_stub_page = g_afr_stub_page;
-                    pthread_mutex_unlock(&g_afr_lock);
-                    clock_gettime(CLOCK_MONOTONIC, &hook_ts);
-                    stage = 1;
-                } else {
-                    pthread_mutex_lock(&g_afr_lock);
-                    snprintf(g_afr_last_error, sizeof(g_afr_last_error), "%s", err);
-                    pthread_mutex_unlock(&g_afr_lock);
-                    last_hooked_pid = pid;
-                    cached_stub_page = 0;
                     stage = 3;
+                    usleep(100000);
+                    continue;
+                }
+
+                char afr_dir[MAX_PATH_LEN];
+                snprintf(afr_dir, sizeof(afr_dir), "/data/arabi_afr/%s", use_tid);
+                AfrPair tmp_pairs[1];
+                int has_files = 0;
+                afr_collect_pairs(afr_dir, "", tmp_pairs, &has_files, 1);
+                if (has_files > 0) {
+                    if (cached_stub_page == 0) {
+                        char err[128] = "";
+                        /* Stage 1 (< 5ms): try hooking low-address eboot.bin segments */
+                        int n = afr_install_hooks(pid, use_tid, 1, cached_orig_funcs, err, sizeof(err));
+                        if (n > 0) {
+                            last_hooked_pid = pid;
+                            pthread_mutex_lock(&g_afr_lock);
+                            cached_stub_page = g_afr_stub_page;
+                            pthread_mutex_unlock(&g_afr_lock);
+                            clock_gettime(CLOCK_MONOTONIC, &hook_ts);
+                            stage = 1;
+                        } else if (n == 0) {
+                            /* libkernel resolved & stub page placed, but 0 low-addr GOT slots yet -> retry in 5ms */
+                            pthread_mutex_lock(&g_afr_lock);
+                            cached_stub_page = g_afr_stub_page;
+                            snprintf(g_afr_last_error, sizeof(g_afr_last_error), "waiting for eboot.bin GOT slots (0 hooks)");
+                            pthread_mutex_unlock(&g_afr_lock);
+                        } else {
+                            /* libkernel not loaded yet -> keep last_hooked_pid = -1 and retry every 5ms (up to 5s) */
+                            pthread_mutex_lock(&g_afr_lock);
+                            snprintf(g_afr_last_error, sizeof(g_afr_last_error), "%s", err);
+                            pthread_mutex_unlock(&g_afr_lock);
+                        }
+                    } else {
+                        /* Stub page already placed; scan low-addr GOT slots again */
+                        int n = afr_scan_and_patch_got(pid, cached_stub_page, cached_orig_funcs, 1, 0);
+                        if (n > 0) {
+                            pthread_mutex_lock(&g_afr_lock);
+                            g_afr_hooked_pid = pid;
+                            snprintf(g_afr_hooked_tid, sizeof(g_afr_hooked_tid), "%s", use_tid);
+                            g_afr_hooks_installed = n;
+                            g_afr_stub_page = cached_stub_page;
+                            g_afr_last_error[0] = '\0';
+                            pthread_mutex_unlock(&g_afr_lock);
+                            char tmsg[256];
+                            snprintf(tmsg, sizeof(tmsg), "Arabi AFR v1.0: %s (%d hooks)", use_tid, n);
+                            afr_toast(tmsg);
+                            last_hooked_pid = pid;
+                            clock_gettime(CLOCK_MONOTONIC, &hook_ts);
+                            stage = 1;
+                        }
+                    }
                 }
             }
         }
