@@ -38,3 +38,14 @@ description: Compact core reference for PS5/PS4 FUSE paths, ps5_cli.py commands,
 - `target="backport"` (لألعاب المجلدات فقط): `/data/homebrew/backports/<TITLE_ID>/` عبر `ShadowMountPlus 1.7`.
 - `target="kraken"` (عند الحاجة لحقن Kraken Mount `ampr_installed`): `/data/krakenmount/caches/<TITLE_ID>/`.
 - `target="overlay"` (تجريبي): `/data/arabi_overlay/<TITLE_ID>/`.
+
+## 6. Universal Multi-Engine Pack (`studio/engines/` + CLI Tools)
+| Engine | Formats | CLI / Python Tool |
+|---|---|---|
+| **Unity** | `.assets`, `.bundle`, `catalog.json` | `UnityPy` (`.venv`) + `arabi_hub_engine/hub_pipeline.py` |
+| **Unreal Engine 4/5** | `.pak`, `.utoc`/`.ucas`, `.locres` | `repak` (0.2.3), `retoc` (0.1.5), `studio/engines/locres_tool.py` |
+| **Rockstar RAGE** | `RPF7`/`RPF8`, `.yldb`/`.gxt2` | `rage` (v0.29.0), `openrage-cli` (v0.2.0) |
+| **Capcom RE Engine** | `.msg.*` (`GMSG`) | `studio/engines/re_msg_tool.py` |
+| **FromSoftware** | `.fmg`, `.dcx` (`DFLT`/`ZSTD`) | `studio/engines/fromsoft_tool.py` |
+| **Godot** | `.pck` (`GDPC` v1/v2) | `studio/engines/godot_pck_tool.py` |
+| **Archives & Compression** | `.zst`, `.lz4`, `.7z`/`.zip` | `zstd`, `lz4`, `7z` (`p7zip-full`) |
