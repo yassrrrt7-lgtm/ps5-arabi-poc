@@ -314,29 +314,38 @@ static uint64_t afr_find_zero_cave_sized(pid_t pid, uint8_t *scan_buf, size_t re
     }
     uint64_t found_addr = 0;
     if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
-        for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz && !found_addr;) {
-            struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
-            if (kve->kve_structsize <= 0) break;
-            vp += kve->kve_structsize;
-            int prot = kve->kve_protection;
-            /* Check ONLY the very end of eboot.bin read-only segment (< 4GB, PROT_READ only, no W/X) */
-            if (kve->kve_end > 0x100000000ULL) continue;
-            if (!((prot & KVME_PROT_READ) && !(prot & KVME_PROT_WRITE) && !(prot & KVME_PROT_EXEC))) continue;
-            uint64_t seg_sz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
-            if (seg_sz < req_size || seg_sz > 16ULL * 1024 * 1024) continue;
+        /* Pass 0: .text (R|X, no W) tail padding (0x00 or 0xCC) in eboot.bin (< 4GB)
+         * Pass 1: .rodata (R only, no W/X) tail padding (0x00) in eboot.bin (< 4GB) */
+        for (int pass = 0; pass < 2 && !found_addr; pass++) {
+            for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz && !found_addr;) {
+                struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+                if (kve->kve_structsize <= 0) break;
+                vp += kve->kve_structsize;
+                int prot = kve->kve_protection;
+                if (kve->kve_end > 0x100000000ULL) continue;
+                if (pass == 0) {
+                    if (!((prot & KVME_PROT_READ) && (prot & KVME_PROT_EXEC) && !(prot & KVME_PROT_WRITE))) continue;
+                } else {
+                    if (!((prot & KVME_PROT_READ) && !(prot & KVME_PROT_WRITE) && !(prot & KVME_PROT_EXEC))) continue;
+                }
+                uint64_t seg_sz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
+                if (seg_sz < req_size || seg_sz > 64ULL * 1024 * 1024) continue;
 
-            uint64_t cand = kve->kve_end - req_size;
-            if ((cand & 0xFFFULL) != 0) continue;
-            if (mdbg_copyout(pid, (intptr_t)cand, scan_buf, req_size) != 0) continue;
+                uint64_t cand = kve->kve_end - req_size;
+                if ((cand & 0x3FFULL) != 0) continue;
+                if (mdbg_copyout(pid, (intptr_t)cand, scan_buf, req_size) != 0) continue;
 
-            int all_zero = 1;
-            for (size_t z = 0; z < req_size; z++) {
-                if (scan_buf[z] != 0x00) { all_zero = 0; break; }
-            }
-            if (all_zero) {
-                if (afr_make_rwx(pid, cand, req_size, err_out, err_sz) == 0) {
-                    found_addr = cand;
-                    break;
+                uint8_t pad_byte = scan_buf[0];
+                if (pad_byte != 0x00 && !(pass == 0 && pad_byte == 0xCC)) continue;
+                int all_pad = 1;
+                for (size_t z = 1; z < req_size; z++) {
+                    if (scan_buf[z] != pad_byte) { all_pad = 0; break; }
+                }
+                if (all_pad) {
+                    if (afr_make_rwx(pid, cand, req_size, err_out, err_sz) == 0) {
+                        found_addr = cand;
+                        break;
+                    }
                 }
             }
         }
@@ -346,8 +355,8 @@ static uint64_t afr_find_zero_cave_sized(pid_t pid, uint8_t *scan_buf, size_t re
 }
 
 static uint64_t afr_find_zero_cave_and_rwx(pid_t pid, uint8_t *scan_buf, size_t *cave_size_out, char *err_out, size_t err_sz) {
-    const size_t sizes[3] = {AFR_STUB_SIZE_16K, AFR_STUB_SIZE_8K, AFR_STUB_SIZE_4K};
-    for (int s = 0; s < 3; s++) {
+    const size_t sizes[4] = {AFR_STUB_SIZE_16K, AFR_STUB_SIZE_8K, AFR_STUB_SIZE_4K, 2560};
+    for (int s = 0; s < 4; s++) {
         uint64_t addr = afr_find_zero_cave_sized(pid, scan_buf, sizes[s], err_out, err_sz);
         if (addr) {
             *cave_size_out = sizes[s];
