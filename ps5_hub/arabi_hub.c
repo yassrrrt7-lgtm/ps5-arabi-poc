@@ -242,6 +242,31 @@ static pid_t afr_find_game_pid(const char *req_tid, char *tid_out, size_t tid_sz
     return game_pid;
 }
 
+static pid_t vision_find_pid_by_comm(const char *target_comm) {
+    pid_t found = -1;
+    int mib_p[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC, 0};
+    size_t pbuf_sz = 0;
+    if (sysctl(mib_p, 4, NULL, &pbuf_sz, NULL, 0) == 0 && pbuf_sz > 0) {
+        void *pbuf = malloc(pbuf_sz);
+        if (pbuf) {
+            if (sysctl(mib_p, 4, pbuf, &pbuf_sz, NULL, 0) == 0) {
+                for (char *ptr = (char *)pbuf; ptr < (char *)pbuf + pbuf_sz;) {
+                    struct kinfo_proc *ki = (struct kinfo_proc *)ptr;
+                    if (ki->ki_structsize <= 0) break;
+                    ptr += ki->ki_structsize;
+                    if (ki->ki_pid <= 1) continue;
+                    if (strcmp(ki->ki_comm, target_comm) == 0 || strstr(ki->ki_comm, target_comm) != NULL) {
+                        found = ki->ki_pid;
+                        break;
+                    }
+                }
+            }
+            free(pbuf);
+        }
+    }
+    return found;
+}
+
 static int afr_make_rwx(pid_t pid, uint64_t addr, size_t len, char *err_out, size_t err_sz) {
     uint64_t page_base = addr & ~0x3FFFULL;
     uint64_t page_end = (addr + len + 0x3FFFULL) & ~0x3FFFULL;
@@ -2220,6 +2245,155 @@ static void *bridge_thread_fn(void *arg) {
                     if (sb.len > 0) send_all(sock, sb.data, sb.len);
                     free(sb.data);
                 }
+            } else if (strcmp(cmd, "VISION_PROBE") == 0) {
+                char req_tid[64] = "";
+                json_get_str(line, "title_id", req_tid, sizeof(req_tid));
+
+                char game_tid[16] = "";
+                pid_t game_pid = afr_find_game_pid(req_tid, game_tid, sizeof(game_tid));
+
+                int game_videoout_loaded = 0;
+                const char *game_vo_name = "";
+                uint64_t addr_reg_buf = 0, addr_reg_buf2 = 0, addr_submit_flip = 0;
+                int segs_scanned = 0;
+                int reg_buf_hits = 0, reg_buf2_hits = 0, submit_flip_hits = 0;
+
+                typedef struct {
+                    uint64_t addr;
+                    const char *sym;
+                    int prot;
+                } vprobe_hit_t;
+                vprobe_hit_t *vhits = (vprobe_hit_t *)calloc(12, sizeof(vprobe_hit_t));
+                int n_vhits = 0;
+
+                if (game_pid > 0) {
+                    uint32_t hv = 0;
+                    const char *vo_cands[3] = {"libSceVideoOut.sprx", "libSceVideoOut.prx", "libSceVideoOut"};
+                    for (int vi = 0; vi < 3; vi++) {
+                        if (kernel_dynlib_handle(game_pid, vo_cands[vi], &hv) == 0 && hv != 0) {
+                            game_videoout_loaded = 1;
+                            game_vo_name = vo_cands[vi];
+                            break;
+                        }
+                    }
+                    if (hv != 0) {
+                        intptr_t p1 = kernel_dynlib_dlsym(game_pid, hv, "sceVideoOutRegisterBuffers");
+                        intptr_t p2 = kernel_dynlib_dlsym(game_pid, hv, "sceVideoOutRegisterBuffers2");
+                        intptr_t p3 = kernel_dynlib_dlsym(game_pid, hv, "sceVideoOutSubmitFlip");
+                        if (p1 > 0) addr_reg_buf = (uint64_t)p1;
+                        if (p2 > 0) addr_reg_buf2 = (uint64_t)p2;
+                        if (p3 > 0) addr_submit_flip = (uint64_t)p3;
+                    }
+                    if ((addr_reg_buf || addr_reg_buf2 || addr_submit_flip) && vhits) {
+                        int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, game_pid};
+                        size_t vmsz = 0;
+                        if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) == 0 && vmsz > 0) {
+                            void *vmbuf = malloc(vmsz);
+                            if (vmbuf) {
+                                if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
+                                    for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz;) {
+                                        struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+                                        if (kve->kve_structsize <= 0) break;
+                                        vp += kve->kve_structsize;
+                                        int prot = kve->kve_protection;
+                                        if (!((prot & KVME_PROT_READ) && !(prot & KVME_PROT_EXEC)))
+                                            continue;
+                                        uint64_t seg_sz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
+                                        if (seg_sz == 0 || seg_sz > 16ULL * 1024 * 1024)
+                                            continue;
+                                        segs_scanned++;
+                                        for (uint64_t off = 0; off < seg_sz; off += CHUNK_BUF_SIZE) {
+                                            size_t to_rd = CHUNK_BUF_SIZE;
+                                            if (off + to_rd > seg_sz) to_rd = (size_t)(seg_sz - off);
+                                            if (mdbg_copyout(game_pid, (intptr_t)(kve->kve_start + off), io_buf, to_rd) != 0)
+                                                break;
+                                            for (size_t b = 0; b + 8 <= to_rd; b += 8) {
+                                                uint64_t val = 0;
+                                                memcpy(&val, io_buf + b, 8);
+                                                const char *msym = NULL;
+                                                if (addr_reg_buf && val == addr_reg_buf) {
+                                                    msym = "sceVideoOutRegisterBuffers";
+                                                    reg_buf_hits++;
+                                                } else if (addr_reg_buf2 && val == addr_reg_buf2) {
+                                                    msym = "sceVideoOutRegisterBuffers2";
+                                                    reg_buf2_hits++;
+                                                } else if (addr_submit_flip && val == addr_submit_flip) {
+                                                    msym = "sceVideoOutSubmitFlip";
+                                                    submit_flip_hits++;
+                                                }
+                                                if (msym && n_vhits < 12) {
+                                                    vhits[n_vhits].addr = kve->kve_start + off + b;
+                                                    vhits[n_vhits].sym = msym;
+                                                    vhits[n_vhits].prot = prot;
+                                                    n_vhits++;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                free(vmbuf);
+                            }
+                        }
+                    }
+                }
+
+                pid_t shellui_pid = vision_find_pid_by_comm("SceShellUI");
+                int shellui_vo_loaded = 0, shellui_gl_loaded = 0;
+                uint64_t shellui_flip_addr = 0, shellui_egl_swap_addr = 0;
+                if (shellui_pid > 0) {
+                    uint32_t h_svo = 0, h_sgl = 0;
+                    if (kernel_dynlib_handle(shellui_pid, "libSceVideoOut.sprx", &h_svo) == 0 && h_svo != 0) {
+                        shellui_vo_loaded = 1;
+                        intptr_t pf = kernel_dynlib_dlsym(shellui_pid, h_svo, "sceVideoOutSubmitFlip");
+                        if (pf > 0) shellui_flip_addr = (uint64_t)pf;
+                    }
+                    if (kernel_dynlib_handle(shellui_pid, "libSceGLSlimVSH.sprx", &h_sgl) == 0 && h_sgl != 0) {
+                        shellui_gl_loaded = 1;
+                        intptr_t pe = kernel_dynlib_dlsym(shellui_pid, h_sgl, "eglSwapBuffers");
+                        if (pe > 0) shellui_egl_swap_addr = (uint64_t)pe;
+                    }
+                }
+
+                StrBuf sb = {0};
+                char tmp[640];
+                snprintf(tmp, sizeof(tmp),
+                         "{\"ok\":true,\"game\":{\"pid\":%d,\"title_id\":\"%s\","
+                         "\"videoout_loaded\":%s,\"videoout_lib\":\"%s\","
+                         "\"sceVideoOutRegisterBuffers\":\"0x%llx\","
+                         "\"sceVideoOutRegisterBuffers2\":\"0x%llx\","
+                         "\"sceVideoOutSubmitFlip\":\"0x%llx\","
+                         "\"segs_scanned\":%d,"
+                         "\"got_matches\":{\"sceVideoOutRegisterBuffers\":%d,\"sceVideoOutRegisterBuffers2\":%d,\"sceVideoOutSubmitFlip\":%d},"
+                         "\"sample_hits\":[",
+                         (int)game_pid, game_tid,
+                         game_videoout_loaded ? "true" : "false", game_vo_name,
+                         (unsigned long long)addr_reg_buf,
+                         (unsigned long long)addr_reg_buf2,
+                         (unsigned long long)addr_submit_flip,
+                         segs_scanned,
+                         reg_buf_hits, reg_buf2_hits, submit_flip_hits);
+                sb_append(&sb, tmp);
+                for (int hi = 0; hi < n_vhits; hi++) {
+                    if (hi > 0) sb_append(&sb, ",");
+                    snprintf(tmp, sizeof(tmp), "{\"addr\":\"0x%llx\",\"sym\":\"%s\",\"prot\":%d}",
+                             (unsigned long long)vhits[hi].addr, vhits[hi].sym, vhits[hi].prot);
+                    sb_append(&sb, tmp);
+                }
+                snprintf(tmp, sizeof(tmp),
+                         "]},\"shellui\":{\"pid\":%d,\"libSceVideoOut_loaded\":%s,\"libSceGLSlimVSH_loaded\":%s,"
+                         "\"sceVideoOutSubmitFlip\":\"0x%llx\",\"eglSwapBuffers\":\"0x%llx\"}}",
+                         (int)shellui_pid,
+                         shellui_vo_loaded ? "true" : "false",
+                         shellui_gl_loaded ? "true" : "false",
+                         (unsigned long long)shellui_flip_addr,
+                         (unsigned long long)shellui_egl_swap_addr);
+                sb_append(&sb, tmp);
+                free(vhits);
+                char hdr[128];
+                snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"bin_len\":%zu}\n", sb.len);
+                send_all(sock, hdr, strlen(hdr));
+                if (sb.len > 0) send_all(sock, sb.data, sb.len);
+                free(sb.data);
             } else if (strcmp(cmd, "AFR_HOOK") == 0) {
                 char req_tid[64] = "", found_tid[16] = "";
                 json_get_str(line, "title_id", req_tid, sizeof(req_tid));

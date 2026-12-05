@@ -693,6 +693,15 @@ class PS5ReverseBridge:
         finally:
             self._streaming_active = False
 
+    def vision_probe(self, title_id: str = "") -> dict:
+        """Read-only VideoOut & SceShellUI probe for ArabiVision Offline."""
+        resp, raw = self._rpc({"cmd": "VISION_PROBE", "title_id": (title_id or "").strip()}, timeout=60.0)
+        if not resp.get("ok"):
+            raise RuntimeError(resp.get("error", "فشل VISION_PROBE"))
+        if raw:
+            return json.loads(raw.decode("utf-8", errors="replace"))
+        return resp
+
     def afr_hook(self, title_id: str = "") -> dict:
         """Install Arabi-AFR Data-Only GOT/PLT hooks on the running PS5 game process."""
         resp, _ = self._rpc({"cmd": "AFR_HOOK", "title_id": (title_id or "").strip()})

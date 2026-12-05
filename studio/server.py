@@ -1225,6 +1225,14 @@ async def api_ps5_ram_scan_gxt2(title_id: str = ""):
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@app.get("/api/ps5/vision_probe")
+async def api_ps5_vision_probe(title_id: str = ""):
+    try:
+        return await asyncio.to_thread(bridge.vision_probe, title_id)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.post("/api/ps5/afr_hook")
 async def api_ps5_afr_hook(body: dict = None):
     try:
