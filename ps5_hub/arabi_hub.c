@@ -319,7 +319,8 @@ static uint64_t afr_find_zero_cave_sized(pid_t pid, uint8_t *scan_buf, size_t re
             if (kve->kve_structsize <= 0) break;
             vp += kve->kve_structsize;
             int prot = kve->kve_protection;
-            /* Check ONLY the very end of read-only (PROT_READ only, no W/X) segment (pure page-alignment zero padding) */
+            /* Check ONLY the very end of eboot.bin read-only segment (< 4GB, PROT_READ only, no W/X) */
+            if (kve->kve_end > 0x100000000ULL) continue;
             if (!((prot & KVME_PROT_READ) && !(prot & KVME_PROT_WRITE) && !(prot & KVME_PROT_EXEC))) continue;
             uint64_t seg_sz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
             if (seg_sz < req_size || seg_sz > 16ULL * 1024 * 1024) continue;
