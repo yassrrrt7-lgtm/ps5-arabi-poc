@@ -101,10 +101,14 @@ static int resolve_target_root(const char *target, char *root_out, size_t root_s
     return 0;
 }
 
-/* ==================== Arabi-AFR v0.2 (Data-Only GOT/PLT Hook, No ptrace) ==================== */
-#define AFR_MAX_PAIRS 16
-#define AFR_MAX_HOOKS 64
-#define AFR_STUB_SIZE 4096
+/* ==================== Arabi-AFR v1.0 Ultimate (9-Hook Data-Only GOT/PLT, No ptrace) ==================== */
+#define AFR_MAX_PAIRS_LARGE 32
+#define AFR_MAX_PAIRS_SMALL 16
+#define AFR_MAX_HOOKS 256
+#define AFR_STUB_SIZE_16K 16384
+#define AFR_STUB_SIZE_8K  8192
+#define AFR_STUB_SIZE_4K  4096
+#define AFR_NUM_FUNCS 9
 
 static volatile int g_afr_running = 1;
 static pthread_mutex_t g_afr_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -150,9 +154,9 @@ static void afr_toast(const char *msg) {
 }
 
 static int afr_collect_pairs(const char *base_dir, const char *rel_prefix, AfrPair *pairs, int *count, int max_pairs) {
-    if (*count >= max_pairs) return 0;
+    if (*count >= max_pairs) return *count;
     DIR *d = opendir(base_dir);
-    if (!d) return 0;
+    if (!d) return *count;
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL && *count < max_pairs) {
         if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
@@ -168,7 +172,7 @@ static int afr_collect_pairs(const char *base_dir, const char *rel_prefix, AfrPa
         if (stat(full, &st) != 0) continue;
         if (S_ISREG(st.st_mode)) {
             int idx = *count;
-            snprintf(pairs[idx].orig, sizeof(pairs[idx].orig), "/app0/%s", rel);
+            snprintf(pairs[idx].orig, sizeof(pairs[idx].orig), "%s", rel);
             snprintf(pairs[idx].alt, sizeof(pairs[idx].alt), "%s", full);
             (*count)++;
         } else if (S_ISDIR(st.st_mode)) {
@@ -177,6 +181,25 @@ static int afr_collect_pairs(const char *base_dir, const char *rel_prefix, AfrPa
     }
     closedir(d);
     return *count;
+}
+
+static int afr_any_files_exist(void) {
+    DIR *d = opendir("/data/arabi_afr");
+    if (!d) return 0;
+    struct dirent *ent;
+    int found = 0;
+    while ((ent = readdir(d)) != NULL && !found) {
+        if (ent->d_name[0] == '.') continue;
+        if (strncmp(ent->d_name, "PPSA", 4) != 0 && strncmp(ent->d_name, "CUSA", 4) != 0) continue;
+        char sub[MAX_PATH_LEN];
+        snprintf(sub, sizeof(sub), "/data/arabi_afr/%s", ent->d_name);
+        AfrPair tmp[1];
+        int cnt = 0;
+        afr_collect_pairs(sub, "", tmp, &cnt, 1);
+        if (cnt > 0) found = 1;
+    }
+    closedir(d);
+    return found;
 }
 
 static pid_t afr_find_game_pid(const char *req_tid, char *tid_out, size_t tid_sz) {
@@ -231,7 +254,7 @@ static int afr_make_rwx(pid_t pid, uint64_t addr, size_t len, char *err_out, siz
     return -1;
 }
 
-static uint64_t afr_find_zero_cave_and_rwx(pid_t pid, uint8_t *scan_buf, char *err_out, size_t err_sz) {
+static uint64_t afr_find_zero_cave_sized(pid_t pid, uint8_t *scan_buf, size_t req_size, char *err_out, size_t err_sz) {
     int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
     size_t vmsz = 0;
     if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) != 0 || vmsz == 0) {
@@ -250,25 +273,31 @@ static uint64_t afr_find_zero_cave_and_rwx(pid_t pid, uint8_t *scan_buf, char *e
             if (kve->kve_structsize <= 0) break;
             vp += kve->kve_structsize;
             int prot = kve->kve_protection;
-            /* Scan tail (last 16 KB) of PROT_READ non-exec segments (RELRO / RODATA) */
+            /* Scan tail (last 32 KB) of PROT_READ non-exec segments (RELRO / RODATA) */
             if (!((prot & KVME_PROT_READ) && !(prot & KVME_PROT_EXEC))) continue;
             uint64_t seg_sz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
-            if (seg_sz < AFR_STUB_SIZE || seg_sz > 16ULL * 1024 * 1024) continue;
+            if (seg_sz < req_size || seg_sz > 16ULL * 1024 * 1024) continue;
 
-            size_t tail_sz = (seg_sz > 16384) ? 16384 : (size_t)seg_sz;
+            size_t tail_sz = (seg_sz > 32768) ? 32768 : (size_t)seg_sz;
             uint64_t tail_va = kve->kve_end - tail_sz;
             if (mdbg_copyout(pid, (intptr_t)tail_va, scan_buf, tail_sz) != 0) continue;
 
-            /* Search backwards for AFR_STUB_SIZE (4096) contiguous 0x00 bytes, 16-byte aligned */
             size_t zeros = 0;
             for (size_t i = tail_sz; i > 0; i--) {
                 if (scan_buf[i - 1] == 0x00) {
                     zeros++;
-                    if (zeros >= AFR_STUB_SIZE && (((tail_va + i - 1) & 0xFULL) == 0)) {
-                        uint64_t cand = tail_va + i - 1;
-                        if (afr_make_rwx(pid, cand, AFR_STUB_SIZE, err_out, err_sz) == 0) {
-                            found_addr = cand;
-                            break;
+                    if (zeros >= req_size && (((tail_va + i - 1) & 0xFULL) == 0)) {
+                        size_t off = i - 1;
+                        int all_zero = 1;
+                        for (size_t z = 0; z < req_size; z++) {
+                            if (scan_buf[off + z] != 0x00) { all_zero = 0; break; }
+                        }
+                        if (all_zero) {
+                            uint64_t cand = tail_va + off;
+                            if (afr_make_rwx(pid, cand, req_size, err_out, err_sz) == 0) {
+                                found_addr = cand;
+                                break;
+                            }
                         }
                     }
                 } else {
@@ -278,41 +307,56 @@ static uint64_t afr_find_zero_cave_and_rwx(pid_t pid, uint8_t *scan_buf, char *e
         }
     }
     free(vmbuf);
-    if (!found_addr && !err_out[0]) {
-        snprintf(err_out, err_sz, "no 4096-byte zero cave found in RO/RW segments");
-    }
     return found_addr;
 }
 
+static uint64_t afr_find_zero_cave_and_rwx(pid_t pid, uint8_t *scan_buf, size_t *cave_size_out, char *err_out, size_t err_sz) {
+    const size_t sizes[3] = {AFR_STUB_SIZE_16K, AFR_STUB_SIZE_8K, AFR_STUB_SIZE_4K};
+    for (int s = 0; s < 3; s++) {
+        uint64_t addr = afr_find_zero_cave_sized(pid, scan_buf, sizes[s], err_out, err_sz);
+        if (addr) {
+            *cave_size_out = sizes[s];
+            err_out[0] = '\0';
+            return addr;
+        }
+    }
+    if (!err_out[0]) {
+        snprintf(err_out, err_sz, "no 16K/8K/4K zero cave found in RO/RW segments");
+    }
+    return 0;
+}
+
+static void afr_emit_rel32_patch(uint8_t *page, size_t disp_off, size_t target_off) {
+    int32_t disp = (int32_t)((int64_t)target_off - (int64_t)(disp_off + 4));
+    memcpy(page + disp_off, &disp, 4);
+}
+
 static void afr_build_stub_page(
-    uint8_t *page, uint64_t remote_base,
-    uint64_t orig_open, uint64_t orig_sce_open, uint64_t orig_fopen,
+    uint8_t *page, size_t page_size, uint64_t remote_base,
+    const uint64_t orig_funcs[AFR_NUM_FUNCS],
     const AfrPair *pairs, int num_pairs
 ) {
-    memset(page, 0xCC, AFR_STUB_SIZE);
-    /* Layout inside 4096-byte zero cave:
-     * 0x0000: stub_open (call afr_lookup; jmp [rip+SLOT_OPEN])
-     * 0x0020: stub_sce_open
-     * 0x0040: stub_fopen
-     * 0x0060: afr_lookup
-     * 0x0200: SLOT_OPEN, 0x0208: SLOT_SCE, 0x0210: SLOT_FOPEN, 0x0218: NUM_PAIRS
-     * 0x0240: PAIRS[16] (16 bytes each: orig_ptr, alt_ptr) -> 256 bytes (0x240..0x33F)
-     * 0x0340..0x0FFF: strings pool (3264 bytes)
+    memset(page, 0xCC, page_size);
+    /* Layout inside zero cave (4KB/8KB/16KB):
+     * 0x0000..0x011F: 9 entry stubs (0x20 apart): 0..7=rdi(open,_open,sceKernelOpen,stat,sceKernelStat,lstat,access,fopen), 8=rsi(openat)
+     * 0x0200..0x0247: 9 orig function slots (8 bytes each)
+     * 0x0248..0x024F: NUM_PAIRS (uint64_t)
+     * 0x0260..0x045F: PAIRS[32] (16 bytes each: orig_ptr, alt_ptr)
+     * 0x0460..0x05FF: afr_lookup_rdi, afr_lookup_rsi, afr_match_path
+     * 0x0600..end   : strings pool
      */
-    const size_t OFF_STUB_OPEN = 0x0000;
-    const size_t OFF_STUB_SCE  = 0x0020;
-    const size_t OFF_STUB_FOPN = 0x0040;
-    const size_t OFF_LOOKUP    = 0x0060;
-    const size_t OFF_SLOT_OPEN = 0x0200;
-    const size_t OFF_SLOT_SCE  = 0x0208;
-    const size_t OFF_SLOT_FOPN = 0x0210;
-    const size_t OFF_NUM_PAIRS = 0x0218;
-    const size_t OFF_PAIRS     = 0x0240;
-    const size_t OFF_STRINGS   = 0x0340;
+    const size_t OFF_SLOTS     = 0x0200;
+    const size_t OFF_NUM_PAIRS = 0x0248;
+    const size_t OFF_PAIRS     = 0x0260;
+    const size_t OFF_CODE      = 0x0460;
+    const size_t OFF_STRINGS   = 0x0600;
 
-    memcpy(page + OFF_SLOT_OPEN, &orig_open, 8);
-    memcpy(page + OFF_SLOT_SCE,  &orig_sce_open, 8);
-    memcpy(page + OFF_SLOT_FOPN, &orig_fopen, 8);
+    int max_pairs_cap = (page_size >= AFR_STUB_SIZE_8K) ? AFR_MAX_PAIRS_LARGE : AFR_MAX_PAIRS_SMALL;
+    if (num_pairs > max_pairs_cap) num_pairs = max_pairs_cap;
+
+    for (int i = 0; i < AFR_NUM_FUNCS; i++) {
+        memcpy(page + OFF_SLOTS + i * 8, &orig_funcs[i], 8);
+    }
     uint64_t np64 = (uint64_t)num_pairs;
     memcpy(page + OFF_NUM_PAIRS, &np64, 8);
 
@@ -320,7 +364,7 @@ static void afr_build_stub_page(
     for (int i = 0; i < num_pairs; i++) {
         size_t olen = strlen(pairs[i].orig) + 1;
         size_t alen = strlen(pairs[i].alt) + 1;
-        if (str_cur + olen + alen > AFR_STUB_SIZE) {
+        if (str_cur + olen + alen > page_size) {
             np64 = (uint64_t)i;
             memcpy(page + OFF_NUM_PAIRS, &np64, 8);
             break;
@@ -335,123 +379,204 @@ static void afr_build_stub_page(
         memcpy(page + OFF_PAIRS + i * 16 + 8, &r_alt, 8);
     }
 
-    /* Emit 3 entry stubs: call afr_lookup; jmp qword ptr [rip + slot] */
-    const size_t stub_offs[3] = {OFF_STUB_OPEN, OFF_STUB_SCE, OFF_STUB_FOPN};
-    const size_t slot_offs[3] = {OFF_SLOT_OPEN, OFF_SLOT_SCE, OFF_SLOT_FOPN};
-    for (int i = 0; i < 3; i++) {
-        size_t p = stub_offs[i];
-        int32_t call_disp = (int32_t)((int64_t)OFF_LOOKUP - (int64_t)(p + 5));
-        page[p + 0] = 0xE8;
-        memcpy(page + p + 1, &call_disp, 4);
-        int32_t jmp_disp = (int32_t)((int64_t)slot_offs[i] - (int64_t)(p + 11));
-        page[p + 5] = 0xFF;
-        page[p + 6] = 0x25;
-        memcpy(page + p + 7, &jmp_disp, 4);
-    }
+    size_t c = OFF_CODE;
 
-    /* Emit afr_lookup at OFF_LOOKUP */
-    size_t c = OFF_LOOKUP;
-    /* test rdi, rdi; jz ret_early */
+    /* ---- afr_lookup_rdi ---- */
+    size_t off_lookup_rdi = c;
+    /* test rdi, rdi; jz ret_early_rdi */
     page[c++] = 0x48; page[c++] = 0x85; page[c++] = 0xFF;
-    size_t jz_ret_pos = c;
-    page[c++] = 0x74; page[c++] = 0x00;
-    /* push rax, rcx, rdx, r10, r11 */
-    page[c++] = 0x50; page[c++] = 0x51; page[c++] = 0x52;
-    page[c++] = 0x41; page[c++] = 0x52;
-    page[c++] = 0x41; page[c++] = 0x53;
+    size_t jz_ret_rdi = c; page[c++] = 0x74; page[c++] = 0x00;
+    /* push rax, rbx, rcx, rdx, r8, r10, r11 */
+    page[c++] = 0x50; page[c++] = 0x53; page[c++] = 0x51; page[c++] = 0x52;
+    page[c++] = 0x41; page[c++] = 0x50; page[c++] = 0x41; page[c++] = 0x52; page[c++] = 0x41; page[c++] = 0x53;
+    /* mov rax, rdi */
+    page[c++] = 0x48; page[c++] = 0x89; page[c++] = 0xF8;
+    /* call afr_match_path */
+    page[c++] = 0xE8;
+    size_t call_match_rdi = c; c += 4;
+    /* test rax, rax; jz +3; mov rdi, rax */
+    page[c++] = 0x48; page[c++] = 0x85; page[c++] = 0xC0;
+    page[c++] = 0x74; page[c++] = 0x03;
+    page[c++] = 0x48; page[c++] = 0x89; page[c++] = 0xC7;
+    /* pop r11, r10, r8, rdx, rcx, rbx, rax */
+    page[c++] = 0x41; page[c++] = 0x5B; page[c++] = 0x41; page[c++] = 0x5A; page[c++] = 0x41; page[c++] = 0x58;
+    page[c++] = 0x5A; page[c++] = 0x59; page[c++] = 0x5B; page[c++] = 0x58;
+    size_t ret_early_rdi = c;
+    page[c++] = 0xC3;
+    page[jz_ret_rdi + 1] = (uint8_t)((int8_t)((int64_t)ret_early_rdi - (int64_t)(jz_ret_rdi + 2)));
 
-    /* Byte-by-byte prefix check for "/app0/" */
-    size_t jne_done_pos[6];
-    /* [rdi+0] == '/' */
-    page[c++] = 0x80; page[c++] = 0x3F; page[c++] = '/';
-    jne_done_pos[0] = c; page[c++] = 0x75; page[c++] = 0x00;
-    const char pfx[5] = {'a', 'p', 'p', '0', '/'};
-    for (int k = 0; k < 5; k++) {
-        page[c++] = 0x80; page[c++] = 0x7F; page[c++] = (uint8_t)(k + 1); page[c++] = (uint8_t)pfx[k];
-        jne_done_pos[k + 1] = c; page[c++] = 0x75; page[c++] = 0x00;
+    /* ---- afr_lookup_rsi (for openat) ---- */
+    size_t off_lookup_rsi = c;
+    /* test rsi, rsi; jz ret_early_rsi */
+    page[c++] = 0x48; page[c++] = 0x85; page[c++] = 0xF6;
+    size_t jz_ret_rsi = c; page[c++] = 0x74; page[c++] = 0x00;
+    /* push rax, rbx, rcx, rdx, r8, r10, r11 */
+    page[c++] = 0x50; page[c++] = 0x53; page[c++] = 0x51; page[c++] = 0x52;
+    page[c++] = 0x41; page[c++] = 0x50; page[c++] = 0x41; page[c++] = 0x52; page[c++] = 0x41; page[c++] = 0x53;
+    /* mov rax, rsi */
+    page[c++] = 0x48; page[c++] = 0x89; page[c++] = 0xF0;
+    /* call afr_match_path */
+    page[c++] = 0xE8;
+    size_t call_match_rsi = c; c += 4;
+    /* test rax, rax; jz +3; mov rsi, rax */
+    page[c++] = 0x48; page[c++] = 0x85; page[c++] = 0xC0;
+    page[c++] = 0x74; page[c++] = 0x03;
+    page[c++] = 0x48; page[c++] = 0x89; page[c++] = 0xC6;
+    /* pop r11, r10, r8, rdx, rcx, rbx, rax */
+    page[c++] = 0x41; page[c++] = 0x5B; page[c++] = 0x41; page[c++] = 0x5A; page[c++] = 0x41; page[c++] = 0x58;
+    page[c++] = 0x5A; page[c++] = 0x59; page[c++] = 0x5B; page[c++] = 0x58;
+    size_t ret_early_rsi = c;
+    page[c++] = 0xC3;
+    page[jz_ret_rsi + 1] = (uint8_t)((int8_t)((int64_t)ret_early_rsi - (int64_t)(jz_ret_rsi + 2)));
+
+    /* ---- afr_match_path(rax = non-NULL path) -> rax = alt_ptr or 0 ---- */
+    size_t off_match_path = c;
+    afr_emit_rel32_patch(page, call_match_rdi, off_match_path);
+    afr_emit_rel32_patch(page, call_match_rsi, off_match_path);
+
+    size_t no_match_patches[10];
+    int n_nm = 0;
+
+    /* cmp byte ptr [rax], '/' */
+    page[c++] = 0x80; page[c++] = 0x38; page[c++] = '/';
+    size_t jne_not_slash = c; page[c++] = 0x75; page[c++] = 0x00;
+
+    /* Starts with '/': skip all leading '/' */
+    size_t skip_lead_slash = c;
+    page[c++] = 0x48; page[c++] = 0xFF; page[c++] = 0xC0; /* inc rax */
+    page[c++] = 0x80; page[c++] = 0x38; page[c++] = '/'; /* cmp [rax], '/' */
+    page[c] = 0x74; c++;
+    page[c] = (uint8_t)((int8_t)((int64_t)skip_lead_slash - (int64_t)(c + 1))); c++;
+
+    /* Check "app0/" (case-insensitive) */
+    const char app0_chars[3] = {'a', 'p', 'p'};
+    for (int k = 0; k < 3; k++) {
+        if (k == 0) { page[c++] = 0x8A; page[c++] = 0x18; } /* mov bl, [rax] */
+        else { page[c++] = 0x8A; page[c++] = 0x58; page[c++] = (uint8_t)k; } /* mov bl, [rax+k] */
+        page[c++] = 0x80; page[c++] = 0xCB; page[c++] = 0x20; /* or bl, 0x20 */
+        page[c++] = 0x80; page[c++] = 0xFB; page[c++] = (uint8_t)app0_chars[k]; /* cmp bl, ch */
+        page[c++] = 0x0F; page[c++] = 0x85; no_match_patches[n_nm++] = c; c += 4;
     }
+    page[c++] = 0x80; page[c++] = 0x78; page[c++] = 0x03; page[c++] = '0'; /* cmp [rax+3], '0' */
+    page[c++] = 0x0F; page[c++] = 0x85; no_match_patches[n_nm++] = c; c += 4;
+    page[c++] = 0x80; page[c++] = 0x78; page[c++] = 0x04; page[c++] = '/'; /* cmp [rax+4], '/' */
+    page[c++] = 0x0F; page[c++] = 0x85; no_match_patches[n_nm++] = c; c += 4;
+    page[c++] = 0x48; page[c++] = 0x83; page[c++] = 0xC0; page[c++] = 0x05; /* add rax, 5 */
+
+    /* Skip any repeated '/' after /app0/ */
+    size_t skip_app0_slash = c;
+    page[c++] = 0x80; page[c++] = 0x38; page[c++] = '/';
+    size_t jne_norm_from_slash = c; page[c++] = 0x75; page[c++] = 0x00;
+    page[c++] = 0x48; page[c++] = 0xFF; page[c++] = 0xC0;
+    page[c] = 0xEB; c++;
+    page[c] = (uint8_t)((int8_t)((int64_t)skip_app0_slash - (int64_t)(c + 1))); c++;
+    size_t jmp_norm_done = c; page[c++] = 0xEB; page[c++] = 0x00;
+
+    /* not_slash: strip repeated "./" */
+    size_t not_slash_off = c;
+    page[jne_not_slash + 1] = (uint8_t)((int8_t)((int64_t)not_slash_off - (int64_t)(jne_not_slash + 2)));
+    size_t dot_slash_loop = c;
+    page[c++] = 0x80; page[c++] = 0x38; page[c++] = '.';
+    size_t jne_norm1 = c; page[c++] = 0x75; page[c++] = 0x00;
+    page[c++] = 0x80; page[c++] = 0x78; page[c++] = 0x01; page[c++] = '/';
+    size_t jne_norm2 = c; page[c++] = 0x75; page[c++] = 0x00;
+    page[c++] = 0x48; page[c++] = 0x83; page[c++] = 0xC0; page[c++] = 0x02; /* add rax, 2 */
+    size_t skip_dot_slash = c;
+    page[c++] = 0x80; page[c++] = 0x38; page[c++] = '/';
+    page[c] = 0x75; c++;
+    page[c] = (uint8_t)((int8_t)((int64_t)dot_slash_loop - (int64_t)(c + 1))); c++;
+    page[c++] = 0x48; page[c++] = 0xFF; page[c++] = 0xC0;
+    page[c] = 0xEB; c++;
+    page[c] = (uint8_t)((int8_t)((int64_t)skip_dot_slash - (int64_t)(c + 1))); c++;
+
+    /* norm_done: */
+    size_t norm_done_off = c;
+    page[jne_norm_from_slash + 1] = (uint8_t)((int8_t)((int64_t)norm_done_off - (int64_t)(jne_norm_from_slash + 2)));
+    page[jmp_norm_done + 1] = (uint8_t)((int8_t)((int64_t)norm_done_off - (int64_t)(jmp_norm_done + 2)));
+    page[jne_norm1 + 1] = (uint8_t)((int8_t)((int64_t)norm_done_off - (int64_t)(jne_norm1 + 2)));
+    page[jne_norm2 + 1] = (uint8_t)((int8_t)((int64_t)norm_done_off - (int64_t)(jne_norm2 + 2)));
+
+    /* if (*rax == '\0') no_match */
+    page[c++] = 0x80; page[c++] = 0x38; page[c++] = 0x00;
+    page[c++] = 0x0F; page[c++] = 0x84; no_match_patches[n_nm++] = c; c += 4;
 
     /* lea r10, [rip + OFF_PAIRS] */
-    int32_t pairs_disp = (int32_t)((int64_t)OFF_PAIRS - (int64_t)(c + 7));
     page[c++] = 0x4C; page[c++] = 0x8D; page[c++] = 0x15;
-    memcpy(page + c, &pairs_disp, 4); c += 4;
+    afr_emit_rel32_patch(page, c, OFF_PAIRS); c += 4;
     /* mov rcx, [rip + OFF_NUM_PAIRS] */
-    int32_t num_disp = (int32_t)((int64_t)OFF_NUM_PAIRS - (int64_t)(c + 7));
     page[c++] = 0x48; page[c++] = 0x8B; page[c++] = 0x0D;
-    memcpy(page + c, &num_disp, 4); c += 4;
+    afr_emit_rel32_patch(page, c, OFF_NUM_PAIRS); c += 4;
 
     /* pair_loop: */
     size_t pair_loop_off = c;
-    /* test rcx, rcx; jz done */
-    page[c++] = 0x48; page[c++] = 0x85; page[c++] = 0xC9;
-    size_t jz_done_pos = c;
-    page[c++] = 0x74; page[c++] = 0x00;
-    /* mov r11, [r10]; xor edx, edx */
-    page[c++] = 0x4D; page[c++] = 0x8B; page[c++] = 0x1A;
-    page[c++] = 0x31; page[c++] = 0xD2;
+    page[c++] = 0x48; page[c++] = 0x85; page[c++] = 0xC9; /* test rcx, rcx */
+    page[c++] = 0x0F; page[c++] = 0x84; no_match_patches[n_nm++] = c; c += 4; /* jz no_match */
+    page[c++] = 0x4D; page[c++] = 0x8B; page[c++] = 0x1A; /* mov r11, [r10] */
+    page[c++] = 0x31; page[c++] = 0xD2; /* xor edx, edx */
 
     /* cmp_loop: */
     size_t cmp_loop_off = c;
-    /* mov al, [rdi + rdx] */
-    page[c++] = 0x8A; page[c++] = 0x04; page[c++] = 0x17;
-    /* cmp al, [r11 + rdx] */
-    page[c++] = 0x41; page[c++] = 0x3A; page[c++] = 0x04; page[c++] = 0x13;
-    /* jne next_pair */
-    size_t jne_next_pos = c;
-    page[c++] = 0x75; page[c++] = 0x00;
-    /* test al, al; jz matched */
-    page[c++] = 0x84; page[c++] = 0xC0;
-    size_t jz_match_pos = c;
-    page[c++] = 0x74; page[c++] = 0x00;
+    /* mov bl, [rax + rdx] */
+    page[c++] = 0x8A; page[c++] = 0x1C; page[c++] = 0x10;
+    /* mov r8b, [r11 + rdx] */
+    page[c++] = 0x45; page[c++] = 0x8A; page[c++] = 0x04; page[c++] = 0x13;
+    /* tolower(bl) */
+    page[c++] = 0x80; page[c++] = 0xFB; page[c++] = 'A';
+    page[c++] = 0x72; page[c++] = 0x08;
+    page[c++] = 0x80; page[c++] = 0xFB; page[c++] = 'Z';
+    page[c++] = 0x77; page[c++] = 0x03;
+    page[c++] = 0x80; page[c++] = 0xCB; page[c++] = 0x20;
+    /* tolower(r8b) */
+    page[c++] = 0x41; page[c++] = 0x80; page[c++] = 0xF8; page[c++] = 'A';
+    page[c++] = 0x72; page[c++] = 0x0A;
+    page[c++] = 0x41; page[c++] = 0x80; page[c++] = 0xF8; page[c++] = 'Z';
+    page[c++] = 0x77; page[c++] = 0x04;
+    page[c++] = 0x41; page[c++] = 0x80; page[c++] = 0xC8; page[c++] = 0x20;
+    /* cmp bl, r8b; jne next_pair */
+    page[c++] = 0x44; page[c++] = 0x38; page[c++] = 0xC3;
+    page[c++] = 0x0F; page[c++] = 0x85; size_t jne_next_pair = c; c += 4;
+    /* test bl, bl; jz matched */
+    page[c++] = 0x84; page[c++] = 0xDB;
+    page[c++] = 0x0F; page[c++] = 0x84; size_t jz_matched = c; c += 4;
     /* inc rdx; jmp cmp_loop */
     page[c++] = 0x48; page[c++] = 0xFF; page[c++] = 0xC2;
-    page[c] = 0xEB; c++;
-    page[c] = (uint8_t)((int8_t)((int64_t)cmp_loop_off - (int64_t)(c + 1))); c++;
+    page[c++] = 0xE9; afr_emit_rel32_patch(page, c, cmp_loop_off); c += 4;
 
-    /* matched: mov rdi, [r10 + 8]; jmp done */
+    /* matched: mov rax, [r10 + 8]; ret */
     size_t matched_off = c;
-    page[c++] = 0x49; page[c++] = 0x8B; page[c++] = 0x7A; page[c++] = 0x08;
-    size_t jmp_done_pos = c;
-    page[c++] = 0xEB; page[c++] = 0x00;
+    afr_emit_rel32_patch(page, jz_matched, matched_off);
+    page[c++] = 0x49; page[c++] = 0x8B; page[c++] = 0x42; page[c++] = 0x08;
+    page[c++] = 0xC3;
 
     /* next_pair: add r10, 16; dec rcx; jmp pair_loop */
     size_t next_pair_off = c;
+    afr_emit_rel32_patch(page, jne_next_pair, next_pair_off);
     page[c++] = 0x49; page[c++] = 0x83; page[c++] = 0xC2; page[c++] = 0x10;
     page[c++] = 0x48; page[c++] = 0xFF; page[c++] = 0xC9;
-    page[c] = 0xEB; c++;
-    page[c] = (uint8_t)((int8_t)((int64_t)pair_loop_off - (int64_t)(c + 1))); c++;
+    page[c++] = 0xE9; afr_emit_rel32_patch(page, c, pair_loop_off); c += 4;
 
-    /* done: pop r11, r10, rdx, rcx, rax */
-    size_t done_off = c;
-    page[c++] = 0x41; page[c++] = 0x5B;
-    page[c++] = 0x41; page[c++] = 0x5A;
-    page[c++] = 0x5A; page[c++] = 0x59; page[c++] = 0x58;
-    /* ret_early: ret */
-    size_t ret_early_off = c;
+    /* no_match: xor eax, eax; ret */
+    size_t no_match_off = c;
+    for (int i = 0; i < n_nm; i++) {
+        afr_emit_rel32_patch(page, no_match_patches[i], no_match_off);
+    }
+    page[c++] = 0x31; page[c++] = 0xC0;
     page[c++] = 0xC3;
 
-    /* Patch rel8 branches */
-    page[jz_ret_pos + 1]   = (uint8_t)((int8_t)((int64_t)ret_early_off - (int64_t)(jz_ret_pos + 2)));
-    for (int k = 0; k < 6; k++) {
-        page[jne_done_pos[k] + 1] = (uint8_t)((int8_t)((int64_t)done_off - (int64_t)(jne_done_pos[k] + 2)));
+    /* Emit 9 entry stubs at 0x0000 + i * 0x20 */
+    for (int i = 0; i < AFR_NUM_FUNCS; i++) {
+        size_t p = (size_t)i * 0x20;
+        size_t lookup_target = (i == 8) ? off_lookup_rsi : off_lookup_rdi;
+        page[p + 0] = 0xE8;
+        afr_emit_rel32_patch(page, p + 1, lookup_target);
+        page[p + 5] = 0xFF;
+        page[p + 6] = 0x25;
+        afr_emit_rel32_patch(page, p + 7, OFF_SLOTS + (size_t)i * 8);
     }
-    page[jz_done_pos + 1]  = (uint8_t)((int8_t)((int64_t)done_off - (int64_t)(jz_done_pos + 2)));
-    page[jne_next_pos + 1] = (uint8_t)((int8_t)((int64_t)next_pair_off - (int64_t)(jne_next_pos + 2)));
-    page[jz_match_pos + 1] = (uint8_t)((int8_t)((int64_t)matched_off - (int64_t)(jz_match_pos + 2)));
-    page[jmp_done_pos + 1] = (uint8_t)((int8_t)((int64_t)done_off - (int64_t)(jmp_done_pos + 2)));
 }
 
-static int afr_install_hooks(pid_t pid, const char *tid, char *err_out, size_t err_sz) {
-    char afr_dir[MAX_PATH_LEN];
-    snprintf(afr_dir, sizeof(afr_dir), "/data/arabi_afr/%s", tid);
-    AfrPair pairs[AFR_MAX_PAIRS];
-    int num_pairs = 0;
-    afr_collect_pairs(afr_dir, "", pairs, &num_pairs, AFR_MAX_PAIRS);
-    if (num_pairs <= 0) {
-        snprintf(err_out, err_sz, "no files in %s", afr_dir);
-        return -1;
-    }
-
+static void afr_resolve_orig_funcs(pid_t pid, uint64_t orig_funcs[AFR_NUM_FUNCS], char *err_out, size_t err_sz) {
+    memset(orig_funcs, 0, sizeof(uint64_t) * AFR_NUM_FUNCS);
     uint32_t hk = 0;
     const char *lk_cands[3] = {"libkernel.sprx", "libkernel_web.sprx", "libkernel_sys.sprx"};
     for (int li = 0; li < 3; li++) {
@@ -459,50 +584,49 @@ static int afr_install_hooks(pid_t pid, const char *tid, char *err_out, size_t e
     }
     if (!hk) {
         snprintf(err_out, err_sz, "libkernel handle not found");
-        return -1;
+        return;
     }
-    uint64_t orig_open = 0, orig_sce_open = 0, orig_fopen = 0;
+    const char *lk_syms[8] = {
+        "open", "_open", "sceKernelOpen", "stat", "sceKernelStat", "lstat", "access", "openat"
+    };
+    const int lk_idx[8] = {0, 1, 2, 3, 4, 5, 6, 8};
     intptr_t p;
-    if ((p = kernel_dynlib_dlsym(pid, hk, "open")) > 0) orig_open = (uint64_t)p;
-    if ((p = kernel_dynlib_dlsym(pid, hk, "sceKernelOpen")) > 0) orig_sce_open = (uint64_t)p;
+    for (int i = 0; i < 8; i++) {
+        if ((p = kernel_dynlib_dlsym(pid, hk, lk_syms[i])) > 0) {
+            orig_funcs[lk_idx[i]] = (uint64_t)p;
+        }
+    }
 
     uint32_t hc = 0;
     const char *libc_cands[3] = {"libc.prx", "libSceLibcInternal.sprx", "libc.sprx"};
     for (int ci = 0; ci < 3; ci++) {
         if (kernel_dynlib_handle(pid, libc_cands[ci], &hc) == 0 && hc != 0) {
             if ((p = kernel_dynlib_dlsym(pid, hc, "fopen")) > 0) {
-                orig_fopen = (uint64_t)p;
+                orig_funcs[7] = (uint64_t)p;
                 break;
             }
         }
     }
+}
 
-    uint8_t *local_page = (uint8_t *)malloc(AFR_STUB_SIZE);
+static int afr_scan_and_patch_got(
+    pid_t pid, uint64_t stub_page, const uint64_t orig_funcs[AFR_NUM_FUNCS],
+    int low_addr_only, int already_patched_count
+) {
     uint8_t *scan_buf = (uint8_t *)malloc(CHUNK_BUF_SIZE);
-    if (!local_page || !scan_buf) {
-        free(local_page);
+    if (!scan_buf) return 0;
+
+    int max_new = AFR_MAX_HOOKS - already_patched_count;
+    if (max_new <= 0) {
         free(scan_buf);
-        snprintf(err_out, err_sz, "oom");
-        return -1;
+        return 0;
     }
 
-    uint64_t stub_page = afr_find_zero_cave_and_rwx(pid, scan_buf, err_out, err_sz);
-    if (!stub_page) {
-        free(local_page);
+    AfrGotTarget *targets = (AfrGotTarget *)malloc(sizeof(AfrGotTarget) * AFR_MAX_HOOKS);
+    if (!targets) {
         free(scan_buf);
-        return -1;
+        return 0;
     }
-
-    afr_build_stub_page(local_page, stub_page, orig_open, orig_sce_open, orig_fopen, pairs, num_pairs);
-    if (mdbg_copyin(pid, local_page, (intptr_t)stub_page, AFR_STUB_SIZE) != 0) {
-        free(local_page);
-        free(scan_buf);
-        snprintf(err_out, err_sz, "mdbg_copyin stub_page failed");
-        return -1;
-    }
-    free(local_page);
-
-    AfrGotTarget targets[AFR_MAX_HOOKS];
     int n_targets = 0;
     int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
     size_t vmsz = 0;
@@ -510,32 +634,33 @@ static int afr_install_hooks(pid_t pid, const char *tid, char *err_out, size_t e
         void *vmbuf = malloc(vmsz);
         if (vmbuf) {
             if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
-                for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz && n_targets < AFR_MAX_HOOKS;) {
+                for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz && n_targets < max_new;) {
                     struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
                     if (kve->kve_structsize <= 0) break;
                     vp += kve->kve_structsize;
                     int prot = kve->kve_protection;
                     if (!((prot & KVME_PROT_READ) && !(prot & KVME_PROT_EXEC))) continue;
+                    if (low_addr_only && kve->kve_start >= 0x100000000ULL) continue;
                     uint64_t seg_sz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
                     if (seg_sz == 0 || seg_sz > 16ULL * 1024 * 1024) continue;
-                    if (kve->kve_start == stub_page) continue;
+                    if (kve->kve_start == (stub_page & ~0x3FFFULL)) continue;
 
-                    for (uint64_t off = 0; off < seg_sz && n_targets < AFR_MAX_HOOKS; off += CHUNK_BUF_SIZE) {
+                    for (uint64_t off = 0; off < seg_sz && n_targets < max_new; off += CHUNK_BUF_SIZE) {
                         size_t to_rd = CHUNK_BUF_SIZE;
                         if (off + to_rd > seg_sz) to_rd = (size_t)(seg_sz - off);
                         if (mdbg_copyout(pid, (intptr_t)(kve->kve_start + off), scan_buf, to_rd) != 0) break;
-                        for (size_t b = 0; b + 8 <= to_rd && n_targets < AFR_MAX_HOOKS; b += 8) {
+                        for (size_t b = 0; b + 8 <= to_rd && n_targets < max_new; b += 8) {
                             uint64_t val = 0;
                             memcpy(&val, scan_buf + b, 8);
-                            uint64_t new_stub = 0;
-                            if (orig_open && val == orig_open) new_stub = stub_page + 0x0000;
-                            else if (orig_sce_open && val == orig_sce_open) new_stub = stub_page + 0x0020;
-                            else if (orig_fopen && val == orig_fopen) new_stub = stub_page + 0x0040;
-                            if (new_stub) {
-                                targets[n_targets].got_addr = kve->kve_start + off + b;
-                                targets[n_targets].stub_addr = new_stub;
-                                targets[n_targets].prot = prot;
-                                n_targets++;
+                            if (val < 0x10000ULL) continue;
+                            for (int fi = 0; fi < AFR_NUM_FUNCS; fi++) {
+                                if (orig_funcs[fi] && val == orig_funcs[fi]) {
+                                    targets[n_targets].got_addr = kve->kve_start + off + b;
+                                    targets[n_targets].stub_addr = stub_page + (uint64_t)fi * 0x20ULL;
+                                    targets[n_targets].prot = prot;
+                                    n_targets++;
+                                    break;
+                                }
                             }
                         }
                     }
@@ -565,6 +690,60 @@ static int afr_install_hooks(pid_t pid, const char *tid, char *err_out, size_t e
             }
         }
     }
+    free(targets);
+    return patched;
+}
+
+static int afr_install_hooks(
+    pid_t pid, const char *tid, int low_addr_only,
+    uint64_t orig_funcs_out[AFR_NUM_FUNCS], char *err_out, size_t err_sz
+) {
+    char afr_dir[MAX_PATH_LEN];
+    snprintf(afr_dir, sizeof(afr_dir), "/data/arabi_afr/%s", tid);
+    AfrPair pairs[AFR_MAX_PAIRS_LARGE];
+    int num_pairs = 0;
+    afr_collect_pairs(afr_dir, "", pairs, &num_pairs, AFR_MAX_PAIRS_LARGE);
+    if (num_pairs <= 0) {
+        snprintf(err_out, err_sz, "no files in %s", afr_dir);
+        return -1;
+    }
+
+    uint64_t orig_funcs[AFR_NUM_FUNCS];
+    afr_resolve_orig_funcs(pid, orig_funcs, err_out, err_sz);
+    if (!orig_funcs[0] && !orig_funcs[1] && !orig_funcs[2] && !orig_funcs[7]) {
+        if (!err_out[0]) snprintf(err_out, err_sz, "no target functions resolved");
+        return -1;
+    }
+    if (orig_funcs_out) memcpy(orig_funcs_out, orig_funcs, sizeof(orig_funcs));
+
+    uint8_t *scan_buf = (uint8_t *)malloc(CHUNK_BUF_SIZE);
+    if (!scan_buf) {
+        snprintf(err_out, err_sz, "oom");
+        return -1;
+    }
+
+    size_t cave_size = 0;
+    uint64_t stub_page = afr_find_zero_cave_and_rwx(pid, scan_buf, &cave_size, err_out, err_sz);
+    free(scan_buf);
+    if (!stub_page) {
+        return -1;
+    }
+
+    uint8_t *local_page = (uint8_t *)malloc(cave_size);
+    if (!local_page) {
+        snprintf(err_out, err_sz, "oom local_page");
+        return -1;
+    }
+
+    afr_build_stub_page(local_page, cave_size, stub_page, orig_funcs, pairs, num_pairs);
+    if (mdbg_copyin(pid, local_page, (intptr_t)stub_page, cave_size) != 0) {
+        free(local_page);
+        snprintf(err_out, err_sz, "mdbg_copyin stub_page failed");
+        return -1;
+    }
+    free(local_page);
+
+    int patched = afr_scan_and_patch_got(pid, stub_page, orig_funcs, low_addr_only, 0);
 
     pthread_mutex_lock(&g_afr_lock);
     g_afr_hooked_pid = pid;
@@ -575,55 +754,109 @@ static int afr_install_hooks(pid_t pid, const char *tid, char *err_out, size_t e
     pthread_mutex_unlock(&g_afr_lock);
 
     char tmsg[256];
-    snprintf(tmsg, sizeof(tmsg), "Arabi AFR: %s (%d hooks)", tid, patched);
+    snprintf(tmsg, sizeof(tmsg), "Arabi AFR v1.0: %s (%d hooks)", tid, patched);
     afr_toast(tmsg);
     return patched;
 }
 
 static int detect_running_game(char *title_out, size_t tsz, char *app0_out, size_t asz);
 
+static void afr_reset_state(void) {
+    pthread_mutex_lock(&g_afr_lock);
+    g_afr_hooked_pid = -1;
+    g_afr_hooked_tid[0] = '\0';
+    g_afr_hooks_installed = 0;
+    g_afr_stub_page = 0;
+    g_afr_last_error[0] = '\0';
+    pthread_mutex_unlock(&g_afr_lock);
+}
+
 static void *afr_watcher_thread(void *arg) {
     (void)arg;
     pid_t last_hooked_pid = -1;
+    uint64_t cached_orig_funcs[AFR_NUM_FUNCS] = {0};
+    uint64_t cached_stub_page = 0;
+    int stage = 0; /* 0=idle, 1=stage1_done (wait 350ms), 2=350ms_done (wait 1500ms), 3=all_done */
+    struct timespec hook_ts = {0, 0};
+
     while (g_afr_running) {
-        char cur_tid[64] = "", cur_app0[MAX_PATH_LEN] = "";
-        if (!detect_running_game(cur_tid, sizeof(cur_tid), cur_app0, sizeof(cur_app0))) {
-            if (last_hooked_pid > 0) {
-                pthread_mutex_lock(&g_afr_lock);
-                g_afr_hooked_pid = -1;
-                g_afr_hooked_tid[0] = '\0';
-                g_afr_hooks_installed = 0;
-                g_afr_stub_page = 0;
-                pthread_mutex_unlock(&g_afr_lock);
+        if (last_hooked_pid > 0) {
+            if (kill(last_hooked_pid, 0) != 0) {
+                afr_reset_state();
                 last_hooked_pid = -1;
+                cached_stub_page = 0;
+                stage = 0;
+                memset(cached_orig_funcs, 0, sizeof(cached_orig_funcs));
+            } else if (stage == 1 || stage == 2) {
+                struct timespec now;
+                clock_gettime(CLOCK_MONOTONIC, &now);
+                long elapsed_ms = (now.tv_sec - hook_ts.tv_sec) * 1000L + (now.tv_nsec - hook_ts.tv_nsec) / 1000000L;
+                long target_ms = (stage == 1) ? 350L : 1500L;
+                if (elapsed_ms >= target_ms) {
+                    if (cached_stub_page) {
+                        int cur_total = 0;
+                        pthread_mutex_lock(&g_afr_lock);
+                        cur_total = g_afr_hooks_installed;
+                        pthread_mutex_unlock(&g_afr_lock);
+                        int added = afr_scan_and_patch_got(last_hooked_pid, cached_stub_page, cached_orig_funcs, 0, cur_total);
+                        if (added > 0) {
+                            pthread_mutex_lock(&g_afr_lock);
+                            g_afr_hooks_installed += added;
+                            cur_total = g_afr_hooks_installed;
+                            pthread_mutex_unlock(&g_afr_lock);
+                            char tmsg[256];
+                            snprintf(tmsg, sizeof(tmsg), "Arabi AFR v1.0: %s (+%d -> %d hooks)", g_afr_hooked_tid, added, cur_total);
+                            afr_toast(tmsg);
+                        }
+                    }
+                    stage++;
+                }
+                usleep(25000);
+                continue;
+            } else {
+                usleep(100000);
+                continue;
             }
-        } else {
+        }
+
+        if (!afr_any_files_exist()) {
+            usleep(100000);
+            continue;
+        }
+
+        char cur_tid[64] = "", cur_app0[MAX_PATH_LEN] = "", found_tid[16] = "";
+        detect_running_game(cur_tid, sizeof(cur_tid), cur_app0, sizeof(cur_app0));
+        pid_t pid = afr_find_game_pid(cur_tid[0] ? cur_tid : NULL, found_tid, sizeof(found_tid));
+        const char *use_tid = cur_tid[0] ? cur_tid : found_tid;
+
+        if (pid > 0 && use_tid[0]) {
             char afr_dir[MAX_PATH_LEN];
-            snprintf(afr_dir, sizeof(afr_dir), "/data/arabi_afr/%s", cur_tid);
+            snprintf(afr_dir, sizeof(afr_dir), "/data/arabi_afr/%s", use_tid);
             AfrPair tmp_pairs[1];
             int has_files = 0;
             afr_collect_pairs(afr_dir, "", tmp_pairs, &has_files, 1);
             if (has_files > 0) {
-                char found_tid[16] = "";
-                pid_t pid = afr_find_game_pid(cur_tid, found_tid, sizeof(found_tid));
-                if (pid > 0 && pid != last_hooked_pid) {
-                    /* Wait 1000ms for dynamic linker & Il2CppUserAssemblies.prx to load */
-                    for (int w = 0; w < 10 && g_afr_running; w++) usleep(100000);
-                    if (!g_afr_running) break;
-                    char err[128] = "";
-                    int n = afr_install_hooks(pid, cur_tid, err, sizeof(err));
-                    if (n >= 0) {
-                        last_hooked_pid = pid;
-                    } else {
-                        pthread_mutex_lock(&g_afr_lock);
-                        snprintf(g_afr_last_error, sizeof(g_afr_last_error), "%s", err);
-                        pthread_mutex_unlock(&g_afr_lock);
-                        last_hooked_pid = pid; /* avoid tight retry loop on error */
-                    }
+                char err[128] = "";
+                /* Stage 1 (< 5ms): immediately hook low-address eboot.bin segments */
+                int n = afr_install_hooks(pid, use_tid, 1, cached_orig_funcs, err, sizeof(err));
+                if (n >= 0) {
+                    last_hooked_pid = pid;
+                    pthread_mutex_lock(&g_afr_lock);
+                    cached_stub_page = g_afr_stub_page;
+                    pthread_mutex_unlock(&g_afr_lock);
+                    clock_gettime(CLOCK_MONOTONIC, &hook_ts);
+                    stage = 1;
+                } else {
+                    pthread_mutex_lock(&g_afr_lock);
+                    snprintf(g_afr_last_error, sizeof(g_afr_last_error), "%s", err);
+                    pthread_mutex_unlock(&g_afr_lock);
+                    last_hooked_pid = pid;
+                    cached_stub_page = 0;
+                    stage = 3;
                 }
             }
         }
-        usleep(100000);
+        usleep(5000);
     }
     return NULL;
 }
@@ -1141,6 +1374,20 @@ static void *bridge_thread_fn(void *arg) {
                         snprintf(parent_dir, sizeof(parent_dir), "%s", final_path);
                         char *slash = strrchr(parent_dir, '/');
                         if (slash) { *slash = '\0'; mkdir_p(parent_dir); }
+                        if (strcmp(target_kind, "afr") == 0) {
+                            char tid_dir[MAX_PATH_LEN];
+                            chmod(root_dir, 0755);
+                            snprintf(tid_dir, sizeof(tid_dir), "%s/%s", root_dir, tid);
+                            chmod(tid_dir, 0755);
+                            for (char *p = parent_dir + strlen(tid_dir); *p; p++) {
+                                if (*p == '/') {
+                                    *p = '\0';
+                                    chmod(parent_dir, 0755);
+                                    *p = '/';
+                                }
+                            }
+                            chmod(parent_dir, 0755);
+                        }
                     }
                 }
 
@@ -1171,6 +1418,9 @@ static void *bridge_thread_fn(void *arg) {
                             struct stat st;
                             if (stat(final_path, &st) == 0) {
                                 written_size = (long long)st.st_size;
+                                if (strcmp(target_kind, "afr") == 0) {
+                                    chmod(final_path, 0644);
+                                }
                             } else {
                                 ok = 0;
                             }
@@ -1656,7 +1906,7 @@ static void *bridge_thread_fn(void *arg) {
                     send_all(sock, err, strlen(err));
                 } else {
                     char err[128] = "";
-                    int n = afr_install_hooks(gpid, found_tid, err, sizeof(err));
+                    int n = afr_install_hooks(gpid, found_tid, 0, NULL, err, sizeof(err));
                     char resp[384];
                     if (n >= 0) {
                         pthread_mutex_lock(&g_afr_lock);

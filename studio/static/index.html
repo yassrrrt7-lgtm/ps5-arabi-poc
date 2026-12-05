@@ -679,6 +679,10 @@
         <button class="icon-btn" onclick="closeBackportsModal()">✕</button>
       </div>
     </div>
+    <div style="display:flex;gap:6px;margin-bottom:8px;">
+      <button id="bpTabAfr" class="icon-btn primary" style="flex:1;" onclick="setBackportTarget('afr')">⚡ Arabi-AFR (الافتراضي)</button>
+      <button id="bpTabBackport" class="icon-btn" style="flex:1;" onclick="setBackportTarget('backport')">📂 Backports (المجلدات)</button>
+    </div>
     <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px;">
       <input id="bpTitleInput" type="text" placeholder="رمز اللعبة (مثل PPSA24589)" style="flex:1;padding:7px 10px;border-radius:8px;border:1px solid var(--border);background:rgba(255,255,255,0.05);color:var(--text);font-size:13px;" />
       <button class="icon-btn primary" onclick="loadBackports()">عرض</button>
@@ -2503,6 +2507,15 @@ window.addEventListener('pageshow', () => {
   }
 });
 
+let bpTarget = 'afr';
+function setBackportTarget(tgt) {
+  bpTarget = (tgt === 'backport') ? 'backport' : 'afr';
+  const bAfr = document.getElementById('bpTabAfr');
+  const bBp = document.getElementById('bpTabBackport');
+  if (bAfr) bAfr.classList.toggle('primary', bpTarget === 'afr');
+  if (bBp) bBp.classList.toggle('primary', bpTarget === 'backport');
+  loadBackports();
+}
 function openBackportsModal() {
   const inp = document.getElementById('bpTitleInput');
   if (inp && !inp.value && currentPs5TitleId) inp.value = currentPs5TitleId;
@@ -2515,18 +2528,19 @@ function closeBackportsModal() {
 async function loadBackports() {
   const tid = (document.getElementById('bpTitleInput').value || currentPs5TitleId || '').trim();
   const body = document.getElementById('backportsBody');
+  const tgtLabel = bpTarget === 'afr' ? 'Arabi-AFR' : 'الباكبورت';
   if (!tid) {
     body.innerHTML = '<div style="color:var(--muted);text-align:center;padding:16px 0">يرجى إدخال رمز اللعبة (مثل PPSA24589)</div>';
     return;
   }
-  body.innerHTML = '<div style="color:var(--muted);text-align:center;padding:16px 0">جاري جلب ملفات الباكبورت من السوني...</div>';
+  body.innerHTML = `<div style="color:var(--muted);text-align:center;padding:16px 0">جاري جلب ملفات ${tgtLabel} من السوني...</div>`;
   try {
-    const r = await fetch(`/api/backports/${encodeURIComponent(tid)}`);
+    const r = await fetch(`/api/backports/${encodeURIComponent(tid)}?target=${encodeURIComponent(bpTarget)}`);
     const d = await r.json();
     if (!r.ok || !d.ok) throw new Error(d.detail || 'فشل جلب القائمة');
     const files = (d.files || []).filter(f => !f.is_dir);
     if (!files.length) {
-      body.innerHTML = `<div style="color:var(--muted);text-align:center;padding:16px 0">لا توجد ملفات باكبورت لـ ${tid}</div>`;
+      body.innerHTML = `<div style="color:var(--muted);text-align:center;padding:16px 0">لا توجد ملفات في ${tgtLabel} لـ ${tid}</div>`;
       return;
     }
     body.innerHTML = files.map(f => {
@@ -2553,7 +2567,7 @@ async function deleteBackportItem(relPath) {
     const r = await fetch('/api/backports/delete', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ title_id: tid, rel_path: relPath }),
+      body: JSON.stringify({ title_id: tid, rel_path: relPath, target: bpTarget }),
     });
     const d = await r.json();
     if (!r.ok || !d.ok) throw new Error(d.detail || 'فشل الحذف');

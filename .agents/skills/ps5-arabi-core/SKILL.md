@@ -33,7 +33,8 @@ description: Compact core reference for PS5/PS4 FUSE paths, ps5_cli.py commands,
 - **منع `UnityPy.save()` الأعمى على `resources.assets` (> 50 MB):** افحص أولاً وجود خط عربي مدمج مسبقاً في اللعبة (مثل `TAHOMA` / `TAHOMA SDF`) أو استخدم التعديل الثنائي المباشر (in-place) على الملفات الصغيرة بدلاً من إعادة حفظ `resources.assets` بالكامل.
 - **تحذير NSFS (#239) لألعاب `.pkg`:** نبّه المستخدم فوراً قبل لمس `Media/*.assets` في ألعاب Unity المثبتة كـ `.pkg` بسبب خلل NSFS (#239) في `ShadowMountPlus`.
 
-## 5. Hybrid Engine v3.2 (`target` Strategy)
-- `target="backport"` (الافتراضي لكل ألعاب PS5): `/data/homebrew/backports/<TITLE_ID>/` عبر `ShadowMountPlus 1.7`.
-- `target="kraken"` (لألعاب PS5 FPKG التي تحتاج تعديل `Media/*.assets` مع Kraken Mount `ampr_installed`): `/data/krakenmount/caches/<TITLE_ID>/`.
-- `target="overlay"` (لتجربة Arabi UnionFS الآمن على ألعاب PS4 `CUSA` و PS5 `PPSA`): `/data/arabi_overlay/<TITLE_ID>/` (يركّب `MNT_RDONLY` فقط عند وجود ملف فعلي واحد على الأقل ويفك التركيب نظيفاً بدون `MNT_FORCE`).
+## 5. Arabi-AFR v1.0 & Hybrid Engine (`target` Strategy)
+- `target="afr"` (**الخيار الأول والافتراضي** لكل ألعاب PS5 `.pkg` وPS4 `.pkg` والأقراص): `/data/arabi_afr/<TITLE_ID>/` عبر محرك **Arabi-AFR v1.0 Ultimate** (تحويل مسارات فوري في الذاكرة بـ 9 خطافات GOT/PLT وتوربو على مرحلتين و0% Kernel Panic).
+- `target="backport"` (لألعاب المجلدات فقط): `/data/homebrew/backports/<TITLE_ID>/` عبر `ShadowMountPlus 1.7`.
+- `target="kraken"` (عند الحاجة لحقن Kraken Mount `ampr_installed`): `/data/krakenmount/caches/<TITLE_ID>/`.
+- `target="overlay"` (تجريبي): `/data/arabi_overlay/<TITLE_ID>/`.
