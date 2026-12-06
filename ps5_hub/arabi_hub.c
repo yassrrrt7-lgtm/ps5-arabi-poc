@@ -1282,7 +1282,9 @@ static struct {
     pid_t pid;
     uint64_t arena_base;
     uint64_t arena_size;
-} g_synapse_last_arena = {0, 0, 0};
+    uint64_t arena_rw;
+    uint64_t arena_rw_size;
+} g_synapse_last_arena = {0, 0, 0, 0, 0};
 
 static struct {
     int active;
@@ -1315,13 +1317,15 @@ static int synapse_is_valid_user_arena(uint64_t base) {
     return 1;
 }
 
-static void synapse_save_arena_state(pid_t pid, uint64_t arena_base, uint64_t arena_size) {
+static void synapse_save_arena_state(pid_t pid, uint64_t arena_rx, uint64_t rx_size,
+                                     uint64_t arena_rw, uint64_t rw_size) {
     const char *paths[2] = {"/data/arabi_arena.state", "/tmp/arabi_arena.state"};
     for (int i = 0; i < 2; i++) {
         FILE *fp = fopen(paths[i], "wb");
         if (fp) {
-            fprintf(fp, "%d 0x%llx 0x%llx\n", (int)pid,
-                    (unsigned long long)arena_base, (unsigned long long)arena_size);
+            fprintf(fp, "%d 0x%llx 0x%llx 0x%llx 0x%llx\n", (int)pid,
+                    (unsigned long long)arena_rx, (unsigned long long)rx_size,
+                    (unsigned long long)arena_rw, (unsigned long long)rw_size);
             fclose(fp);
             return;
         }
@@ -1334,12 +1338,19 @@ static void synapse_load_arena_state(void) {
         FILE *fp = fopen(paths[i], "rb");
         if (fp) {
             int fpid = 0;
-            unsigned long long base = 0, sz = 0;
-            if (fscanf(fp, "%d 0x%llx 0x%llx", &fpid, &base, &sz) == 3 &&
-                fpid > 0 && synapse_is_valid_user_arena((uint64_t)base)) {
+            unsigned long long rx_b = 0, rx_sz = 0, rw_b = 0, rw_sz = 0;
+            int n = fscanf(fp, "%d 0x%llx 0x%llx 0x%llx 0x%llx", &fpid, &rx_b, &rx_sz, &rw_b, &rw_sz);
+            if (n >= 3 && fpid > 0 && synapse_is_valid_user_arena((uint64_t)rx_b)) {
                 g_synapse_last_arena.pid = (pid_t)fpid;
-                g_synapse_last_arena.arena_base = (uint64_t)base;
-                g_synapse_last_arena.arena_size = (uint64_t)sz;
+                g_synapse_last_arena.arena_base = (uint64_t)rx_b;
+                g_synapse_last_arena.arena_size = (uint64_t)rx_sz;
+                if (n == 5 && synapse_is_valid_user_arena((uint64_t)rw_b)) {
+                    g_synapse_last_arena.arena_rw = (uint64_t)rw_b;
+                    g_synapse_last_arena.arena_rw_size = (uint64_t)rw_sz;
+                } else {
+                    g_synapse_last_arena.arena_rw = 0;
+                    g_synapse_last_arena.arena_rw_size = 0;
+                }
             }
             fclose(fp);
             if (g_synapse_last_arena.pid > 0) return;
@@ -3734,20 +3745,29 @@ static void *bridge_thread_fn(void *arg) {
                     if (g_synapse_last_arena.pid != gpid) {
                         synapse_load_arena_state();
                     }
-                    int reused_prot = 0;
-                    if (g_synapse_last_arena.pid == gpid &&
-                        g_synapse_last_arena.arena_base != 0 &&
-                        synapse_query_arena_vmmap(gpid, g_synapse_last_arena.arena_base, SYNAPSE_ARENA_RX_SIZE, &reused_prot) &&
-                        (reused_prot & 5) == 5) {
-                        char resp[512];
+                    int reused_rx_prot = 0, reused_rw_prot = 0;
+                    int have_rx = (g_synapse_last_arena.pid == gpid &&
+                                   g_synapse_last_arena.arena_base != 0 &&
+                                   synapse_query_arena_vmmap(gpid, g_synapse_last_arena.arena_base, SYNAPSE_ARENA_RX_SIZE, &reused_rx_prot) &&
+                                   (reused_rx_prot & 5) == 5);
+                    int have_rw = (g_synapse_last_arena.pid == gpid &&
+                                   g_synapse_last_arena.arena_rw != 0 &&
+                                   g_synapse_last_arena.arena_rw != g_synapse_last_arena.arena_base &&
+                                   synapse_query_arena_vmmap(gpid, g_synapse_last_arena.arena_rw, sizeof(Rdr2HookState), &reused_rw_prot) &&
+                                   (reused_rw_prot & 3) == 3 && !(reused_rw_prot & 4));
+                    if (have_rx && have_rw) {
+                        char resp[576];
                         snprintf(resp, sizeof(resp),
                                  "{\"ok\":true,\"reused\":true,\"title_id\":\"%s\",\"pid\":%d,\"pid_alive\":true,"
-                                 "\"arena_base\":\"0x%llx\",\"arena_size\":%llu,\"arena_prot\":\"0x%x\","
+                                 "\"arena_base\":\"0x%llx\",\"arena_size\":%llu,\"arena_rw\":\"0x%llx\",\"arena_rw_size\":%llu,"
+                                 "\"rx_prot\":\"0x%x\",\"rw_prot\":\"0x%x\","
                                  "\"arena_rx_ok\":true,\"probe_verified\":true}\n",
                                  found_tid, (int)gpid,
                                  (unsigned long long)g_synapse_last_arena.arena_base,
                                  (unsigned long long)g_synapse_last_arena.arena_size,
-                                 (unsigned int)reused_prot);
+                                 (unsigned long long)g_synapse_last_arena.arena_rw,
+                                 (unsigned long long)g_synapse_last_arena.arena_rw_size,
+                                 (unsigned int)reused_rx_prot, (unsigned int)reused_rw_prot);
                         send_all(sock, resp, strlen(resp));
                     } else {
                     char wd_reason[128] = "";
@@ -3963,25 +3983,81 @@ static void *bridge_thread_fn(void *arg) {
                                         int arena_rx_ok = 0;
                                         int jit_fallback_checked = 0;
                                         int probe_verified = 0;
+                                        int rx_prot_val = reused_rx_prot, rw_prot_val = 0;
+                                        uint64_t final_rx_base = have_rx ? g_synapse_last_arena.arena_base : 0;
+                                        uint64_t final_rx_size = have_rx ? g_synapse_last_arena.arena_size : 0;
+                                        uint64_t final_rw_base = 0, final_rw_size = 0;
                                         pid_alive = synapse_is_pid_alive(gpid);
                                         int arena_vm_ok = (pid_alive && st_cur.state == 2 &&
                                                            synapse_is_arena_in_vmmap(gpid, st_cur.arena_base, SYNAPSE_ARENA_RX_SIZE));
                                         if (arena_vm_ok) {
-                                            if (kernel_set_vmem_protection(gpid, (intptr_t)st_cur.arena_base,
-                                                                           (size_t)SYNAPSE_ARENA_RX_SIZE, PROT_READ | PROT_EXEC) == 0 ||
-                                                kernel_mprotect(gpid, (intptr_t)st_cur.arena_base,
-                                                                (size_t)SYNAPSE_ARENA_RX_SIZE, PROT_READ | PROT_EXEC) == 0) {
+                                            if (!have_rx) {
+                                                /* First block becomes arena_rx (0x5) */
+                                                final_rx_base = st_cur.arena_base;
+                                                final_rx_size = st_cur.arena_size;
+                                                if (kernel_set_vmem_protection(gpid, (intptr_t)final_rx_base,
+                                                                               (size_t)SYNAPSE_ARENA_RX_SIZE, PROT_READ | PROT_EXEC) == 0 ||
+                                                    kernel_mprotect(gpid, (intptr_t)final_rx_base,
+                                                                    (size_t)SYNAPSE_ARENA_RX_SIZE, PROT_READ | PROT_EXEC) == 0) {
+                                                    if (synapse_query_arena_vmmap(gpid, final_rx_base, SYNAPSE_ARENA_RX_SIZE, &rx_prot_val) &&
+                                                        (rx_prot_val & 5) == 5) {
+                                                        arena_rx_ok = 1;
+                                                    }
+                                                }
+                                                /* Now allocate separate arena_rw (0x3) via second bootstrapper pass */
+                                                if (arena_rx_ok && synapse_is_pid_alive(gpid)) {
+                                                    SynapseState st_rw_init;
+                                                    memset(&st_rw_init, 0, sizeof(st_rw_init));
+                                                    st_rw_init.mmap_addr = mmap_addr;
+                                                    st_rw_init.orig_func = orig_func_va;
+                                                    if (code_needs_rx) {
+                                                        kernel_set_vmem_protection(gpid, rodata_pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ | PROT_EXEC);
+                                                    }
+                                                    if (mdbg_copyin(gpid, &st_rw_init, (intptr_t)state_va, sizeof(st_rw_init)) == 0 &&
+                                                        mdbg_copyin(gpid, &code_va, (intptr_t)got_slot_va, 8) == 0) {
+                                                        SynapseState st_rw_cur;
+                                                        memset(&st_rw_cur, 0, sizeof(st_rw_cur));
+                                                        for (int it2 = 0; it2 < 300; it2++) {
+                                                            usleep(10000);
+                                                            if (!synapse_is_pid_alive(gpid)) { pid_alive = 0; break; }
+                                                            if (mdbg_copyout(gpid, (intptr_t)state_va, &st_rw_cur, sizeof(st_rw_cur)) == 0 &&
+                                                                st_rw_cur.state == 2) {
+                                                                break;
+                                                            }
+                                                        }
+                                                        if (synapse_is_pid_alive(gpid)) {
+                                                            mdbg_copyin(gpid, &orig_func_va, (intptr_t)got_slot_va, 8);
+                                                        }
+                                                        if (code_needs_rx && synapse_is_pid_alive(gpid)) {
+                                                            if (kernel_set_vmem_protection(gpid, rodata_pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ) != 0) {
+                                                                kernel_mprotect(gpid, rodata_pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ);
+                                                            }
+                                                        }
+                                                        if (st_rw_cur.state == 2 &&
+                                                            st_rw_cur.arena_base != final_rx_base &&
+                                                            synapse_query_arena_vmmap(gpid, st_rw_cur.arena_base, sizeof(Rdr2HookState), &rw_prot_val) &&
+                                                            (rw_prot_val & 3) == 3 && !(rw_prot_val & 4)) {
+                                                            final_rw_base = st_rw_cur.arena_base;
+                                                            final_rw_size = st_rw_cur.arena_size;
+                                                        }
+                                                    }
+                                                }
+                                            } else {
+                                                /* Reused arena_rx (already 0x5); st_cur is our separate arena_rw (0x3) */
                                                 arena_rx_ok = 1;
-                                            } else if (hk && synapse_is_pid_alive(gpid)) {
-                                                intptr_t p_jit = kernel_dynlib_dlsym(gpid, hk, "sceKernelJitCreateSharedMemory");
-                                                if (p_jit > 0) jit_fallback_checked = 1;
+                                                if (st_cur.arena_base != final_rx_base &&
+                                                    synapse_query_arena_vmmap(gpid, st_cur.arena_base, sizeof(Rdr2HookState), &rw_prot_val) &&
+                                                    (rw_prot_val & 3) == 3 && !(rw_prot_val & 4)) {
+                                                    final_rw_base = st_cur.arena_base;
+                                                    final_rw_size = st_cur.arena_size;
+                                                }
                                             }
 
                                             const uint8_t probe_fn[6] = {0xB8, 0x35, 0x4E, 0x59, 0x53, 0xC3}; /* mov eax, 'SYN5'; ret */
                                             uint8_t probe_rd[6] = {0};
-                                            if (synapse_is_pid_alive(gpid) &&
-                                                mdbg_copyin(gpid, probe_fn, (intptr_t)st_cur.arena_base, sizeof(probe_fn)) == 0 &&
-                                                mdbg_copyout(gpid, (intptr_t)st_cur.arena_base, probe_rd, sizeof(probe_rd)) == 0 &&
+                                            if (synapse_is_pid_alive(gpid) && final_rx_base != 0 &&
+                                                mdbg_copyin(gpid, probe_fn, (intptr_t)final_rx_base, sizeof(probe_fn)) == 0 &&
+                                                mdbg_copyout(gpid, (intptr_t)final_rx_base, probe_rd, sizeof(probe_rd)) == 0 &&
                                                 memcmp(probe_fn, probe_rd, sizeof(probe_fn)) == 0) {
                                                 probe_verified = 1;
                                             }
@@ -3989,13 +4065,15 @@ static void *bridge_thread_fn(void *arg) {
                                         }
 
                                         int all_ok = (pid_alive && st_cur.state == 2 &&
-                                                      arena_vm_ok &&
-                                                      got_restored && arena_rx_ok && probe_verified);
+                                                      arena_vm_ok && got_restored && arena_rx_ok &&
+                                                      final_rw_base != 0 && probe_verified);
                                         if (all_ok) {
                                             g_synapse_last_arena.pid = gpid;
-                                            g_synapse_last_arena.arena_base = st_cur.arena_base;
-                                            g_synapse_last_arena.arena_size = st_cur.arena_size;
-                                            synapse_save_arena_state(gpid, st_cur.arena_base, st_cur.arena_size);
+                                            g_synapse_last_arena.arena_base = final_rx_base;
+                                            g_synapse_last_arena.arena_size = final_rx_size;
+                                            g_synapse_last_arena.arena_rw = final_rw_base;
+                                            g_synapse_last_arena.arena_rw_size = final_rw_size;
+                                            synapse_save_arena_state(gpid, final_rx_base, final_rx_size, final_rw_base, final_rw_size);
                                         }
                                         const char *arena_err = "";
                                         if (!all_ok) {
@@ -4004,18 +4082,21 @@ static void *bridge_thread_fn(void *arg) {
                                             else if (!arena_vm_ok) arena_err = "invalid arena_base from mmap";
                                             else if (!got_restored) arena_err = "failed restoring original GOT slot";
                                             else if (!arena_rx_ok) arena_err = "failed setting RX on arena_base";
+                                            else if (final_rw_base == 0) arena_err = "failed allocating separate RW arena_rw (0x3)";
                                             else if (!probe_verified) arena_err = "arena probe write/read verification failed";
                                             else arena_err = "synapse arena test failed";
                                         }
-                                        char resp[896];
+                                        char resp[1024];
                                         snprintf(resp, sizeof(resp),
                                                  "{\"ok\":%s,\"error\":\"%s\",\"title_id\":\"%s\",\"pid\":%d,\"pid_alive\":%s,"
                                                  "\"code_va\":\"0x%llx\",\"code_slack\":%llu,\"code_from_rodata\":%s,"
                                                  "\"state_va\":\"0x%llx\",\"state_slack\":%llu,"
                                                  "\"got_sym\":\"%s\",\"got_slot_va\":\"0x%llx\",\"got_restored\":%s,"
                                                  "\"state\":%llu,\"call_count\":%llu,\"waited_ms\":%d,"
-                                                 "\"arena_base\":\"0x%llx\",\"arena_size\":%llu,\"arena_rx_256k\":%s,"
-                                                 "\"jit_fallback_checked\":%s,\"probe_verified\":%s}\n",
+                                                 "\"arena_base\":\"0x%llx\",\"arena_size\":%llu,"
+                                                 "\"arena_rw\":\"0x%llx\",\"arena_rw_size\":%llu,"
+                                                 "\"rx_prot\":\"0x%x\",\"rw_prot\":\"0x%x\","
+                                                 "\"arena_rx_256k\":%s,\"jit_fallback_checked\":%s,\"probe_verified\":%s}\n",
                                                  all_ok ? "true" : "false", arena_err, found_tid, (int)gpid,
                                                  pid_alive ? "true" : "false",
                                                  (unsigned long long)code_va, (unsigned long long)code_slack,
@@ -4025,8 +4106,11 @@ static void *bridge_thread_fn(void *arg) {
                                                  got_restored ? "true" : "false",
                                                  (unsigned long long)st_cur.state,
                                                  (unsigned long long)st_cur.call_count, waited_ms,
-                                                 (unsigned long long)st_cur.arena_base,
-                                                 (unsigned long long)st_cur.arena_size,
+                                                 (unsigned long long)final_rx_base,
+                                                 (unsigned long long)final_rx_size,
+                                                 (unsigned long long)final_rw_base,
+                                                 (unsigned long long)final_rw_size,
+                                                 (unsigned int)rx_prot_val, (unsigned int)rw_prot_val,
                                                  arena_rx_ok ? "true" : "false",
                                                  jit_fallback_checked ? "true" : "false",
                                                  probe_verified ? "true" : "false");
@@ -4059,23 +4143,26 @@ static void *bridge_thread_fn(void *arg) {
                     if (g_synapse_last_arena.pid != gpid) {
                         synapse_load_arena_state();
                     }
-                    uint64_t arena_base = 0;
+                    uint64_t arena_base = 0, arena_rw_reg = 0;
                     if (g_synapse_last_arena.pid == gpid && g_synapse_last_arena.arena_base != 0) {
                         if (req_arena == 0 || req_arena == g_synapse_last_arena.arena_base) {
                             arena_base = g_synapse_last_arena.arena_base;
+                            arena_rw_reg = g_synapse_last_arena.arena_rw;
                         }
                     }
                     int pre_rx_prot = 0, pre_rw_prot = 0;
                     int vm_rx_ok = synapse_query_arena_vmmap(gpid, arena_base, SYNAPSE_ARENA_RX_SIZE, &pre_rx_prot);
-                    int vm_rw_ok = synapse_query_arena_vmmap(gpid, arena_base + SYNAPSE_ARENA_RX_SIZE, sizeof(Rdr2HookState), &pre_rw_prot);
-                    if (arena_base == 0 || !vm_rx_ok || !vm_rw_ok || (pre_rw_prot & 3) != 3) {
-                        char resp[384];
+                    int vm_rw_ok = synapse_query_arena_vmmap(gpid, arena_rw_reg, sizeof(Rdr2HookState), &pre_rw_prot);
+                    if (arena_base == 0 || arena_rw_reg == 0 || arena_base == arena_rw_reg ||
+                        !vm_rx_ok || !vm_rw_ok || (pre_rx_prot & 5) != 5 || (pre_rw_prot & 3) != 3 || (pre_rw_prot & 4) != 0) {
+                        char resp[448];
                         snprintf(resp, sizeof(resp),
-                                 "{\"ok\":false,\"error\":\"arena_base not registered for live pid or invalid vmmap\",\"pid\":%d,"
-                                 "\"reg_pid\":%d,\"reg_arena\":\"0x%llx\",\"req_arena\":\"0x%llx\","
+                                 "{\"ok\":false,\"error\":\"arena_rx/arena_rw not registered for live pid or invalid W^X vmmap\",\"pid\":%d,"
+                                 "\"reg_pid\":%d,\"reg_arena\":\"0x%llx\",\"reg_rw\":\"0x%llx\",\"req_arena\":\"0x%llx\","
                                  "\"pre_rx_prot\":\"0x%x\",\"pre_rw_prot\":\"0x%x\"}\n",
                                  (int)gpid, (int)g_synapse_last_arena.pid,
                                  (unsigned long long)g_synapse_last_arena.arena_base,
+                                 (unsigned long long)g_synapse_last_arena.arena_rw,
                                  (unsigned long long)req_arena,
                                  (unsigned int)pre_rx_prot, (unsigned int)pre_rw_prot);
                         send_all(sock, resp, strlen(resp));
@@ -4125,13 +4212,13 @@ static void *bridge_thread_fn(void *arg) {
                                 send_all(sock, resp, strlen(resp));
                             } else {
                                 uint64_t arena_rx = arena_base;
-                                uint64_t arena_rw = arena_base + SYNAPSE_ARENA_RX_SIZE;
+                                uint64_t arena_rw = arena_rw_reg;
                                 uint64_t arena_tramp_va = arena_rx + arena_tramp_off;
 
                                 Rdr2HookState *st_init = (Rdr2HookState *)calloc(1, sizeof(Rdr2HookState));
                                 uint8_t *pic_buf = (uint8_t *)malloc(RDR2_MENU_PIC_BLOB_LEN);
                                 int rw_ok = 0, rx_ok = 0, tramp_ok = 0, prol_patched = 0;
-                                int arena_prot = 0;
+                                int arena_prot = 0, rw_prot = 0;
                                 if (st_init && pic_buf) {
                                     st_init->orig_get_text = arena_tramp_va;
                                     st_init->mode = req_mode;
@@ -4166,7 +4253,9 @@ static void *bridge_thread_fn(void *arg) {
                                                 if (kernel_set_vmem_protection(gpid, (intptr_t)arena_rx, (size_t)SYNAPSE_ARENA_RX_SIZE, PROT_READ | PROT_EXEC) == 0 ||
                                                     kernel_mprotect(gpid, (intptr_t)arena_rx, (size_t)SYNAPSE_ARENA_RX_SIZE, PROT_READ | PROT_EXEC) == 0) {
                                                     if (synapse_query_arena_vmmap(gpid, arena_rx, SYNAPSE_ARENA_RX_SIZE, &arena_prot) &&
-                                                        (arena_prot & 5) == 5) {
+                                                        (arena_prot & 5) == 5 &&
+                                                        synapse_query_arena_vmmap(gpid, arena_rw, sizeof(Rdr2HookState), &rw_prot) &&
+                                                        (rw_prot & 3) == 3 && !(rw_prot & 4)) {
                                                         rx_ok = 1;
                                                     }
                                                 }
@@ -4213,13 +4302,15 @@ static void *bridge_thread_fn(void *arg) {
                                 free(st_init);
                                 free(pic_buf);
 
-                                char resp[576];
+                                char resp[640];
                                 snprintf(resp, sizeof(resp),
                                          "{\"ok\":%s,\"title_id\":\"%s\",\"pid\":%d,\"arena_rx\":\"0x%llx\",\"arena_rw\":\"0x%llx\","
-                                         "\"arena_prot\":\"0x%x\",\"arena_tramp\":\"0x%llx\",\"tramp_va\":\"0x%llx\",\"orig_fn\":\"0x%llx\",\"mode\":%u,\"pic_bytes\":%zu,\"prologue_patched\":%s}\n",
+                                         "\"pre_rx_prot\":\"0x%x\",\"pre_rw_prot\":\"0x%x\",\"arena_prot\":\"0x%x\",\"rw_prot\":\"0x%x\","
+                                         "\"arena_tramp\":\"0x%llx\",\"tramp_va\":\"0x%llx\",\"orig_fn\":\"0x%llx\",\"mode\":%u,\"pic_bytes\":%zu,\"prologue_patched\":%s}\n",
                                          prol_patched ? "true" : "false", found_tid, (int)gpid,
                                          (unsigned long long)arena_rx, (unsigned long long)arena_rw,
-                                         (unsigned int)arena_prot,
+                                         (unsigned int)pre_rx_prot, (unsigned int)pre_rw_prot,
+                                         (unsigned int)arena_prot, (unsigned int)rw_prot,
                                          (unsigned long long)arena_tramp_va,
                                          (unsigned long long)tramp_va, (unsigned long long)orig_fn_va,
                                          req_mode, RDR2_MENU_PIC_BLOB_LEN, prol_patched ? "true" : "false");
@@ -4254,11 +4345,17 @@ static void *bridge_thread_fn(void *arg) {
                 uint64_t arena_rw = g_rdr2_hook.arena_rw;
                 pid_t gpid = g_rdr2_hook.pid;
                 uint64_t req_arena = json_get_u64_hex(line, "arena_base", 0);
-                if (req_arena != 0) arena_rw = req_arena + SYNAPSE_ARENA_RX_SIZE;
                 if (gpid <= 0) {
                     char ftid[16] = "";
                     gpid = afr_find_game_pid("", ftid, sizeof(ftid));
                 }
+                if (arena_rw == 0 && gpid > 0) {
+                    if (g_synapse_last_arena.pid != gpid) synapse_load_arena_state();
+                    if (g_synapse_last_arena.pid == gpid && g_synapse_last_arena.arena_rw != 0) {
+                        arena_rw = g_synapse_last_arena.arena_rw;
+                    }
+                }
+                if (req_arena != 0 && arena_rw == 0) arena_rw = req_arena + SYNAPSE_ARENA_RX_SIZE;
                 if (gpid <= 0 || !synapse_is_pid_alive(gpid) || arena_rw == 0) {
                     const char *err = "{\"ok\":false,\"error\":\"no active RDR2 hook state\"}\n";
                     send_all(sock, err, strlen(err));
