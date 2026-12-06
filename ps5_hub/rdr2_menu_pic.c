@@ -304,6 +304,8 @@ static int64_t pic_gfile_len(Rdr2MemGFile *f) { return f ? (int64_t)f->size : 0;
 
 static int32_t pic_gfile_read(Rdr2MemGFile *f, uint8_t *dst, int32_t num_bytes) {
     if (!f || !dst || num_bytes <= 0 || !f->data) return 0;
+    Rdr2HookState *st = rdr2_get_state();
+    if (st) __atomic_fetch_add(&st->font_read_hits, 1, __ATOMIC_RELAXED);
     if (f->pos >= f->size) return 0;
     uint64_t avail = f->size - f->pos;
     uint64_t n = ((uint64_t)num_bytes < avail) ? (uint64_t)num_bytes : avail;
@@ -327,7 +329,7 @@ static int64_t pic_gfile_avail(Rdr2MemGFile *f) {
     return (int64_t)(f->size - f->pos);
 }
 
-static int64_t pic_gfile_seek(Rdr2MemGFile *f, int64_t offset, int32_t origin) {
+static int64_t pic_gfile_seek64(Rdr2MemGFile *f, int64_t offset, int32_t origin) {
     if (!f) return -1;
     int64_t target = 0;
     if (origin == 0) target = offset;
@@ -340,17 +342,93 @@ static int64_t pic_gfile_seek(Rdr2MemGFile *f, int64_t offset, int32_t origin) {
     return target;
 }
 
-static void *pic_opener_open_file(void *opener, const char *purl, int32_t flags, int32_t mode) {
-    (void)opener; (void)purl; (void)flags; (void)mode;
-    Rdr2HookState *st = rdr2_get_state();
+static int32_t pic_gfile_seek32(Rdr2MemGFile *f, int32_t offset, int32_t origin) {
+    return (int32_t)pic_gfile_seek64(f, (int64_t)offset, origin);
+}
+
+static Rdr2MemGFile *pic_alloc_mem_gfile(Rdr2HookState *st) {
     if (!st || !st->font_gfx_va || st->font_gfx_size == 0) return NULL;
-    st->mem_gfile.pos = 0;
-    st->mem_gfile.ref = 0x100000;
-    return &st->mem_gfile;
+    uint32_t idx = __atomic_fetch_add(&st->gfile_next, 1, __ATOMIC_RELAXED) & 3U;
+    Rdr2MemGFile *gf = (idx == 0) ? &st->mem_gfile : &st->mem_gfiles[idx];
+    gf->vtable = (uint64_t)(uintptr_t)st->gfile_vtable;
+    gf->ref = 0x100000;
+    gf->data = st->font_gfx_va;
+    gf->size = (uint64_t)st->font_gfx_size;
+    gf->pos = 0;
+    if (gf->path[0] == '\0') {
+        const char *p = "font_lib_efigs.gfx";
+        for (size_t i = 0; i < 19; i++) gf->path[i] = p[i];
+    }
+    __atomic_fetch_add(&st->font_open_hits, 1, __ATOMIC_RELAXED);
+    return gf;
+}
+
+typedef int64_t (*opener_mtime_fn_t)(void *, const char *);
+typedef void *(*opener_open_fn_t)(void *, const char *, int32_t, int32_t);
+typedef void *(*opener_open_ex_fn_t)(void *, const char *, void *, int32_t, int32_t);
+typedef uint64_t (*opener_slot5_fn_t)(void *, uint64_t, uint64_t, uint64_t);
+
+static int64_t pic_opener_get_modify_time(void *opener, const char *purl) {
+    (void)opener;
+    Rdr2HookState *st = rdr2_get_state();
+    if (purl && pic_strstr_ci(purl, "font_lib_efigs")) {
+        return 1;
+    }
+    if (st && st->orig_opener_va) {
+        uint64_t *vt = *(uint64_t **)(uintptr_t)st->orig_opener_va;
+        if (vt && vt[3]) {
+            return ((opener_mtime_fn_t)(uintptr_t)vt[3])((void *)(uintptr_t)st->orig_opener_va, purl);
+        }
+    }
+    return -1;
+}
+
+static void *pic_opener_open_file(void *opener, const char *purl, int32_t flags, int32_t mode) {
+    (void)opener;
+    Rdr2HookState *st = rdr2_get_state();
+    if (!st) return NULL;
+    if (purl && pic_strstr_ci(purl, "font_lib_efigs")) {
+        return pic_alloc_mem_gfile(st);
+    }
+    if (st->orig_opener_va) {
+        uint64_t *vt = *(uint64_t **)(uintptr_t)st->orig_opener_va;
+        if (vt && vt[2]) {
+            return ((opener_open_fn_t)(uintptr_t)vt[2])((void *)(uintptr_t)st->orig_opener_va, purl, flags, mode);
+        }
+    }
+    return NULL;
+}
+
+static void *pic_opener_open_file_ex(void *opener, const char *purl, void *plog, int32_t flags, int32_t mode) {
+    (void)opener;
+    Rdr2HookState *st = rdr2_get_state();
+    if (!st) return NULL;
+    if (purl && pic_strstr_ci(purl, "font_lib_efigs")) {
+        return pic_alloc_mem_gfile(st);
+    }
+    if (st->orig_opener_va) {
+        uint64_t *vt = *(uint64_t **)(uintptr_t)st->orig_opener_va;
+        if (vt && vt[4]) {
+            return ((opener_open_ex_fn_t)(uintptr_t)vt[4])((void *)(uintptr_t)st->orig_opener_va, purl, plog, flags, mode);
+        }
+    }
+    return NULL;
+}
+
+static uint64_t pic_opener_slot5(void *opener, uint64_t a1, uint64_t a2, uint64_t a3) {
+    (void)opener;
+    Rdr2HookState *st = rdr2_get_state();
+    if (st && st->orig_opener_va) {
+        uint64_t *vt = *(uint64_t **)(uintptr_t)st->orig_opener_va;
+        if (vt && vt[5]) {
+            return ((opener_slot5_fn_t)(uintptr_t)vt[5])((void *)(uintptr_t)st->orig_opener_va, a1, a2, a3);
+        }
+    }
+    return 0;
 }
 
 static void pic_init_gfile_vtables(Rdr2HookState *st) {
-    if (st->gfile_vtable[11] != 0) return;
+    if (st->gfile_vtable[11] != 0 && st->opener_vtable[4] != 0) return;
     st->gfile_vtable[0]  = (uint64_t)(uintptr_t)pic_gfile_ret0;
     st->gfile_vtable[1]  = (uint64_t)(uintptr_t)pic_gfile_ret0;
     st->gfile_vtable[2]  = (uint64_t)(uintptr_t)pic_gfile_get_path;
@@ -366,16 +444,20 @@ static void pic_init_gfile_vtables(Rdr2HookState *st) {
     st->gfile_vtable[12] = (uint64_t)(uintptr_t)pic_gfile_skip;
     st->gfile_vtable[13] = (uint64_t)(uintptr_t)pic_gfile_avail;
     st->gfile_vtable[14] = (uint64_t)(uintptr_t)pic_gfile_ret1;
-    st->gfile_vtable[15] = (uint64_t)(uintptr_t)pic_gfile_seek;
-    st->gfile_vtable[16] = (uint64_t)(uintptr_t)pic_gfile_seek;
+    st->gfile_vtable[15] = (uint64_t)(uintptr_t)pic_gfile_seek32;
+    st->gfile_vtable[16] = (uint64_t)(uintptr_t)pic_gfile_seek64;
     st->gfile_vtable[17] = (uint64_t)(uintptr_t)pic_gfile_ret0;
     st->gfile_vtable[18] = (uint64_t)(uintptr_t)pic_gfile_ret0;
     st->gfile_vtable[19] = (uint64_t)(uintptr_t)pic_gfile_ret1;
 
     st->opener_vtable[0] = (uint64_t)(uintptr_t)pic_gfile_ret0;
     st->opener_vtable[1] = (uint64_t)(uintptr_t)pic_gfile_ret0;
-    st->opener_vtable[2] = (uint64_t)(uintptr_t)pic_gfile_ret1;
-    st->opener_vtable[3] = (uint64_t)(uintptr_t)pic_opener_open_file;
+    st->opener_vtable[2] = (uint64_t)(uintptr_t)pic_opener_open_file;
+    st->opener_vtable[3] = (uint64_t)(uintptr_t)pic_opener_get_modify_time;
+    st->opener_vtable[4] = (uint64_t)(uintptr_t)pic_opener_open_file_ex;
+    st->opener_vtable[5] = (uint64_t)(uintptr_t)pic_opener_slot5;
+    st->opener_vtable[6] = (uint64_t)(uintptr_t)pic_gfile_ret0;
+    st->opener_vtable[7] = (uint64_t)(uintptr_t)pic_gfile_ret0;
 
     st->mem_gfile.vtable = (uint64_t)(uintptr_t)st->gfile_vtable;
     st->mem_gfile.ref = 0x100000;
@@ -415,15 +497,27 @@ uint64_t rdr2_hook_entry_2(uint64_t rdi, uint64_t rsi, uint64_t rdx,
             }
             st->last_gfx_url[k] = '\0';
         }
-        if (st->font_gfx_va && st->font_gfx_size > 0 && purl && pic_strstr_ci(purl, "font_lib_efigs")) {
+        if (st->font_gfx_va && st->font_gfx_size > 0 &&
+            __atomic_load_n(&st->font_create_fail, __ATOMIC_RELAXED) < 2 &&
+            purl && pic_strstr_ci(purl, "font_lib_efigs")) {
             uint64_t state_bag = *(const uint64_t *)(uintptr_t)(rdi + 0x10ULL);
             if (state_bag) {
                 pic_init_gfile_vtables(st);
                 uint64_t orig_opener = *(volatile uint64_t *)(uintptr_t)(state_bag + 0x10ULL);
+                if (orig_opener && orig_opener != (uint64_t)(uintptr_t)&st->fake_opener) {
+                    st->orig_opener_va = orig_opener;
+                }
                 *(volatile uint64_t *)(uintptr_t)(state_bag + 0x10ULL) = (uint64_t)(uintptr_t)&st->fake_opener;
                 __atomic_fetch_add(&st->font_hits, 1, __ATOMIC_RELAXED);
                 uint64_t ret = ((rdr2_gfx_fn_t)(uintptr_t)st->orig_get_text_2)(rdi, rsi, rdx, rcx, r8, r9);
-                *(volatile uint64_t *)(uintptr_t)(state_bag + 0x10ULL) = orig_opener;
+                if (orig_opener && orig_opener != (uint64_t)(uintptr_t)&st->fake_opener) {
+                    *(volatile uint64_t *)(uintptr_t)(state_bag + 0x10ULL) = orig_opener;
+                }
+                if (ret != 0) {
+                    __atomic_fetch_add(&st->font_create_ok, 1, __ATOMIC_RELAXED);
+                } else {
+                    __atomic_fetch_add(&st->font_create_fail, 1, __ATOMIC_RELAXED);
+                }
                 return ret;
             }
         }

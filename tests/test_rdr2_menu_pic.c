@@ -33,6 +33,17 @@ static int has_pfb_utf8(const char *s) {
     return 0;
 }
 
+static uint64_t g_mock_create_ret = 1;
+static void *g_mock_create_last_opener = NULL;
+
+static uint64_t mock_orig_create_movie(uint64_t rdi, uint64_t rsi, uint64_t rdx,
+                                       uint64_t rcx, uint64_t r8, uint64_t r9) {
+    (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9;
+    uint64_t state_bag = *(const uint64_t *)(uintptr_t)(rdi + 0x10ULL);
+    g_mock_create_last_opener = state_bag ? *(void *const *)(uintptr_t)(state_bag + 0x10ULL) : NULL;
+    return g_mock_create_ret;
+}
+
 static const char *mock_orig_ctext_get(uint64_t rdi, uint64_t rsi, uint64_t rdx,
                                         uint64_t rcx, uint64_t r8, uint64_t r9) {
     (void)rdi; (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9;
@@ -102,29 +113,67 @@ int main(void) {
     const char *footer_res = (const char *)(uintptr_t)rdr2_hook_entry_1(0x1234, 0, 0, 0, 0, 0);
     assert(footer_res != NULL && has_pfb_utf8(footer_res));
 
-    /* 5c. Test GFile vtable simulation (GFX header + Tell + Seek + Read + Release) */
+    /* 5c. Test GFile + GFxFileOpener vtable simulation (OpenFileEx at slot 4, GetFileModifyTime at slot 3, Seek32, Read, forwarding) */
     static const uint8_t fake_gfx[16] = {'G', 'F', 'X', 8, 16, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8};
     st.font_gfx_va = (uint64_t)(uintptr_t)fake_gfx;
     st.font_gfx_size = sizeof(fake_gfx);
     memcpy(st.mem_gfile.path, "font_lib_efigs.gfx", 19);
     pic_init_gfile_vtables(&st);
+    typedef int64_t (*mtime_fn_t)(void *, const char *);
     typedef void *(*open_fn_t)(void *, const char *, int32_t, int32_t);
+    typedef void *(*open_ex_fn_t)(void *, const char *, void *, int32_t, int32_t);
     typedef int32_t (*read_fn_t)(void *, uint8_t *, int32_t);
     typedef int64_t (*tell_fn_t)(void *);
-    typedef int64_t (*seek_fn_t)(void *, int64_t, int32_t);
+    typedef int32_t (*seek32_fn_t)(void *, int32_t, int32_t);
     typedef int64_t (*rel_fn_t)(void *);
-    Rdr2MemGFile *gf = (Rdr2MemGFile *)((open_fn_t)(uintptr_t)st.opener_vtable[3])(&st.fake_opener, "font_lib_efigs.gfx", 0, 0);
+    assert(((mtime_fn_t)(uintptr_t)st.opener_vtable[3])(&st.fake_opener, "font_lib_efigs.gfx") == 1);
+    Rdr2MemGFile *gf = (Rdr2MemGFile *)((open_ex_fn_t)(uintptr_t)st.opener_vtable[4])(&st.fake_opener, "font_lib_efigs.gfx", NULL, 0x21, 0x1b6);
     assert(gf == &st.mem_gfile);
+    assert(st.font_open_hits == 1);
     assert(((tell_fn_t)(uintptr_t)st.gfile_vtable[5])(gf) == 0);
     assert(((tell_fn_t)(uintptr_t)st.gfile_vtable[7])(gf) == 16);
     uint8_t hdr_rd[4] = {0};
     assert(((read_fn_t)(uintptr_t)st.gfile_vtable[11])(gf, hdr_rd, 4) == 4);
     assert(hdr_rd[0] == 'G' && hdr_rd[1] == 'F' && hdr_rd[2] == 'X' && hdr_rd[3] == 8);
     assert(((tell_fn_t)(uintptr_t)st.gfile_vtable[5])(gf) == 4);
-    assert(((seek_fn_t)(uintptr_t)st.gfile_vtable[15])(gf, 8, 0) == 8);
+    assert(((seek32_fn_t)(uintptr_t)st.gfile_vtable[15])(gf, 8, 0) == 8);
+    assert(((seek32_fn_t)(uintptr_t)st.gfile_vtable[15])(gf, -2, 1) == 6);
+    assert(((seek32_fn_t)(uintptr_t)st.gfile_vtable[15])(gf, 8, 0) == 8);
     assert(((read_fn_t)(uintptr_t)st.gfile_vtable[11])(gf, hdr_rd, 4) == 4);
+    assert(st.font_read_hits == 2);
     assert(hdr_rd[0] == 1 && hdr_rd[1] == 2 && hdr_rd[2] == 3 && hdr_rd[3] == 4);
     assert(((rel_fn_t)(uintptr_t)st.gfile_vtable[1])(gf) == 0);
+    Rdr2MemGFile *gf2 = (Rdr2MemGFile *)((open_fn_t)(uintptr_t)st.opener_vtable[2])(&st.fake_opener, "font_lib_efigs.gfx", 0, 0);
+    assert(gf2 == &st.mem_gfiles[1] && st.font_open_hits == 2);
+    assert(((open_ex_fn_t)(uintptr_t)st.opener_vtable[4])(&st.fake_opener, "other_movie.gfx", NULL, 0x21, 0x1b6) == NULL);
+
+    /* 5d. Test rdr2_hook_entry_2 font_create_ok / font_create_fail and >=2 freeze guard */
+    struct { uint64_t pad0; uint64_t pad1; uint64_t opener; } mock_bag = {0, 0, 0x12345678ULL};
+    struct { uint64_t pad0; uint64_t pad1; uint64_t state_bag; } mock_loader = {0, 0, (uint64_t)(uintptr_t)&mock_bag};
+    struct { uint8_t hdr[0x0C]; char url[32]; } mock_node;
+    memset(&mock_node, 0, sizeof(mock_node));
+    memcpy(mock_node.url, "font_lib_efigs.swf", 19);
+    struct { uint64_t pad0; uint64_t gf_str; } mock_url = {0, (uint64_t)(uintptr_t)&mock_node};
+    st.orig_get_text_2 = (uint64_t)(uintptr_t)mock_orig_create_movie;
+
+    g_mock_create_ret = 0xCAFE;
+    assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)&mock_url, 0, 0, 0, 0) == 0xCAFE);
+    assert(g_mock_create_last_opener == &st.fake_opener);
+    assert(mock_bag.opener == 0x12345678ULL);
+    assert(st.font_create_ok == 1 && st.font_create_fail == 0);
+
+    g_mock_create_ret = 0;
+    assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)&mock_url, 0, 0, 0, 0) == 0);
+    assert(st.font_create_fail == 1);
+    assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)&mock_url, 0, 0, 0, 0) == 0);
+    assert(st.font_create_fail == 2);
+
+    /* Guard active (font_create_fail >= 2): must bypass fake_opener and pass original opener directly */
+    uint32_t prev_font_hits = st.font_hits;
+    g_mock_create_ret = 0xBEEF;
+    assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)&mock_url, 0, 0, 0, 0) == 0xBEEF);
+    assert(g_mock_create_last_opener == (void *)0x12345678ULL);
+    assert(st.font_hits == prev_font_hits);
 
     /* NULL / len==0 safety */
     assert(rdr2_hook_entry_0(0, 0, 0, 0, 0, 0) == 1);

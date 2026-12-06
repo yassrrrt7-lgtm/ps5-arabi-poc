@@ -4450,9 +4450,218 @@ static void *bridge_thread_fn(void *arg) {
                 uint64_t arena_rw = g_rdr2_hook.arena_rw;
                 pid_t gpid = g_rdr2_hook.pid;
                 uint64_t req_arena = json_get_u64_hex(line, "arena_base", 0);
+                long long new_mode_ll = json_get_ll(line, "mode", -1);
                 if (gpid <= 0) {
                     char ftid[16] = "";
                     gpid = afr_find_game_pid("", ftid, sizeof(ftid));
+                }
+                if (new_mode_ll == 12 && gpid > 0 && synapse_is_pid_alive(gpid)) {
+                    uint64_t mapbase = 0, first_vaddr = 0;
+                    int from_file = 0;
+                    Elf64_Ehdr ehdr;
+                    Elf64_Phdr phdrs[64];
+                    char err_msg[256] = "";
+                    StrBuf sb = {0};
+                    sb_append(&sb, "{\"ok\":true,\"mode\":12");
+                    if (synapse_find_eboot_layout(gpid, &mapbase, &ehdr, phdrs, &first_vaddr, &from_file, err_msg, sizeof(err_msg)) == 0) {
+                        uint64_t slide = (mapbase >= 0x400000ULL) ? (mapbase - 0x400000ULL) : 0;
+                        uint64_t p_mgr = 0, p_ctx = 0, p_bag = 0, p_loader = 0;
+                        mdbg_copyout(gpid, (intptr_t)(0x88b4fd8ULL + slide), &p_mgr, sizeof(p_mgr));
+                        if (p_mgr > 0x10000ULL) mdbg_copyout(gpid, (intptr_t)(p_mgr + 8ULL), &p_ctx, sizeof(p_ctx));
+                        if (p_ctx > 0x10000ULL) {
+                            mdbg_copyout(gpid, (intptr_t)(p_ctx + 0x10ULL), &p_bag, sizeof(p_bag));
+                            mdbg_copyout(gpid, (intptr_t)(p_ctx + 0x18ULL), &p_loader, sizeof(p_loader));
+                        }
+                        char tmp[256];
+                        snprintf(tmp, sizeof(tmp), ",\"slide\":\"0x%llx\",\"p_mgr\":\"0x%llx\",\"p_ctx\":\"0x%llx\",\"p_bag\":\"0x%llx\",\"p_loader\":\"0x%llx\"",
+                                 (unsigned long long)slide, (unsigned long long)p_mgr, (unsigned long long)p_ctx,
+                                 (unsigned long long)p_bag, (unsigned long long)p_loader);
+                        sb_append(&sb, tmp);
+
+                        /* Read StateBag slots on p_bag, p_loader+0x10, and p_loader+0x30..+0xb0 */
+                        uint64_t bags[3] = {p_bag, (p_loader > 0x10000ULL) ? (p_loader + 0x10ULL) : 0, (p_loader > 0x10000ULL) ? (p_loader + 0x30ULL) : 0};
+                        uint64_t font_map_va = 0, font_lib_va = 0;
+                        sb_append(&sb, ",\"states\":[");
+                        int first_st = 1;
+                        for (int bi = 0; bi < 3; bi++) {
+                            if (bags[bi] <= 0x10000ULL || bags[bi] >= 0x800000000000ULL) continue;
+                            uint64_t bag_q[16] = {0};
+                            if (mdbg_copyout(gpid, (intptr_t)bags[bi], bag_q, sizeof(bag_q)) != 0) continue;
+                            for (int si = 0; si < 16; si++) {
+                                uint64_t stp = bag_q[si];
+                                if (stp <= 0x10000ULL || stp >= 0x800000000000ULL) continue;
+                                uint64_t st_hdr[4] = {0};
+                                if (mdbg_copyout(gpid, (intptr_t)stp, st_hdr, sizeof(st_hdr)) != 0) continue;
+                                uint32_t st_type = (uint32_t)(st_hdr[1] >> 32);
+                                if (st_type == 0x15U && !font_map_va) font_map_va = stp;
+                                if (st_type == 0x13U && !font_lib_va) font_lib_va = stp;
+                                if (st_type > 0 && st_type <= 0x30) {
+                                    snprintf(tmp, sizeof(tmp), "%s{\"bag\":%d,\"slot\":%d,\"va\":\"0x%llx\",\"vt\":\"0x%llx\",\"type\":\"0x%x\"}",
+                                             first_st ? "" : ",", bi, si, (unsigned long long)stp,
+                                             (unsigned long long)st_hdr[0], (unsigned int)st_type);
+                                    sb_append(&sb, tmp);
+                                    first_st = 0;
+                                }
+                            }
+                        }
+                        sb_append(&sb, "]");
+
+                        /* Dump raw qwords of font_map_va & font_lib_va + follow GFxFontLib MovieDataDefs */
+                        uint64_t fm_q[6] = {0}, fl_q[6] = {0};
+                        if (font_map_va > 0x10000ULL) mdbg_copyout(gpid, (intptr_t)font_map_va, fm_q, sizeof(fm_q));
+                        if (font_lib_va > 0x10000ULL) mdbg_copyout(gpid, (intptr_t)font_lib_va, fl_q, sizeof(fl_q));
+                        snprintf(tmp, sizeof(tmp),
+                                 ",\"fm_q\":[\"0x%llx\",\"0x%llx\",\"0x%llx\",\"0x%llx\"],"
+                                 "\"fl_q\":[\"0x%llx\",\"0x%llx\",\"0x%llx\",\"0x%llx\"]",
+                                 (unsigned long long)fm_q[0], (unsigned long long)fm_q[1], (unsigned long long)fm_q[2], (unsigned long long)fm_q[3],
+                                 (unsigned long long)fl_q[0], (unsigned long long)fl_q[1], (unsigned long long)fl_q[2], (unsigned long long)fl_q[3]);
+                        sb_append(&sb, tmp);
+
+                        /* Read p_mgr + 0x28 (fwuiFontMgr array from 0x5495335) or fl_q[2] (GFxFontLibImpl) */
+                        sb_append(&sb, ",\"font_lib_defs\":[");
+                        if (fl_q[2] > 0x10000ULL && fl_q[2] < 0x800000000000ULL) {
+                            uint64_t fl_impl[4] = {0};
+                            if (mdbg_copyout(gpid, (intptr_t)fl_q[2], fl_impl, sizeof(fl_impl)) == 0 &&
+                                fl_impl[0] > 0x10000ULL && fl_impl[0] < 0x800000000000ULL && fl_impl[1] > 0 && fl_impl[1] <= 32) {
+                                uint64_t defs[32] = {0};
+                                if (mdbg_copyout(gpid, (intptr_t)fl_impl[0], defs, (size_t)(fl_impl[1] * 8ULL)) == 0) {
+                                    for (uint64_t di = 0; di < fl_impl[1]; di++) {
+                                        /* In LoadTaskData, +0x70 is GString FileURL (check 0x54db255!) */
+                                        uint64_t u_ptr = 0;
+                                        char u_str[96] = "";
+                                        if (defs[di] > 0x10000ULL && defs[di] < 0x800000000000ULL) {
+                                            mdbg_copyout(gpid, (intptr_t)(defs[di] + 0x70ULL), &u_ptr, sizeof(u_ptr));
+                                            uint64_t un = u_ptr & ~3ULL;
+                                            if (un > 0x10000ULL && un < 0x800000000000ULL) {
+                                                mdbg_copyout(gpid, (intptr_t)(un + 0x0CULL), u_str, sizeof(u_str) - 1);
+                                            }
+                                        }
+                                        if (di > 0) sb_append(&sb, ",");
+                                        sb_append(&sb, "{\"def\":\"0x");
+                                        snprintf(tmp, sizeof(tmp), "%llx", (unsigned long long)defs[di]);
+                                        sb_append(&sb, tmp);
+                                        sb_append(&sb, "\",\"url\":");
+                                        sb_append_json_escaped(&sb, u_str);
+                                        sb_append(&sb, "}");
+                                    }
+                                }
+                            }
+                        }
+                        sb_append(&sb, "]");
+
+                        /* Read font_lib_efigs MovieDef via 0x88b4fc0 / 0x88b4f48 / 0x88b4f5c (from 0x5493d73) */
+                        int32_t fl_idx = -1;
+                        uint32_t fl_stride = 0;
+                        uint64_t fl_base = 0, fl_entry = 0, fl_mdef = 0, fl_pdef = 0;
+                        mdbg_copyout(gpid, (intptr_t)(0x88b4fc0ULL + slide), &fl_idx, sizeof(fl_idx));
+                        mdbg_copyout(gpid, (intptr_t)(0x88b4f5cULL + slide), &fl_stride, sizeof(fl_stride));
+                        mdbg_copyout(gpid, (intptr_t)(0x88b4f48ULL + slide), &fl_base, sizeof(fl_base));
+                        if (fl_idx >= 0 && fl_idx < 1024 && fl_stride > 0 && fl_base > 0x10000ULL && fl_base < 0x800000000000ULL) {
+                            mdbg_copyout(gpid, (intptr_t)(fl_base + (uint64_t)fl_idx * (uint64_t)fl_stride), &fl_entry, sizeof(fl_entry));
+                            if (fl_entry > 0x10000ULL && fl_entry < 0x800000000000ULL) {
+                                mdbg_copyout(gpid, (intptr_t)(fl_entry + 0x10ULL), &fl_mdef, sizeof(fl_mdef));
+                            }
+                        }
+                        if (fl_mdef > 0x10000ULL && fl_mdef < 0x800000000000ULL) {
+                            uint64_t holder = 0;
+                            mdbg_copyout(gpid, (intptr_t)(fl_mdef + 0x38ULL), &holder, sizeof(holder));
+                            if (holder > 0x10000ULL && holder < 0x800000000000ULL) {
+                                mdbg_copyout(gpid, (intptr_t)(holder + 0x18ULL), &fl_pdef, sizeof(fl_pdef));
+                            }
+                        }
+                        snprintf(tmp, sizeof(tmp), ",\"fl_idx\":%d,\"fl_stride\":%u,\"fl_base\":\"0x%llx\",\"fl_entry\":\"0x%llx\",\"fl_mdef\":\"0x%llx\",\"fl_pdef\":\"0x%llx\"",
+                                 fl_idx, fl_stride, (unsigned long long)fl_base, (unsigned long long)fl_entry,
+                                 (unsigned long long)fl_mdef, (unsigned long long)fl_pdef);
+                        sb_append(&sb, tmp);
+                        /* flm_q[0] (0x1579a01970) is GFxMovieDefImpl*! Follow +0x38 -> +0x18 (pDataDef) */
+                        uint64_t real_mdef = 0, real_holder = 0, real_pdef = 0;
+                        if (fl_mdef > 0x10000ULL && fl_mdef < 0x800000000000ULL) {
+                            mdbg_copyout(gpid, (intptr_t)fl_mdef, &real_mdef, sizeof(real_mdef));
+                        }
+                        if (real_mdef > 0x10000ULL && real_mdef < 0x800000000000ULL) {
+                            mdbg_copyout(gpid, (intptr_t)(real_mdef + 0x38ULL), &real_holder, sizeof(real_holder));
+                        }
+                        if (real_holder > 0x10000ULL && real_holder < 0x800000000000ULL) {
+                            mdbg_copyout(gpid, (intptr_t)(real_holder + 0x18ULL), &real_pdef, sizeof(real_pdef));
+                        }
+                        snprintf(tmp, sizeof(tmp), ",\"real_mdef\":\"0x%llx\",\"real_holder\":\"0x%llx\",\"real_pdef\":\"0x%llx\"",
+                                 (unsigned long long)real_mdef, (unsigned long long)real_holder, (unsigned long long)real_pdef);
+                        sb_append(&sb, tmp);
+                        /* Scan pq[8] (0x1579a66050) & real_pdef + 0x100..0x300 for font / $ strings */
+                        sb_append(&sb, ",\"pdef_q\":[");
+                        if (real_pdef > 0x10000ULL && real_pdef < 0x800000000000ULL) {
+                            uint64_t pq[80] = {0};
+                            if (mdbg_copyout(gpid, (intptr_t)real_pdef, pq, sizeof(pq)) == 0) {
+                                for (int qi = 0; qi < 16; qi++) {
+                                    snprintf(tmp, sizeof(tmp), "%s\"0x%llx\"", qi ? "," : "", (unsigned long long)pq[qi]);
+                                    sb_append(&sb, tmp);
+                                }
+                                sb_append(&sb, "],\"gfx_fonts\":[");
+                                int first_fe = 1;
+                                /* Scan pq[8] (up to 256KB in 4KB pages) for NUL-terminated $name strings */
+                                if (pq[8] > 0x10000ULL && pq[8] < 0x800000000000ULL) {
+                                    uint8_t *pbuf = (uint8_t *)malloc(262144);
+                                    if (pbuf) {
+                                        size_t plen = 0;
+                                        for (size_t off = 0; off < 262144; off += 4096) {
+                                            if (mdbg_copyout(gpid, (intptr_t)(pq[8] + off), pbuf + off, 4096) != 0) {
+                                                memset(pbuf + off, 0, 4096);
+                                                break;
+                                            }
+                                            plen = off + 4096;
+                                        }
+                                        for (size_t i = 0; i + 4 < plen; i++) {
+                                            if (pbuf[i] == '$' && ((pbuf[i + 1] >= 'A' && pbuf[i + 1] <= 'Z') || (pbuf[i + 1] >= 'a' && pbuf[i + 1] <= 'z'))) {
+                                                size_t j = i + 1;
+                                                while (j < plen && j - i < 40 && ((pbuf[j] >= 'A' && pbuf[j] <= 'Z') || (pbuf[j] >= 'a' && pbuf[j] <= 'z') || (pbuf[j] >= '0' && pbuf[j] <= '9') || pbuf[j] == '_')) j++;
+                                                if (j - i >= 3 && j < plen && pbuf[j] == 0) {
+                                                    char fnbuf[44];
+                                                    memcpy(fnbuf, pbuf + i, j - i);
+                                                    fnbuf[j - i] = '\0';
+                                                    if (!first_fe) sb_append(&sb, ",");
+                                                    sb_append_json_escaped(&sb, fnbuf);
+                                                    first_fe = 0;
+                                                }
+                                            }
+                                        }
+                                        free(pbuf);
+                                    }
+                                }
+                                /* Also check GHash tables at pq[32..79] */
+                                for (int qi = 32; qi < 80; qi++) {
+                                    uint64_t p = pq[qi];
+                                    if (p <= 0x10000ULL || p >= 0x800000000000ULL) continue;
+                                    uint64_t h2[2] = {0};
+                                    if (mdbg_copyout(gpid, (intptr_t)p, h2, sizeof(h2)) != 0) continue;
+                                    if (h2[0] > 0 && h2[0] <= 64 && h2[1] >= 1 && h2[1] <= 127 && ((h2[1] & (h2[1] + 1)) == 0)) {
+                                        for (uint64_t ei = 0; ei <= h2[1]; ei++) {
+                                            uint64_t ent[4] = {0};
+                                            if (mdbg_copyout(gpid, (intptr_t)(p + 0x10ULL + ei * 24ULL), ent, 24) != 0) break;
+                                            if (ent[0] == 0xfffffffffffffffeULL) continue;
+                                            uint64_t cand = ent[2] & ~3ULL;
+                                            if (cand > 0x10000ULL && cand < 0x800000000000ULL) {
+                                                char sbuf[48] = "";
+                                                mdbg_copyout(gpid, (intptr_t)(cand + 0x0CULL), sbuf, sizeof(sbuf) - 1);
+                                                sbuf[sizeof(sbuf) - 1] = '\0';
+                                                if (sbuf[0] >= 0x20 && sbuf[0] < 0x7f) {
+                                                    if (!first_fe) sb_append(&sb, ",");
+                                                    sb_append_json_escaped(&sb, sbuf);
+                                                    first_fe = 0;
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        sb_append(&sb, "]");
+                    }
+                    sb_append(&sb, "}\n");
+                    if (sb.data) {
+                        send_all(sock, sb.data, sb.len);
+                        free(sb.data);
+                    }
+                    continue;
                 }
                 if (arena_rw == 0 && gpid > 0) {
                     if (g_synapse_last_arena.pid != gpid) synapse_load_arena_state();
@@ -4465,7 +4674,6 @@ static void *bridge_thread_fn(void *arg) {
                     const char *err = "{\"ok\":false,\"error\":\"no active RDR2 hook state\"}\n";
                     send_all(sock, err, strlen(err));
                 } else {
-                    long long new_mode_ll = json_get_ll(line, "mode", -1);
                     uint64_t rf_ptr = 0;
                     uint8_t rf_f1 = 0, rf_f2 = 0;
                     uint32_t rf_before = 0, rf_after = 0;
@@ -4506,10 +4714,12 @@ static void *bridge_thread_fn(void *arg) {
                         StrBuf sb = {0};
                         char hdr[512];
                         snprintf(hdr, sizeof(hdr),
-                                 "{\"ok\":true,\"mode\":%u,\"call_count\":%llu,\"hit_count\":%u,\"font_hits\":%u,"
+                                 "{\"ok\":true,\"mode\":%u,\"call_count\":%llu,\"hit_count\":%u,\"font_hits\":%u,\"font_open_hits\":%u,"
+                                 "\"font_read_hits\":%u,\"font_create_ok\":%u,\"font_create_fail\":%u,"
                                  "\"reload_done\":%s,\"ptr\":\"0x%llx\",\"flag_6e4690d\":%u,\"flag_6e3a0c0\":%u,"
                                  "\"hash_before\":\"0x%08x\",\"hash_after\":\"0x%08x\",\"last_gfx_url\":",
-                                 st_rd->mode, (unsigned long long)st_rd->call_count, st_rd->hit_count, st_rd->font_hits,
+                                 st_rd->mode, (unsigned long long)st_rd->call_count, st_rd->hit_count, st_rd->font_hits, st_rd->font_open_hits,
+                                 st_rd->font_read_hits, st_rd->font_create_ok, st_rd->font_create_fail,
                                  rf_done ? "true" : "false", (unsigned long long)rf_ptr, (unsigned int)rf_f1, (unsigned int)rf_f2,
                                  rf_before, rf_after);
                         sb_append(&sb, hdr);

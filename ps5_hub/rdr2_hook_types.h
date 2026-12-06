@@ -43,14 +43,22 @@ typedef struct {
     char out_tls[RDR2_OUT_SLOTS][RDR2_OUT_SLOT_SZ];
     uint64_t orig_get_text_1; /* arena_rx trampoline -> 0x21b6b70 + 6 (CText::Get footer) */
     uint64_t orig_get_text_2; /* arena_rx trampoline -> 0x54d7bb0 + 6 (CreateMovie_LoadState) */
-    uint32_t font_hits;       /* number of font_lib_efigs loads intercepted */
+    uint32_t font_hits;       /* number of font_lib_efigs CreateMovie_LoadState hits */
     uint32_t font_gfx_size;   /* byte length of font_lib_efigs_ar.gfx in arena_rw */
     uint64_t font_gfx_va;     /* VA of font_lib_efigs_ar.gfx buffer in arena_rw */
     uint64_t gfile_vtable[20];
-    uint64_t opener_vtable[6];
+    uint64_t opener_vtable[8];
     Rdr2MemGFile mem_gfile;
     Rdr2FakeOpener fake_opener;
     char last_gfx_url[96];
+    uint64_t orig_opener_va;  /* saved original GFxFileOpener* for forwarding */
+    uint32_t font_open_hits;  /* number of OpenFile/OpenFileEx calls serving mem_gfile */
+    uint32_t gfile_next;      /* round-robin index into mem_gfiles pool */
+    Rdr2MemGFile mem_gfiles[4];
+    uint32_t font_read_hits;  /* number of GFile::Read calls on mem_gfile */
+    uint32_t font_create_ok;  /* CreateMovie_LoadState returned non-zero for font_lib_efigs */
+    uint32_t font_create_fail;/* CreateMovie_LoadState returned 0 for font_lib_efigs */
+    uint32_t _pad_font;
 } Rdr2HookState;
 
 #endif /* RDR2_HOOK_TYPES_H */
