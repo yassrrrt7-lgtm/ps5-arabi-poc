@@ -1337,132 +1337,168 @@ static void *synapse_watchdog_thread(void *arg) {
     return NULL;
 }
 
-static int synapse_verify_elf_at(pid_t game_pid, uint64_t addr, Elf64_Ehdr *eh_out, int check_pt_load) {
-    if (addr == 0) return -1;
-    Elf64_Ehdr eh;
-    if (mdbg_copyout(game_pid, (intptr_t)addr, &eh, sizeof(eh)) != 0) return -1;
-    if (eh.e_ident[EI_MAG0] != ELFMAG0 || eh.e_ident[EI_MAG1] != ELFMAG1 ||
-        eh.e_ident[EI_MAG2] != ELFMAG2 || eh.e_ident[EI_MAG3] != ELFMAG3) return -1;
-    if (eh.e_phnum == 0 || eh.e_phnum > 64 || eh.e_phentsize != sizeof(Elf64_Phdr)) return -1;
-    if (check_pt_load) {
+typedef struct {
+    uint64_t start;
+    uint64_t end;
+    int prot;
+} SynapseVmSeg;
+
+static int synapse_read_eboot_self_phdrs(
+    const char *path,
+    Elf64_Ehdr *eh_out,
+    Elf64_Phdr *phdrs_out,
+    uint64_t *first_vaddr_out
+) {
+    if (!path || !path[0]) return -1;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return -1;
+    uint8_t *buf = (uint8_t *)malloc(16384);
+    if (!buf) {
+        fclose(fp);
+        return -1;
+    }
+    size_t rd = fread(buf, 1, 16384, fp);
+    fclose(fp);
+    if (rd < sizeof(Elf64_Ehdr) + sizeof(Elf64_Phdr)) {
+        free(buf);
+        return -1;
+    }
+
+    int found = 0;
+    for (size_t off = 0; off + sizeof(Elf64_Ehdr) <= rd; off += 4) {
+        if (buf[off] != ELFMAG0 || buf[off + 1] != ELFMAG1 ||
+            buf[off + 2] != ELFMAG2 || buf[off + 3] != ELFMAG3) continue;
+        if (buf[off + EI_CLASS] != ELFCLASS64 || buf[off + EI_DATA] != ELFDATA2LSB ||
+            buf[off + EI_VERSION] != EV_CURRENT) continue;
+
+        Elf64_Ehdr eh;
+        memcpy(&eh, buf + off, sizeof(eh));
+        if (eh.e_machine != 62 /* EM_X86_64 */) continue;
+        if (eh.e_phentsize != sizeof(Elf64_Phdr)) continue;
+        if (eh.e_phnum == 0 || eh.e_phnum > 64) continue;
+        if (eh.e_phoff > rd || off + eh.e_phoff + (size_t)eh.e_phnum * sizeof(Elf64_Phdr) > rd) continue;
+
         Elf64_Phdr phdrs[64];
-        size_t ph_bytes = (size_t)eh.e_phnum * sizeof(Elf64_Phdr);
-        if (mdbg_copyout(game_pid, (intptr_t)(addr + eh.e_phoff), phdrs, ph_bytes) != 0) return -1;
+        memcpy(phdrs, buf + off + eh.e_phoff, (size_t)eh.e_phnum * sizeof(Elf64_Phdr));
         int has_load = 0;
+        uint64_t first_va = 0;
         for (uint16_t i = 0; i < eh.e_phnum; i++) {
             if (phdrs[i].p_type == PT_LOAD && phdrs[i].p_memsz > 0) {
+                if (!has_load) first_va = phdrs[i].p_vaddr;
                 has_load = 1;
-                break;
             }
         }
-        if (!has_load) return -1;
+        if (!has_load) continue;
+
+        *eh_out = eh;
+        memcpy(phdrs_out, phdrs, (size_t)eh.e_phnum * sizeof(Elf64_Phdr));
+        if (first_vaddr_out) *first_vaddr_out = first_va;
+        found = 1;
+        break;
     }
-    if (eh_out) *eh_out = eh;
-    return 0;
+
+    free(buf);
+    return found ? 0 : -1;
 }
 
-static int synapse_find_eboot_base(pid_t game_pid, uint64_t *mapbase_out, Elf64_Ehdr *ehdr_out, char *err_out, size_t err_sz) {
+static int synapse_find_eboot_layout(
+    pid_t game_pid,
+    uint64_t *mapbase_out,
+    Elf64_Ehdr *ehdr_out,
+    Elf64_Phdr *phdrs_out,
+    uint64_t *first_vaddr_out,
+    int *from_file_out,
+    char *err_out,
+    size_t err_sz
+) {
     uint64_t mb = 0;
-    Elf64_Ehdr eh;
-    memset(&eh, 0, sizeof(eh));
 
     /* Attempt 1: handle 0 is the main executable in PS4/PS5 */
     {
         intptr_t p0 = kernel_dynlib_mapbase_addr(game_pid, 0);
-        if (p0 > 0 && synapse_verify_elf_at(game_pid, (uint64_t)p0, &eh, 0) == 0) {
+        if (p0 > 0 && (uint64_t)p0 < 0x800000000ULL) {
             mb = (uint64_t)p0;
         }
     }
 
-    /* Attempt 2: kernel_dynlib_handle with "/app0/eboot.bin" / "eboot.bin", or scan handles 0..16 */
+    /* Attempt 2: kernel_dynlib_handle with "/app0/eboot.bin" / "eboot.bin" */
     if (mb == 0) {
         const char *eboot_names[2] = {"/app0/eboot.bin", "eboot.bin"};
         for (int i = 0; i < 2; i++) {
             uint32_t h_eboot = 0;
             if (kernel_dynlib_handle(game_pid, eboot_names[i], &h_eboot) == 0) {
                 intptr_t p = kernel_dynlib_mapbase_addr(game_pid, h_eboot);
-                if (p > 0 && synapse_verify_elf_at(game_pid, (uint64_t)p, &eh, 0) == 0) {
+                if (p > 0 && (uint64_t)p < 0x800000000ULL) {
                     mb = (uint64_t)p;
                     break;
                 }
             }
         }
     }
-    if (mb == 0) {
-        uint64_t best_h_mb = 0;
-        for (uint32_t h = 0; h <= 16; h++) {
-            intptr_t ph = kernel_dynlib_mapbase_addr(game_pid, h);
-            if (ph > 0 && (uint64_t)ph < 0x800000000ULL) {
-                Elf64_Ehdr probe;
-                if (synapse_verify_elf_at(game_pid, (uint64_t)ph, &probe, 1) == 0) {
-                    if (best_h_mb == 0 || (uint64_t)ph < best_h_mb) {
-                        best_h_mb = (uint64_t)ph;
-                        eh = probe;
-                    }
-                }
-            }
-        }
-        if (best_h_mb != 0) mb = best_h_mb;
-    }
 
-    /* Attempt 3: scan KERN_PROC_VMMAP for lowest user RX/RO non-syslib ELF (< 0x800000000) with valid PT_LOAD */
+    /* Attempt 3 + vmmap segment collection */
     char vm_diag[512] = "";
     size_t vm_diag_len = 0;
-    if (mb == 0) {
-        int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, game_pid};
-        size_t vmsz = 0;
-        if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) == 0 && vmsz > 0) {
-            void *vmbuf = malloc(vmsz);
-            if (vmbuf) {
-                if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
-                    int vm_idx = 0;
-                    uint64_t lowest_mb = 0;
-                    for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz;) {
-                        struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
-                        if (kve->kve_structsize <= 0) break;
-                        vp += kve->kve_structsize;
+    SynapseVmSeg vm_segs[32];
+    int vm_seg_cnt = 0;
 
-                        if (vm_idx < 5 && vm_diag_len + 80 < sizeof(vm_diag)) {
-                            char safe_path[48];
-                            size_t pi = 0;
-                            for (; pi < sizeof(safe_path) - 1 && kve->kve_path[pi]; pi++) {
-                                unsigned char c = (unsigned char)kve->kve_path[pi];
-                                safe_path[pi] = (c >= 32 && c < 127 && c != '"' && c != '\\') ? (char)c : '_';
-                            }
-                            safe_path[pi] = '\0';
-                            int n = snprintf(vm_diag + vm_diag_len, sizeof(vm_diag) - vm_diag_len,
-                                             "%s[0x%llx-0x%llx p=%x %s]",
-                                             vm_idx > 0 ? " " : "",
-                                             (unsigned long long)kve->kve_start,
-                                             (unsigned long long)kve->kve_end,
-                                             (unsigned)kve->kve_protection,
-                                             safe_path[0] ? safe_path : "-");
-                            if (n > 0) vm_diag_len += (size_t)n;
+    int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, game_pid};
+    size_t vmsz = 0;
+    if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) == 0 && vmsz > 0) {
+        void *vmbuf = malloc(vmsz);
+        if (vmbuf) {
+            if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
+                int vm_idx = 0;
+                uint64_t prev_end = 0;
+                for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz;) {
+                    struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+                    if (kve->kve_structsize <= 0) break;
+                    vp += kve->kve_structsize;
+
+                    if (vm_idx < 5 && vm_diag_len + 80 < sizeof(vm_diag)) {
+                        char safe_path[48];
+                        size_t pi = 0;
+                        for (; pi < sizeof(safe_path) - 1 && kve->kve_path[pi]; pi++) {
+                            unsigned char c = (unsigned char)kve->kve_path[pi];
+                            safe_path[pi] = (c >= 32 && c < 127 && c != '"' && c != '\\') ? (char)c : '_';
                         }
-                        vm_idx++;
+                        safe_path[pi] = '\0';
+                        int n = snprintf(vm_diag + vm_diag_len, sizeof(vm_diag) - vm_diag_len,
+                                         "%s[0x%llx-0x%llx p=%x %s]",
+                                         vm_idx > 0 ? " " : "",
+                                         (unsigned long long)kve->kve_start,
+                                         (unsigned long long)kve->kve_end,
+                                         (unsigned)kve->kve_protection,
+                                         safe_path[0] ? safe_path : "-");
+                        if (n > 0) vm_diag_len += (size_t)n;
+                    }
+                    vm_idx++;
 
-                        if (kve->kve_start == 0 || kve->kve_start >= 0x800000000ULL) continue;
-                        int is_eboot_path = (strstr(kve->kve_path, "eboot.bin") != NULL);
-                        int is_prx = (strstr(kve->kve_path, ".sprx") != NULL || strstr(kve->kve_path, ".prx") != NULL);
-                        if (!is_eboot_path && (is_prx || !(kve->kve_protection & KVME_PROT_READ))) continue;
+                    if (kve->kve_start == 0 || kve->kve_start >= 0x800000000ULL) continue;
+                    int is_eboot_path = (strstr(kve->kve_path, "eboot.bin") != NULL);
+                    int is_prx = (strstr(kve->kve_path, ".sprx") != NULL || strstr(kve->kve_path, ".prx") != NULL);
 
-                        Elf64_Ehdr probe;
-                        if (synapse_verify_elf_at(game_pid, kve->kve_start, &probe, 1) == 0) {
-                            if (is_eboot_path) {
-                                lowest_mb = kve->kve_start;
-                                eh = probe;
-                                break;
-                            }
-                            if (lowest_mb == 0 || kve->kve_start < lowest_mb) {
-                                lowest_mb = kve->kve_start;
-                                eh = probe;
-                            }
+                    if (mb == 0) {
+                        if (is_eboot_path || (!is_prx && (kve->kve_protection & KVME_PROT_EXEC))) {
+                            mb = kve->kve_start;
                         }
                     }
-                    if (lowest_mb != 0) mb = lowest_mb;
+
+                    if (mb != 0 && kve->kve_start >= mb && !is_prx && vm_seg_cnt < 32) {
+                        if (prev_end != 0 && kve->kve_start > prev_end + (128ULL * 1024ULL * 1024ULL)) {
+                            break;
+                        }
+                        if (kve->kve_protection & (KVME_PROT_READ | KVME_PROT_WRITE | KVME_PROT_EXEC)) {
+                            vm_segs[vm_seg_cnt].start = kve->kve_start;
+                            vm_segs[vm_seg_cnt].end = kve->kve_end;
+                            vm_segs[vm_seg_cnt].prot = kve->kve_protection;
+                            vm_seg_cnt++;
+                            prev_end = kve->kve_end;
+                        }
+                    }
                 }
-                free(vmbuf);
             }
+            free(vmbuf);
         }
     }
 
@@ -1470,13 +1506,163 @@ static int synapse_find_eboot_base(pid_t game_pid, uint64_t *mapbase_out, Elf64_
         snprintf(err_out, err_sz, "eboot.bin mapbase not found; vmmap: %s", vm_diag[0] ? vm_diag : "unavailable");
         return -1;
     }
-    if (synapse_verify_elf_at(game_pid, mb, &eh, 0) != 0) {
-        snprintf(err_out, err_sz, "invalid ELF header at mapbase 0x%llx", (unsigned long long)mb);
+
+    Elf64_Ehdr eh;
+    Elf64_Phdr phdrs[64];
+    memset(&eh, 0, sizeof(eh));
+    memset(phdrs, 0, sizeof(phdrs));
+    uint64_t first_vaddr = 0;
+    int from_file = 0;
+
+    char app0_eboot[MAX_PATH_LEN] = "";
+    if (g_active_app0[0]) {
+        snprintf(app0_eboot, sizeof(app0_eboot), "%s/eboot.bin", g_active_app0);
+    }
+    if ((app0_eboot[0] && synapse_read_eboot_self_phdrs(app0_eboot, &eh, phdrs, &first_vaddr) == 0) ||
+        synapse_read_eboot_self_phdrs("/app0/eboot.bin", &eh, phdrs, &first_vaddr) == 0) {
+        from_file = 1;
+    } else if (vm_seg_cnt > 0) {
+        /* Synthesize Elf64_Ehdr + PT_LOAD[] directly from KERN_PROC_VMMAP */
+        eh.e_ident[EI_MAG0] = ELFMAG0;
+        eh.e_ident[EI_MAG1] = ELFMAG1;
+        eh.e_ident[EI_MAG2] = ELFMAG2;
+        eh.e_ident[EI_MAG3] = ELFMAG3;
+        eh.e_ident[EI_CLASS] = ELFCLASS64;
+        eh.e_ident[EI_DATA] = ELFDATA2LSB;
+        eh.e_ident[EI_VERSION] = EV_CURRENT;
+        eh.e_type = ET_DYN;
+        eh.e_machine = 62;
+        eh.e_version = 1;
+        eh.e_phoff = sizeof(Elf64_Ehdr);
+        eh.e_ehsize = sizeof(Elf64_Ehdr);
+        eh.e_phentsize = sizeof(Elf64_Phdr);
+        eh.e_phnum = (uint16_t)vm_seg_cnt;
+
+        uint64_t foff = 0x4000ULL;
+        for (int i = 0; i < vm_seg_cnt; i++) {
+            uint64_t sz = (vm_segs[i].end > vm_segs[i].start) ? (vm_segs[i].end - vm_segs[i].start) : 0;
+            phdrs[i].p_type = PT_LOAD;
+            if (vm_segs[i].prot & KVME_PROT_READ) phdrs[i].p_flags |= PF_R;
+            if (vm_segs[i].prot & KVME_PROT_WRITE) phdrs[i].p_flags |= PF_W;
+            if (vm_segs[i].prot & KVME_PROT_EXEC) phdrs[i].p_flags |= PF_X;
+            phdrs[i].p_offset = foff;
+            phdrs[i].p_vaddr = vm_segs[i].start - mb;
+            phdrs[i].p_paddr = phdrs[i].p_vaddr;
+            phdrs[i].p_filesz = sz;
+            phdrs[i].p_memsz = sz;
+            phdrs[i].p_align = SYNAPSE_PAGE_SIZE;
+            foff += (sz + SYNAPSE_PAGE_SIZE - 1ULL) & ~(SYNAPSE_PAGE_SIZE - 1ULL);
+        }
+        first_vaddr = 0;
+        from_file = 0;
+    } else {
+        snprintf(err_out, err_sz, "eboot.bin segments not found in vmmap at 0x%llx", (unsigned long long)mb);
         return -1;
     }
+
     *mapbase_out = mb;
     if (ehdr_out) *ehdr_out = eh;
+    if (phdrs_out) memcpy(phdrs_out, phdrs, (size_t)eh.e_phnum * sizeof(Elf64_Phdr));
+    if (first_vaddr_out) *first_vaddr_out = first_vaddr;
+    if (from_file_out) *from_file_out = from_file;
     return 0;
+}
+
+static void synapse_tail_pad_scan(
+    pid_t game_pid, uint64_t seg_start, uint64_t seg_end,
+    uint64_t min_bytes, int allow_cc,
+    uint64_t *va_out, uint64_t *slack_out
+) {
+    if (seg_end <= seg_start || seg_end - seg_start < min_bytes) return;
+    size_t scan_len = (size_t)((seg_end - seg_start > 4096ULL) ? 4096ULL : (seg_end - seg_start));
+    uint64_t scan_base = seg_end - scan_len;
+    uint8_t buf[4096];
+    if (mdbg_copyout(game_pid, (intptr_t)scan_base, buf, scan_len) != 0) return;
+
+    uint8_t pad = buf[scan_len - 1];
+    if (pad != 0x00 && !(allow_cc && pad == 0xCC)) return;
+
+    size_t run = 0;
+    for (size_t i = scan_len; i > 0; i--) {
+        if (buf[i - 1] == pad) run++;
+        else break;
+    }
+    if (run < min_bytes) return;
+
+    uint64_t raw_start = seg_end - run;
+    uint64_t aligned_start = (raw_start + 15ULL) & ~15ULL;
+    if (seg_end > aligned_start && (seg_end - aligned_start) >= min_bytes) {
+        *va_out = aligned_start;
+        *slack_out = seg_end - aligned_start;
+    }
+}
+
+static void synapse_scan_eboot_slacks(
+    pid_t game_pid, uint64_t mod_base,
+    const Elf64_Ehdr *eh, const Elf64_Phdr *phdrs,
+    uint64_t first_vaddr, int from_file,
+    uint64_t *code_va_out, int *code_needs_rx_out, uint64_t *code_slack_out,
+    uint64_t *state_va_out, uint64_t *state_slack_out
+) {
+    if (from_file) {
+        /* Exact p_memsz page-alignment slack from on-disk SELF/ELF headers */
+        for (int i = 0; i < eh->e_phnum; i++) {
+            if (phdrs[i].p_type != PT_LOAD || phdrs[i].p_memsz == 0) continue;
+            uint64_t seg_va = mod_base + (phdrs[i].p_vaddr - first_vaddr);
+            uint64_t end_mem = (seg_va + phdrs[i].p_memsz + 15ULL) & ~15ULL;
+            uint64_t end_fil = (seg_va + phdrs[i].p_filesz + 15ULL) & ~15ULL;
+            uint64_t start_align = (end_mem > end_fil) ? end_mem : end_fil;
+            uint64_t page_end = (seg_va + phdrs[i].p_memsz + (SYNAPSE_PAGE_SIZE - 1ULL)) & ~(SYNAPSE_PAGE_SIZE - 1ULL);
+            uint64_t slack = (page_end > start_align) ? (page_end - start_align) : 0;
+
+            if (*code_va_out == 0 && (phdrs[i].p_flags & PF_X) && !(phdrs[i].p_flags & PF_W)) {
+                if (slack >= SYNAPSE_CODE_MIN_SLACK) {
+                    *code_va_out = start_align;
+                    *code_needs_rx_out = 0;
+                    *code_slack_out = slack;
+                }
+            }
+            if (*state_va_out == 0 && (phdrs[i].p_flags & PF_R) && (phdrs[i].p_flags & PF_W)) {
+                uint64_t rw_slack = (page_end > end_mem) ? (page_end - end_mem) : 0;
+                if (rw_slack >= SYNAPSE_STATE_MIN_SLACK) {
+                    *state_va_out = end_mem;
+                    *state_slack_out = rw_slack;
+                }
+            }
+        }
+    }
+
+    /* Tail padding scan fallback for .text (0x00/0xCC) and .data/.bss (0x00) */
+    for (int i = 0; i < eh->e_phnum; i++) {
+        if (phdrs[i].p_type != PT_LOAD || phdrs[i].p_memsz == 0) continue;
+        uint64_t seg_va = mod_base + (phdrs[i].p_vaddr - first_vaddr);
+        uint64_t page_end = (seg_va + phdrs[i].p_memsz + (SYNAPSE_PAGE_SIZE - 1ULL)) & ~(SYNAPSE_PAGE_SIZE - 1ULL);
+        if (*code_va_out == 0 && (phdrs[i].p_flags & PF_R) && (phdrs[i].p_flags & PF_X) && !(phdrs[i].p_flags & PF_W)) {
+            synapse_tail_pad_scan(game_pid, seg_va, page_end, SYNAPSE_CODE_MIN_SLACK, 1, code_va_out, code_slack_out);
+            if (*code_va_out) *code_needs_rx_out = 0;
+        }
+        if (*state_va_out == 0 && !from_file && (phdrs[i].p_flags & PF_R) && (phdrs[i].p_flags & PF_W)) {
+            synapse_tail_pad_scan(game_pid, seg_va, page_end, SYNAPSE_STATE_MIN_SLACK, 0, state_va_out, state_slack_out);
+        }
+    }
+
+    if (*code_va_out == 0 && from_file) {
+        for (int i = 0; i < eh->e_phnum; i++) {
+            if (phdrs[i].p_type != PT_LOAD || phdrs[i].p_memsz == 0) continue;
+            if ((phdrs[i].p_flags & PF_R) && !(phdrs[i].p_flags & PF_W) && !(phdrs[i].p_flags & PF_X)) {
+                uint64_t seg_va = mod_base + (phdrs[i].p_vaddr - first_vaddr);
+                uint64_t end_mem = (seg_va + phdrs[i].p_memsz + 15ULL) & ~15ULL;
+                uint64_t page_end = (seg_va + phdrs[i].p_memsz + (SYNAPSE_PAGE_SIZE - 1ULL)) & ~(SYNAPSE_PAGE_SIZE - 1ULL);
+                uint64_t slack = (page_end > end_mem) ? (page_end - end_mem) : 0;
+                if (slack >= SYNAPSE_CODE_MIN_SLACK) {
+                    *code_va_out = end_mem;
+                    *code_needs_rx_out = 1;
+                    *code_slack_out = slack;
+                    break;
+                }
+            }
+        }
+    }
 }
 
 static void synapse_scan_elf_slacks(
@@ -2894,20 +3080,18 @@ static void *bridge_thread_fn(void *arg) {
                     const char *err = "{\"ok\":false,\"error\":\"no running game (PPSA/CUSA) found\"}\n";
                     send_all(sock, err, strlen(err));
                 } else {
-                    uint64_t mapbase = 0;
+                    uint64_t mapbase = 0, first_vaddr = 0;
+                    int from_file = 0;
                     Elf64_Ehdr ehdr;
+                    Elf64_Phdr phdrs[64];
                     char err_msg[768] = "";
-                    if (synapse_find_eboot_base(gpid, &mapbase, &ehdr, err_msg, sizeof(err_msg)) != 0) {
+                    if (synapse_find_eboot_layout(gpid, &mapbase, &ehdr, phdrs, &first_vaddr, &from_file, err_msg, sizeof(err_msg)) != 0) {
                         char resp[1024];
                         snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}\n", err_msg);
                         send_all(sock, resp, strlen(resp));
                     } else {
-                        Elf64_Phdr phdrs[64];
                         size_t ph_bytes = (size_t)ehdr.e_phnum * sizeof(Elf64_Phdr);
-                        if (mdbg_copyout(gpid, (intptr_t)(mapbase + ehdr.e_phoff), phdrs, ph_bytes) != 0) {
-                            const char *err = "{\"ok\":false,\"error\":\"mdbg_copyout phdrs failed\"}\n";
-                            send_all(sock, err, strlen(err));
-                        } else {
+                        {
                             int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, gpid};
                             size_t vmsz = 0;
                             void *vmbuf = NULL;
@@ -2924,10 +3108,11 @@ static void *bridge_thread_fn(void *arg) {
                             snprintf(init_hdr, sizeof(init_hdr),
                                      "{\"ok\":true,\"phase\":\"init\",\"title_id\":\"%s\",\"pid\":%d,"
                                      "\"mapbase\":\"0x%llx\",\"e_type\":%u,\"e_phoff\":%llu,"
-                                     "\"e_phentsize\":%u,\"e_phnum\":%u,\"bin_len\":%zu}\n",
+                                     "\"e_phentsize\":%u,\"e_phnum\":%u,\"from_file\":%s,\"bin_len\":%zu}\n",
                                      found_tid, (int)gpid, (unsigned long long)mapbase,
                                      (unsigned)ehdr.e_type, (unsigned long long)ehdr.e_phoff,
-                                     (unsigned)ehdr.e_phentsize, (unsigned)ehdr.e_phnum, hdr_blob_len);
+                                     (unsigned)ehdr.e_phentsize, (unsigned)ehdr.e_phnum,
+                                     from_file ? "true" : "false", hdr_blob_len);
                             int stream_err = 0;
                             if (send_all(sock, init_hdr, strlen(init_hdr)) != 0 ||
                                 send_all(sock, &ehdr, sizeof(Elf64_Ehdr)) != 0 ||
@@ -2937,9 +3122,7 @@ static void *bridge_thread_fn(void *arg) {
 
                             uint64_t total_streamed = 0;
                             for (int i = 0; !stream_err && i < (int)ehdr.e_phnum; i++) {
-                                uint64_t seg_va = (ehdr.e_type == ET_EXEC)
-                                    ? phdrs[i].p_vaddr
-                                    : (mapbase + phdrs[i].p_vaddr);
+                                uint64_t seg_va = mapbase + (phdrs[i].p_vaddr - first_vaddr);
                                 int vm_prot = -1;
                                 uint64_t vm_start = 0, vm_end = 0;
                                 if (vmbuf) {
@@ -2960,28 +3143,33 @@ static void *bridge_thread_fn(void *arg) {
                                 int seg_errno = 0;
                                 uint64_t bytes_read = 0;
                                 if (phdrs[i].p_type == PT_LOAD && phdrs[i].p_filesz > 0) {
-                                    uint64_t fsz = phdrs[i].p_filesz;
-                                    for (uint64_t off = 0; off < fsz; off += CHUNK_BUF_SIZE) {
-                                        size_t to_rd = CHUNK_BUF_SIZE;
-                                        if (off + to_rd > fsz) to_rd = (size_t)(fsz - off);
-                                        errno = 0;
-                                        if (mdbg_copyout(gpid, (intptr_t)(seg_va + off), io_buf, to_rd) != 0) {
-                                            seg_errno = errno ? errno : EFAULT;
-                                            readable = 0;
-                                            break;
+                                    if (vm_prot >= 0 && !(vm_prot & KVME_PROT_READ)) {
+                                        readable = 0;
+                                        seg_errno = EACCES;
+                                    } else {
+                                        uint64_t fsz = phdrs[i].p_filesz;
+                                        for (uint64_t off = 0; off < fsz; off += CHUNK_BUF_SIZE) {
+                                            size_t to_rd = CHUNK_BUF_SIZE;
+                                            if (off + to_rd > fsz) to_rd = (size_t)(fsz - off);
+                                            errno = 0;
+                                            if (mdbg_copyout(gpid, (intptr_t)(seg_va + off), io_buf, to_rd) != 0) {
+                                                seg_errno = errno ? errno : EFAULT;
+                                                readable = 0;
+                                                break;
+                                            }
+                                            char chdr[160];
+                                            snprintf(chdr, sizeof(chdr),
+                                                     "{\"phase\":\"chunk\",\"seg\":%d,\"offset\":%llu,\"bin_len\":%zu}\n",
+                                                     i, (unsigned long long)off, to_rd);
+                                            if (send_all(sock, chdr, strlen(chdr)) != 0 ||
+                                                send_all(sock, io_buf, to_rd) != 0) {
+                                                stream_err = 1;
+                                                break;
+                                            }
+                                            bytes_read += to_rd;
+                                            total_streamed += to_rd;
+                                            last_rx = time(NULL);
                                         }
-                                        char chdr[160];
-                                        snprintf(chdr, sizeof(chdr),
-                                                 "{\"phase\":\"chunk\",\"seg\":%d,\"offset\":%llu,\"bin_len\":%zu}\n",
-                                                 i, (unsigned long long)off, to_rd);
-                                        if (send_all(sock, chdr, strlen(chdr)) != 0 ||
-                                            send_all(sock, io_buf, to_rd) != 0) {
-                                            stream_err = 1;
-                                            break;
-                                        }
-                                        bytes_read += to_rd;
-                                        total_streamed += to_rd;
-                                        last_rx = time(NULL);
                                     }
                                 } else {
                                     readable = (vm_prot >= 0 && (vm_prot & KVME_PROT_READ)) ? 1 : 0;
@@ -3240,17 +3428,20 @@ static void *bridge_thread_fn(void *arg) {
                                  found_tid, wd_reason);
                         send_all(sock, resp, strlen(resp));
                     } else {
-                        uint64_t mapbase = 0;
+                        uint64_t mapbase = 0, first_vaddr = 0;
+                        int from_file = 0;
                         Elf64_Ehdr ehdr;
+                        Elf64_Phdr phdrs[64];
                         char err_msg[768] = "";
-                        if (synapse_find_eboot_base(gpid, &mapbase, &ehdr, err_msg, sizeof(err_msg)) != 0) {
+                        if (synapse_find_eboot_layout(gpid, &mapbase, &ehdr, phdrs, &first_vaddr, &from_file, err_msg, sizeof(err_msg)) != 0) {
                             char resp[1024];
                             snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}\n", err_msg);
                             send_all(sock, resp, strlen(resp));
                         } else {
                             uint64_t code_va = 0, code_slack = 0, state_va = 0, state_slack = 0;
                             int code_needs_rx = 0;
-                            synapse_scan_elf_slacks(gpid, mapbase, &code_va, &code_needs_rx, &code_slack, &state_va, &state_slack);
+                            synapse_scan_eboot_slacks(gpid, mapbase, &ehdr, phdrs, first_vaddr, from_file,
+                                                      &code_va, &code_needs_rx, &code_slack, &state_va, &state_slack);
 
                             if (code_va == 0 || state_va == 0) {
                                 int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, gpid};

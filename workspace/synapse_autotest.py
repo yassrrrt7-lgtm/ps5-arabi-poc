@@ -129,6 +129,12 @@ def main():
                     break
                 if attempt < 9:
                     time.sleep(2)
+                    st_chk = http_json("GET", "/api/status", timeout=5.0)
+                    ps5_chk = st_chk.get("ps5", {}) if isinstance(st_chk, dict) else {}
+                    cur_tid = str(ps5_chk.get("title_id") or "").strip()
+                    if not ps5_chk.get("connected") or (cur_tid and cur_tid != tid):
+                        print(f"[WARN] {tid} state changed during wait (connected={ps5_chk.get('connected')}, tid={cur_tid}); aborting wait.", flush=True)
+                        break
 
             if not ready:
                 print(f"[WARN] {tid} XRAY_PROBE not ready after 20s ({xray_res.get('error', 'no pid')}); will retry on next poll.", flush=True)

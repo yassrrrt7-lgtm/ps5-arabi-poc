@@ -744,17 +744,25 @@ class PS5ReverseBridge:
                 hdr_blob = recv_exact(self._sock, bin_len) if bin_len > 0 else b""
                 ehdr_sz = 64
                 ph_sz = 56
-                ehdr_bytes = hdr_blob[:ehdr_sz]
+                ehdr_bytes = bytearray(hdr_blob[:ehdr_sz])
                 phdrs_bytes = hdr_blob[ehdr_sz:]
-                e_phoff = int(init_resp.get("e_phoff", 64))
                 e_phnum = int(init_resp.get("e_phnum", 0))
 
-                seg_offsets: Dict[int, int] = {}
+                parsed_phdrs = []
+                new_offsets: Dict[int, int] = {}
+                cur_foff = 0x4000
                 for i in range(e_phnum):
                     off = i * ph_sz
                     if off + ph_sz <= len(phdrs_bytes):
-                        _, _, p_offset, _, _, _, _, _ = struct.unpack("<IIQQQQQQ", phdrs_bytes[off:off + ph_sz])
-                        seg_offsets[i] = p_offset
+                        p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align = struct.unpack(
+                            "<IIQQQQQQ", phdrs_bytes[off:off + ph_sz]
+                        )
+                        if p_type == 1 and p_filesz > 0:  # PT_LOAD
+                            new_offsets[i] = cur_foff
+                            cur_foff += ((p_filesz + 0x3FFF) // 0x4000) * 0x4000
+                        else:
+                            new_offsets[i] = 0
+                        parsed_phdrs.append([p_type, p_flags, new_offsets[i], p_vaddr, p_paddr, p_filesz, p_memsz, p_align])
 
                 tid = str(init_resp.get("title_id") or title_id or "UNKNOWN").strip() or "UNKNOWN"
                 repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -764,13 +772,9 @@ class PS5ReverseBridge:
                 seg_json_path = os.path.join(out_dir, "segments.json")
 
                 segments = []
+                seg_bytes_read: Dict[int, int] = {}
                 total_bytes = 0
                 with open(eboot_path, "wb") as ef:
-                    ef.seek(0)
-                    ef.write(ehdr_bytes)
-                    ef.seek(e_phoff)
-                    ef.write(phdrs_bytes)
-
                     while True:
                         msg_line = self._read_line(self._sock)
                         msg = json.loads(msg_line)
@@ -780,16 +784,32 @@ class PS5ReverseBridge:
                             chunk = recv_exact(self._sock, clen) if clen > 0 else b""
                             seg_idx = int(msg.get("seg", 0))
                             seg_off = int(msg.get("offset", 0))
-                            file_off = seg_offsets.get(seg_idx, 0) + seg_off
+                            file_off = new_offsets.get(seg_idx, 0x4000) + seg_off
                             ef.seek(file_off)
                             ef.write(chunk)
                         elif phase == "seg_done":
                             segments.append(msg)
+                            seg_bytes_read[int(msg.get("seg", -1))] = int(msg.get("bytes_read", 0))
                         elif phase == "done":
                             total_bytes = int(msg.get("total_bytes", 0))
                             break
                         else:
                             raise RuntimeError(msg.get("error", f"unexpected phase: {phase}"))
+
+                    # Rebuild clean Elf64_Ehdr (e_phoff=64, e_shoff=0, e_shnum=0, e_shstrndx=0) + Elf64_Phdr[]
+                    if len(ehdr_bytes) == ehdr_sz:
+                        struct.pack_into("<Q", ehdr_bytes, 32, 64)   # e_phoff = 64
+                        struct.pack_into("<Q", ehdr_bytes, 40, 0)    # e_shoff = 0
+                        struct.pack_into("<HHHH", ehdr_bytes, 54, ph_sz, len(parsed_phdrs), 0, 0)
+                        ef.seek(0)
+                        ef.write(ehdr_bytes)
+                        ef.seek(64)
+                        for i, ph in enumerate(parsed_phdrs):
+                            if ph[0] == 1:  # PT_LOAD
+                                ph[5] = seg_bytes_read.get(i, 0)  # p_filesz = actual bytes dumped
+                                if ph[5] == 0:
+                                    ph[2] = 0
+                            ef.write(struct.pack("<IIQQQQQQ", *ph))
 
                 seg_report = {
                     "title_id": tid,
