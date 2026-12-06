@@ -383,6 +383,32 @@ static Rdr2MemGFile *pic_alloc_mem_gfile(Rdr2HookState *st) {
 /* Serve our GFile when the URL names font_lib_efigs, OR (URL-agnostic) when the hook is armed and no
  * file was served yet during this CreateMovie_LoadState call: the URL the loader hands to the opener
  * is the *built* URL (after GFxURLBuilder), which need not contain the original file name. */
+static void pic_fmt_mem_url(char *dst, size_t cap, uint64_t va, uint32_t size) {
+    const char *pfx = "memory:$";
+    const char *sfx = ",0:font_lib_efigs.gfx";
+    size_t pos = 0;
+    for (size_t i = 0; pfx[i] && pos + 1 < cap; i++) dst[pos++] = pfx[i];
+    char tmp[24];
+    size_t n = 0;
+    uint64_t v = va;
+    do {
+        uint8_t d = (uint8_t)(v & 0xFULL);
+        tmp[n++] = (d < 10) ? (char)('0' + d) : (char)('a' + (d - 10));
+        v >>= 4;
+    } while (v && n < sizeof(tmp));
+    while (n > 0 && pos + 1 < cap) dst[pos++] = tmp[--n];
+    if (pos + 1 < cap) dst[pos++] = ',';
+    n = 0;
+    uint32_t sz = size;
+    do {
+        tmp[n++] = (char)('0' + (sz % 10U));
+        sz /= 10U;
+    } while (sz && n < sizeof(tmp));
+    while (n > 0 && pos + 1 < cap) dst[pos++] = tmp[--n];
+    for (size_t i = 0; sfx[i] && pos + 1 < cap; i++) dst[pos++] = sfx[i];
+    dst[pos] = '\0';
+}
+
 static int pic_should_serve(Rdr2HookState *st, const char *purl) {
     if (purl && pic_strstr_ci(purl, "font_lib_efigs")) return 1;
     if (__atomic_load_n(&st->font_armed, __ATOMIC_RELAXED) &&
@@ -431,6 +457,21 @@ static void *pic_opener_open_file(void *opener, const char *purl, int32_t flags,
     if (!st) return NULL;
     pic_note_open(st, purl);
     if (pic_should_serve(st, purl)) {
+        if (st->orig_opener_va && st->font_gfx_va && st->font_gfx_size > 0) {
+            char mem_url[128];
+            pic_fmt_mem_url(mem_url, sizeof(mem_url), st->font_gfx_va, st->font_gfx_size);
+            uint64_t *vt = *(uint64_t **)(uintptr_t)st->orig_opener_va;
+            if (vt && vt[2]) {
+                void *gf = ((opener_open_fn_t)(uintptr_t)vt[2])(
+                    (void *)(uintptr_t)st->orig_opener_va, mem_url, flags, mode);
+                if (gf) {
+                    __atomic_fetch_add(&st->font_open_hits, 1, __ATOMIC_RELAXED);
+                    __atomic_store_n(&st->font_serve_pending, 0, __ATOMIC_RELAXED);
+                    pic_step(st, RDR2_STEP_OPEN_SERVED);
+                    return gf;
+                }
+            }
+        }
         return pic_alloc_mem_gfile(st);
     }
     if (st->orig_opener_va) {
@@ -450,6 +491,21 @@ static void *pic_opener_open_file_ex(void *opener, const char *purl, void *plog,
     if (!st) return NULL;
     pic_note_open(st, purl);
     if (pic_should_serve(st, purl)) {
+        if (st->orig_opener_va && st->font_gfx_va && st->font_gfx_size > 0) {
+            char mem_url[128];
+            pic_fmt_mem_url(mem_url, sizeof(mem_url), st->font_gfx_va, st->font_gfx_size);
+            uint64_t *vt = *(uint64_t **)(uintptr_t)st->orig_opener_va;
+            if (vt && vt[4]) {
+                void *gf = ((opener_open_ex_fn_t)(uintptr_t)vt[4])(
+                    (void *)(uintptr_t)st->orig_opener_va, mem_url, plog, flags, mode);
+                if (gf) {
+                    __atomic_fetch_add(&st->font_open_hits, 1, __ATOMIC_RELAXED);
+                    __atomic_store_n(&st->font_serve_pending, 0, __ATOMIC_RELAXED);
+                    pic_step(st, RDR2_STEP_OPEN_SERVED);
+                    return gf;
+                }
+            }
+        }
         return pic_alloc_mem_gfile(st);
     }
     if (st->orig_opener_va) {

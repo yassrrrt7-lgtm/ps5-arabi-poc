@@ -33,6 +33,14 @@ static int has_pfb_utf8(const char *s) {
     return 0;
 }
 
+static char g_mock_orig_open_url[128];
+static void *g_mock_orig_gfile = (void *)0xDEADCAFEULL;
+static void *mock_orig_open_ex(void *opener, const char *purl, void *plog, int32_t flags, int32_t mode) {
+    (void)opener; (void)plog; (void)flags; (void)mode;
+    if (purl) snprintf(g_mock_orig_open_url, sizeof(g_mock_orig_open_url), "%s", purl);
+    return g_mock_orig_gfile;
+}
+
 static uint64_t g_mock_create_ret = 1;
 static void *g_mock_create_last_opener = NULL;
 
@@ -163,6 +171,21 @@ int main(void) {
     assert(gfa != NULL && st.font_open_hits == hits_before + 1 && st.font_serve_pending == 0);
     assert(strcmp(st.last_open_url, "INT1442468227") == 0);
     assert(((open_ex_fn_t)(uintptr_t)st.opener_vtable[4])(&st.fake_opener, "INT999", NULL, 0x21, 0x1b6) == NULL); /* serve-once */
+    st.font_armed = 0;
+
+    /* 5c3. Native memory:$ forwarding when orig_opener_va is present */
+    uint64_t orig_vt[8] = {0};
+    orig_vt[4] = (uint64_t)(uintptr_t)mock_orig_open_ex;
+    struct { uint64_t *vt; } mock_orig_opener = { orig_vt };
+    st.orig_opener_va = (uint64_t)(uintptr_t)&mock_orig_opener;
+    st.font_armed = 1; st.font_serve_pending = 1;
+    void *gf_nat = ((open_ex_fn_t)(uintptr_t)st.opener_vtable[4])(&st.fake_opener, "INT99999", NULL, 0x21, 0x1b6);
+    assert(gf_nat == g_mock_orig_gfile);
+    char expected_mem[128];
+    snprintf(expected_mem, sizeof(expected_mem), "memory:$%llx,%u,0:font_lib_efigs.gfx",
+             (unsigned long long)st.font_gfx_va, st.font_gfx_size);
+    assert(strcmp(g_mock_orig_open_url, expected_mem) == 0);
+    st.orig_opener_va = 0;
     st.font_armed = 0;
 
     /* 5d. Test rdr2_hook_entry_2 font_create_ok / font_create_fail and >=2 freeze guard */
