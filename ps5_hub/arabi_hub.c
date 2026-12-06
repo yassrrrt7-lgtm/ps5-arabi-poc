@@ -1337,13 +1337,77 @@ static void *synapse_watchdog_thread(void *arg) {
     return NULL;
 }
 
-static int synapse_find_eboot_base(pid_t game_pid, uint64_t *mapbase_out, Elf64_Ehdr *ehdr_out, char *err_out, size_t err_sz) {
-    uint32_t h_eboot = 0;
-    uint64_t mb = 0;
-    if (kernel_dynlib_handle(game_pid, "eboot.bin", &h_eboot) == 0 && h_eboot != 0) {
-        intptr_t p = kernel_dynlib_mapbase_addr(game_pid, h_eboot);
-        if (p > 0) mb = (uint64_t)p;
+static int synapse_verify_elf_at(pid_t game_pid, uint64_t addr, Elf64_Ehdr *eh_out, int check_pt_load) {
+    if (addr == 0) return -1;
+    Elf64_Ehdr eh;
+    if (mdbg_copyout(game_pid, (intptr_t)addr, &eh, sizeof(eh)) != 0) return -1;
+    if (eh.e_ident[EI_MAG0] != ELFMAG0 || eh.e_ident[EI_MAG1] != ELFMAG1 ||
+        eh.e_ident[EI_MAG2] != ELFMAG2 || eh.e_ident[EI_MAG3] != ELFMAG3) return -1;
+    if (eh.e_phnum == 0 || eh.e_phnum > 64 || eh.e_phentsize != sizeof(Elf64_Phdr)) return -1;
+    if (check_pt_load) {
+        Elf64_Phdr phdrs[64];
+        size_t ph_bytes = (size_t)eh.e_phnum * sizeof(Elf64_Phdr);
+        if (mdbg_copyout(game_pid, (intptr_t)(addr + eh.e_phoff), phdrs, ph_bytes) != 0) return -1;
+        int has_load = 0;
+        for (uint16_t i = 0; i < eh.e_phnum; i++) {
+            if (phdrs[i].p_type == PT_LOAD && phdrs[i].p_memsz > 0) {
+                has_load = 1;
+                break;
+            }
+        }
+        if (!has_load) return -1;
     }
+    if (eh_out) *eh_out = eh;
+    return 0;
+}
+
+static int synapse_find_eboot_base(pid_t game_pid, uint64_t *mapbase_out, Elf64_Ehdr *ehdr_out, char *err_out, size_t err_sz) {
+    uint64_t mb = 0;
+    Elf64_Ehdr eh;
+    memset(&eh, 0, sizeof(eh));
+
+    /* Attempt 1: handle 0 is the main executable in PS4/PS5 */
+    {
+        intptr_t p0 = kernel_dynlib_mapbase_addr(game_pid, 0);
+        if (p0 > 0 && synapse_verify_elf_at(game_pid, (uint64_t)p0, &eh, 0) == 0) {
+            mb = (uint64_t)p0;
+        }
+    }
+
+    /* Attempt 2: kernel_dynlib_handle with "/app0/eboot.bin" / "eboot.bin", or scan handles 0..16 */
+    if (mb == 0) {
+        const char *eboot_names[2] = {"/app0/eboot.bin", "eboot.bin"};
+        for (int i = 0; i < 2; i++) {
+            uint32_t h_eboot = 0;
+            if (kernel_dynlib_handle(game_pid, eboot_names[i], &h_eboot) == 0) {
+                intptr_t p = kernel_dynlib_mapbase_addr(game_pid, h_eboot);
+                if (p > 0 && synapse_verify_elf_at(game_pid, (uint64_t)p, &eh, 0) == 0) {
+                    mb = (uint64_t)p;
+                    break;
+                }
+            }
+        }
+    }
+    if (mb == 0) {
+        uint64_t best_h_mb = 0;
+        for (uint32_t h = 0; h <= 16; h++) {
+            intptr_t ph = kernel_dynlib_mapbase_addr(game_pid, h);
+            if (ph > 0 && (uint64_t)ph < 0x800000000ULL) {
+                Elf64_Ehdr probe;
+                if (synapse_verify_elf_at(game_pid, (uint64_t)ph, &probe, 1) == 0) {
+                    if (best_h_mb == 0 || (uint64_t)ph < best_h_mb) {
+                        best_h_mb = (uint64_t)ph;
+                        eh = probe;
+                    }
+                }
+            }
+        }
+        if (best_h_mb != 0) mb = best_h_mb;
+    }
+
+    /* Attempt 3: scan KERN_PROC_VMMAP for lowest user RX/RO non-syslib ELF (< 0x800000000) with valid PT_LOAD */
+    char vm_diag[512] = "";
+    size_t vm_diag_len = 0;
     if (mb == 0) {
         int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, game_pid};
         size_t vmsz = 0;
@@ -1351,42 +1415,63 @@ static int synapse_find_eboot_base(pid_t game_pid, uint64_t *mapbase_out, Elf64_
             void *vmbuf = malloc(vmsz);
             if (vmbuf) {
                 if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
+                    int vm_idx = 0;
+                    uint64_t lowest_mb = 0;
                     for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz;) {
                         struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
                         if (kve->kve_structsize <= 0) break;
                         vp += kve->kve_structsize;
-                        if (strstr(kve->kve_path, "eboot.bin") != NULL ||
-                            (kve->kve_start > 0 && kve->kve_start < 0x100000000ULL && (kve->kve_protection & KVME_PROT_READ))) {
-                            Elf64_Ehdr probe;
-                            if (mdbg_copyout(game_pid, (intptr_t)kve->kve_start, &probe, sizeof(probe)) == 0 &&
-                                probe.e_ident[EI_MAG0] == ELFMAG0 && probe.e_ident[EI_MAG1] == ELFMAG1 &&
-                                probe.e_ident[EI_MAG2] == ELFMAG2 && probe.e_ident[EI_MAG3] == ELFMAG3) {
-                                mb = kve->kve_start;
+
+                        if (vm_idx < 5 && vm_diag_len + 80 < sizeof(vm_diag)) {
+                            char safe_path[48];
+                            size_t pi = 0;
+                            for (; pi < sizeof(safe_path) - 1 && kve->kve_path[pi]; pi++) {
+                                unsigned char c = (unsigned char)kve->kve_path[pi];
+                                safe_path[pi] = (c >= 32 && c < 127 && c != '"' && c != '\\') ? (char)c : '_';
+                            }
+                            safe_path[pi] = '\0';
+                            int n = snprintf(vm_diag + vm_diag_len, sizeof(vm_diag) - vm_diag_len,
+                                             "%s[0x%llx-0x%llx p=%x %s]",
+                                             vm_idx > 0 ? " " : "",
+                                             (unsigned long long)kve->kve_start,
+                                             (unsigned long long)kve->kve_end,
+                                             (unsigned)kve->kve_protection,
+                                             safe_path[0] ? safe_path : "-");
+                            if (n > 0) vm_diag_len += (size_t)n;
+                        }
+                        vm_idx++;
+
+                        if (kve->kve_start == 0 || kve->kve_start >= 0x800000000ULL) continue;
+                        int is_eboot_path = (strstr(kve->kve_path, "eboot.bin") != NULL);
+                        int is_prx = (strstr(kve->kve_path, ".sprx") != NULL || strstr(kve->kve_path, ".prx") != NULL);
+                        if (!is_eboot_path && (is_prx || !(kve->kve_protection & KVME_PROT_READ))) continue;
+
+                        Elf64_Ehdr probe;
+                        if (synapse_verify_elf_at(game_pid, kve->kve_start, &probe, 1) == 0) {
+                            if (is_eboot_path) {
+                                lowest_mb = kve->kve_start;
+                                eh = probe;
                                 break;
+                            }
+                            if (lowest_mb == 0 || kve->kve_start < lowest_mb) {
+                                lowest_mb = kve->kve_start;
+                                eh = probe;
                             }
                         }
                     }
+                    if (lowest_mb != 0) mb = lowest_mb;
                 }
                 free(vmbuf);
             }
         }
     }
+
     if (mb == 0) {
-        snprintf(err_out, err_sz, "eboot.bin mapbase not found");
+        snprintf(err_out, err_sz, "eboot.bin mapbase not found; vmmap: %s", vm_diag[0] ? vm_diag : "unavailable");
         return -1;
     }
-    Elf64_Ehdr eh;
-    if (mdbg_copyout(game_pid, (intptr_t)mb, &eh, sizeof(eh)) != 0) {
-        snprintf(err_out, err_sz, "mdbg_copyout eboot ELF header failed (errno=%d)", errno);
-        return -1;
-    }
-    if (eh.e_ident[EI_MAG0] != ELFMAG0 || eh.e_ident[EI_MAG1] != ELFMAG1 ||
-        eh.e_ident[EI_MAG2] != ELFMAG2 || eh.e_ident[EI_MAG3] != ELFMAG3) {
-        snprintf(err_out, err_sz, "invalid ELF magic at mapbase 0x%llx", (unsigned long long)mb);
-        return -1;
-    }
-    if (eh.e_phnum == 0 || eh.e_phnum > 64) {
-        snprintf(err_out, err_sz, "invalid e_phnum=%u", (unsigned)eh.e_phnum);
+    if (synapse_verify_elf_at(game_pid, mb, &eh, 0) != 0) {
+        snprintf(err_out, err_sz, "invalid ELF header at mapbase 0x%llx", (unsigned long long)mb);
         return -1;
     }
     *mapbase_out = mb;
@@ -2811,9 +2896,9 @@ static void *bridge_thread_fn(void *arg) {
                 } else {
                     uint64_t mapbase = 0;
                     Elf64_Ehdr ehdr;
-                    char err_msg[128] = "";
+                    char err_msg[768] = "";
                     if (synapse_find_eboot_base(gpid, &mapbase, &ehdr, err_msg, sizeof(err_msg)) != 0) {
-                        char resp[256];
+                        char resp[1024];
                         snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}\n", err_msg);
                         send_all(sock, resp, strlen(resp));
                     } else {
@@ -3157,9 +3242,9 @@ static void *bridge_thread_fn(void *arg) {
                     } else {
                         uint64_t mapbase = 0;
                         Elf64_Ehdr ehdr;
-                        char err_msg[128] = "";
+                        char err_msg[768] = "";
                         if (synapse_find_eboot_base(gpid, &mapbase, &ehdr, err_msg, sizeof(err_msg)) != 0) {
-                            char resp[256];
+                            char resp[1024];
                             snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}\n", err_msg);
                             send_all(sock, resp, strlen(resp));
                         } else {
