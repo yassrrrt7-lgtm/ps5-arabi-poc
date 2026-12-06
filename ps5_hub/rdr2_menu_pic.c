@@ -403,11 +403,19 @@ uint64_t rdr2_hook_entry_2(uint64_t rdi, uint64_t rsi, uint64_t rdx,
     Rdr2HookState *st = rdr2_get_state();
     if (!st || !st->orig_get_text_2) return 0;
 
-    if (st->font_gfx_va && st->font_gfx_size > 0 && rdi && rsi) {
+    if (rdi && rsi) {
         uint64_t gf_str = *(const uint64_t *)(uintptr_t)(rsi + 8ULL);
         uint64_t node = gf_str & ~3ULL;
         const char *purl = node ? (const char *)(uintptr_t)(node + 0x0CULL) : NULL;
-        if (purl && pic_strstr_ci(purl, "font_lib_efigs")) {
+        if (purl && purl[0]) {
+            size_t k = 0;
+            while (k + 1 < sizeof(st->last_gfx_url) && purl[k]) {
+                st->last_gfx_url[k] = purl[k];
+                k++;
+            }
+            st->last_gfx_url[k] = '\0';
+        }
+        if (st->font_gfx_va && st->font_gfx_size > 0 && purl && pic_strstr_ci(purl, "font_lib_efigs")) {
             uint64_t state_bag = *(const uint64_t *)(uintptr_t)(rdi + 0x10ULL);
             if (state_bag) {
                 pic_init_gfile_vtables(st);

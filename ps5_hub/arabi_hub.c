@@ -4408,6 +4408,44 @@ static void *bridge_thread_fn(void *arg) {
                              prol_restored, tramp_restored);
                     send_all(sock, resp, strlen(resp));
                 }
+            } else if (strcmp(cmd, "SYNAPSE_RDR2_RELOAD_FONT") == 0) {
+                char found_tid[16] = "", ready_err[192] = "", err_msg[768] = "";
+                pid_t gpid = g_rdr2_hook.pid > 0 ? g_rdr2_hook.pid : afr_find_game_pid("CUSA08519", found_tid, sizeof(found_tid));
+                uint64_t mapbase = 0, first_vaddr = 0;
+                int from_file = 0;
+                Elf64_Ehdr ehdr;
+                Elf64_Phdr phdrs[64];
+                if (gpid <= 0 || !synapse_is_proc_ready(gpid, ready_err, sizeof(ready_err))) {
+                    const char *err = "{\"ok\":false,\"error\":\"game pid not ready\"}\n";
+                    send_all(sock, err, strlen(err));
+                } else if (synapse_find_eboot_layout(gpid, &mapbase, &ehdr, phdrs, &first_vaddr, &from_file, err_msg, sizeof(err_msg)) != 0) {
+                    const char *err = "{\"ok\":false,\"error\":\"eboot layout failed\"}\n";
+                    send_all(sock, err, strlen(err));
+                } else {
+                    uint64_t slide = (mapbase >= 0x400000ULL) ? (mapbase - 0x400000ULL) : 0;
+                    uint64_t ptr = 0;
+                    uint8_t f1 = 0, f2 = 0;
+                    uint32_t h_before = 0, h_after = 0;
+                    int did_zero = 0;
+                    mdbg_copyout(gpid, (intptr_t)(0x78b7770ULL + slide), &ptr, sizeof(ptr));
+                    mdbg_copyout(gpid, (intptr_t)(0x6e4690dULL + slide), &f1, sizeof(f1));
+                    mdbg_copyout(gpid, (intptr_t)(0x6e3a0c0ULL + slide), &f2, sizeof(f2));
+                    if (ptr > 0x10000ULL) {
+                        mdbg_copyout(gpid, (intptr_t)(ptr + 8ULL), &h_before, sizeof(h_before));
+                        uint32_t z = 0;
+                        if (mdbg_copyin(gpid, &z, (intptr_t)(ptr + 8ULL), sizeof(z)) == 0) {
+                            did_zero = 1;
+                            mdbg_copyout(gpid, (intptr_t)(ptr + 8ULL), &h_after, sizeof(h_after));
+                        }
+                    }
+                    char resp[384];
+                    snprintf(resp, sizeof(resp),
+                             "{\"ok\":true,\"pid\":%d,\"ptr\":\"0x%llx\",\"flag_6e4690d\":%u,\"flag_6e3a0c0\":%u,"
+                             "\"hash_before\":\"0x%08x\",\"hash_after\":\"0x%08x\",\"zeroed\":%s}\n",
+                             (int)gpid, (unsigned long long)ptr, (unsigned int)f1, (unsigned int)f2,
+                             h_before, h_after, did_zero ? "true" : "false");
+                    send_all(sock, resp, strlen(resp));
+                }
             } else if (strcmp(cmd, "SYNAPSE_RDR2_LOG") == 0) {
                 uint64_t arena_rw = g_rdr2_hook.arena_rw;
                 pid_t gpid = g_rdr2_hook.pid;
@@ -4428,7 +4466,31 @@ static void *bridge_thread_fn(void *arg) {
                     send_all(sock, err, strlen(err));
                 } else {
                     long long new_mode_ll = json_get_ll(line, "mode", -1);
-                    if (new_mode_ll >= 0 && new_mode_ll <= 2) {
+                    uint64_t rf_ptr = 0;
+                    uint8_t rf_f1 = 0, rf_f2 = 0;
+                    uint32_t rf_before = 0, rf_after = 0;
+                    int rf_done = 0;
+                    if (new_mode_ll == 11) {
+                        uint64_t mapbase = 0, first_vaddr = 0;
+                        int from_file = 0;
+                        Elf64_Ehdr ehdr;
+                        Elf64_Phdr phdrs[64];
+                        char err_msg[256] = "";
+                        if (synapse_find_eboot_layout(gpid, &mapbase, &ehdr, phdrs, &first_vaddr, &from_file, err_msg, sizeof(err_msg)) == 0) {
+                            uint64_t slide = (mapbase >= 0x400000ULL) ? (mapbase - 0x400000ULL) : 0;
+                            mdbg_copyout(gpid, (intptr_t)(0x78b7770ULL + slide), &rf_ptr, sizeof(rf_ptr));
+                            mdbg_copyout(gpid, (intptr_t)(0x6e4690dULL + slide), &rf_f1, sizeof(rf_f1));
+                            mdbg_copyout(gpid, (intptr_t)(0x6e3a0c0ULL + slide), &rf_f2, sizeof(rf_f2));
+                            if (rf_ptr > 0x10000ULL) {
+                                mdbg_copyout(gpid, (intptr_t)(rf_ptr + 8ULL), &rf_before, sizeof(rf_before));
+                                uint32_t z = 0;
+                                if (mdbg_copyin(gpid, &z, (intptr_t)(rf_ptr + 8ULL), sizeof(z)) == 0) {
+                                    rf_done = 1;
+                                    mdbg_copyout(gpid, (intptr_t)(rf_ptr + 8ULL), &rf_after, sizeof(rf_after));
+                                }
+                            }
+                        }
+                    } else if (new_mode_ll >= 0 && new_mode_ll <= 2) {
                         uint32_t nm = (uint32_t)new_mode_ll;
                         mdbg_copyin(gpid, &nm, (intptr_t)(arena_rw + __builtin_offsetof(Rdr2HookState, mode)), sizeof(nm));
                     }
@@ -4440,12 +4502,21 @@ static void *bridge_thread_fn(void *arg) {
                     } else {
                         uint32_t cnt = st_rd->log_count;
                         if (cnt > RDR2_LOG_CAP) cnt = RDR2_LOG_CAP;
+                        st_rd->last_gfx_url[sizeof(st_rd->last_gfx_url) - 1] = '\0';
                         StrBuf sb = {0};
-                        char hdr[256];
+                        char hdr[512];
                         snprintf(hdr, sizeof(hdr),
-                                 "{\"ok\":true,\"mode\":%u,\"call_count\":%llu,\"hit_count\":%u,\"font_hits\":%u,\"log_count\":%u,\"entries\":[",
-                                 st_rd->mode, (unsigned long long)st_rd->call_count, st_rd->hit_count, st_rd->font_hits, cnt);
+                                 "{\"ok\":true,\"mode\":%u,\"call_count\":%llu,\"hit_count\":%u,\"font_hits\":%u,"
+                                 "\"reload_done\":%s,\"ptr\":\"0x%llx\",\"flag_6e4690d\":%u,\"flag_6e3a0c0\":%u,"
+                                 "\"hash_before\":\"0x%08x\",\"hash_after\":\"0x%08x\",\"last_gfx_url\":",
+                                 st_rd->mode, (unsigned long long)st_rd->call_count, st_rd->hit_count, st_rd->font_hits,
+                                 rf_done ? "true" : "false", (unsigned long long)rf_ptr, (unsigned int)rf_f1, (unsigned int)rf_f2,
+                                 rf_before, rf_after);
                         sb_append(&sb, hdr);
+                        sb_append_json_escaped(&sb, st_rd->last_gfx_url);
+                        char hdr2[64];
+                        snprintf(hdr2, sizeof(hdr2), ",\"log_count\":%u,\"entries\":[", cnt);
+                        sb_append(&sb, hdr2);
                         for (uint32_t i = 0; i < cnt; i++) {
                             st_rd->logs[i].orig[RDR2_LOG_STR_MAX - 1] = '\0';
                             char ebuf[96];

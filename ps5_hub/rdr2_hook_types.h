@@ -50,6 +50,7 @@ typedef struct {
     uint64_t opener_vtable[6];
     Rdr2MemGFile mem_gfile;
     Rdr2FakeOpener fake_opener;
+    char last_gfx_url[96];
 } Rdr2HookState;
 
 #endif /* RDR2_HOOK_TYPES_H */
