@@ -1,17 +1,16 @@
 /*
- * ARABI-SYNAPSE v3.6 — RDR2 (CUSA08519) Freestanding PIC Scaleform Hook
+ * ARABI-SYNAPSE v3.7 — RDR2 (CUSA08519) Freestanding PIC GFxStyledText::SetText Hook
  * Zero libc / zero malloc / zero GOT-PLT dependencies.
  *
- * Target functions (both share 6-byte prologue 55 48 89 E5 41 57):
- *   +0x00: 0x55cd7c0 — GFxValue::ObjectInterface::SetMember(this, pdata, name, val, isdobj)
- *   +0x10: 0x55cf030 — GFxValue::ObjectInterface::SetText(this, pdata, putf8str, isHTML)
- *   st->orig_get_text / _1 point to 18-byte Trampolines inside arena_rx.
+ * Target function (17-byte safe prologue, first 6 bytes: 55 48 89 E5 41 57):
+ *   +0x00: 0x561cf90 — GFxStyledText::SetText(this, const char* putf8Str, size_t len, ...)
+ *   st->orig_get_text points to 18-byte Trampoline inside arena_rx.
  *
  * Flat PIC binary layout (when compiled with -DRDR2_PIC_FLAT):
  *   +0x00: jmp rdr2_hook_entry_0 (5 bytes) + 3 bytes NOP
  *   +0x08: uint64_t state_va     (patched by arabi_hub.c to arena_rw before copyin)
- *   +0x10: jmp rdr2_hook_entry_1 (5 bytes) + 3 bytes NOP
- *   +0x18: jmp rdr2_hook_entry_2 (5 bytes) + 3 bytes NOP (unused/passthrough)
+ *   +0x10: jmp rdr2_hook_entry_1 (5 bytes) + 3 bytes NOP (unused)
+ *   +0x18: jmp rdr2_hook_entry_2 (5 bytes) + 3 bytes NOP (unused)
  *
  * Host test mode (default / -DRDR2_HOST_TEST):
  *   Uses rdr2_set_state(Rdr2HookState *st).
@@ -204,7 +203,7 @@ static uint32_t pic_joaat(const char *s) {
 }
 
 static const char *rdr2_post_lookup(Rdr2HookState *st, uint32_t hash, const char *orig) {
-    if (!orig || orig[0] == '\0' || pic_has_ar_prefix(orig)) return orig;
+    if (!orig || orig[0] == '\0' || orig[0] == '<' || pic_has_ar_prefix(orig)) return orig;
 
     rdr2_log_record(st, hash, orig);
 
@@ -232,55 +231,42 @@ static const char *rdr2_post_lookup(Rdr2HookState *st, uint32_t hash, const char
     return dst;
 }
 
-/* +0x00: 0x55cd7c0 — GFxValue::ObjectInterface::SetMember(this, pdata, name, val, isdobj) */
+/* +0x00: 0x561cf90 — GFxStyledText::SetText(this, const char* putf8Str, size_t len, ...) */
 uint64_t rdr2_hook_entry_0(uint64_t rdi, uint64_t rsi, uint64_t rdx,
                            uint64_t rcx, uint64_t r8, uint64_t r9) {
     Rdr2HookState *st = rdr2_get_state();
     if (!st || !st->orig_get_text) return 0;
     __atomic_fetch_add(&st->call_count, 1, __ATOMIC_RELAXED);
 
-    const GFxValueRaw *val = (const GFxValueRaw *)(uintptr_t)rcx;
-    if (val) {
-        uint32_t t = val->Type;
-        if ((t & 0x8Fu) == 4u && val->Value != 0) {
-            const char *orig = NULL;
-            if ((t & 0x40u) == 0u) {
-                orig = (const char *)(uintptr_t)val->Value;
-            } else {
-                const char *const *node = (const char *const *)(uintptr_t)val->Value;
-                orig = *node;
-            }
-            if (orig && orig[0] != '\0') {
-                const char *out = rdr2_post_lookup(st, pic_joaat(orig), orig);
-                if (out && out != orig) {
-                    /* Mandatory safety: never mutate const GFxValue* in-place; pass unmanaged VT_String copy */
-                    GFxValueRaw tmp = *val;
-                    tmp.pObjectInterface = 0;
-                    tmp.Type = 4u;
-                    tmp.Value = (uint64_t)(uintptr_t)out;
-                    return ((rdr2_gfx_fn_t)(uintptr_t)st->orig_get_text)(
-                        rdi, rsi, rdx, (uint64_t)(uintptr_t)&tmp, r8, r9);
-                }
+    const char *orig_ptr = (const char *)(uintptr_t)rsi;
+    if (orig_ptr && rdx != 0) {
+        char local_buf[RDR2_OUT_SLOT_SZ];
+        size_t max_copy = (rdx == (uint64_t)-1) ? (RDR2_OUT_SLOT_SZ - 1) : (size_t)rdx;
+        if (max_copy > RDR2_OUT_SLOT_SZ - 1) max_copy = RDR2_OUT_SLOT_SZ - 1;
+        size_t n = 0;
+        while (n < max_copy && orig_ptr[n] != '\0') {
+            local_buf[n] = orig_ptr[n];
+            n++;
+        }
+        local_buf[n] = '\0';
+
+        /* Only translate if the entire input fit in local_buf (or was NUL-terminated within rdx) */
+        int complete = (rdx == (uint64_t)-1) ? (orig_ptr[n] == '\0') : (n == (size_t)rdx || orig_ptr[n] == '\0');
+        if (n > 0 && complete) {
+            const char *out = rdr2_post_lookup(st, pic_joaat(local_buf), local_buf);
+            if (out && out != local_buf) {
+                rsi = (uint64_t)(uintptr_t)out;
+                rdx = (uint64_t)pic_strlen(out);
             }
         }
     }
     return ((rdr2_gfx_fn_t)(uintptr_t)st->orig_get_text)(rdi, rsi, rdx, rcx, r8, r9);
 }
 
-/* +0x10: 0x55cf030 — GFxValue::ObjectInterface::SetText(this, pdata, putf8str, isHTML) */
 uint64_t rdr2_hook_entry_1(uint64_t rdi, uint64_t rsi, uint64_t rdx,
                            uint64_t rcx, uint64_t r8, uint64_t r9) {
     Rdr2HookState *st = rdr2_get_state();
     if (!st || !st->orig_get_text_1) return 0;
-    __atomic_fetch_add(&st->call_count, 1, __ATOMIC_RELAXED);
-
-    const char *orig = (const char *)(uintptr_t)rdx;
-    if (orig && orig[0] != '\0') {
-        const char *out = rdr2_post_lookup(st, pic_joaat(orig), orig);
-        if (out && out != orig) {
-            rdx = (uint64_t)(uintptr_t)out;
-        }
-    }
     return ((rdr2_gfx_fn_t)(uintptr_t)st->orig_get_text_1)(rdi, rsi, rdx, rcx, r8, r9);
 }
 

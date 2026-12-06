@@ -4182,14 +4182,14 @@ static void *bridge_thread_fn(void *arg) {
                             send_all(sock, resp, strlen(resp));
                         } else {
                             uint64_t slide = (mapbase >= 0x400000ULL) ? (mapbase - 0x400000ULL) : 0;
-                            static const int RDR2_FN_CNT = 2;
-                            static const uint64_t RDR2_FN_OFFS[2] = {0x55cd7c0ULL, 0x55cf030ULL};
-                            static const uint64_t RDR2_ENTRY_OFFS[2] = {0x00ULL, 0x10ULL};
+                            static const int RDR2_FN_CNT = 1;
+                            static const uint64_t RDR2_FN_OFFS[1] = {0x561cf90ULL};
+                            static const uint64_t RDR2_ENTRY_OFFS[1] = {0x00ULL};
                             uint64_t fn_vas[3] = {
-                                RDR2_FN_OFFS[0] + slide, RDR2_FN_OFFS[1] + slide, 0ULL
+                                RDR2_FN_OFFS[0] + slide, 0ULL, 0ULL
                             };
 
-                            /* Find .text tail slack for 2 x 12-byte relays (32 bytes total, 16-byte aligned) */
+                            /* Find .text tail slack for 1 x 12-byte relay (16 bytes total, 16-byte aligned) */
                             uint64_t tramp_base = 0;
                             for (int pi = 0; pi < ehdr.e_phnum && pi < 64; pi++) {
                                 if (phdrs[pi].p_type == PT_LOAD && (phdrs[pi].p_flags & PF_X)) {
@@ -4197,7 +4197,7 @@ static void *bridge_thread_fn(void *arg) {
                                     uint64_t text_end = seg_va + phdrs[pi].p_memsz;
                                     uint64_t page_end = (text_end + (SYNAPSE_PAGE_SIZE - 1ULL)) & ~(SYNAPSE_PAGE_SIZE - 1ULL);
                                     uint64_t cand = (text_end + 15ULL) & ~15ULL;
-                                    if (cand + 32ULL <= page_end) tramp_base = cand;
+                                    if (cand + 16ULL <= page_end) tramp_base = cand;
                                     break;
                                 }
                             }
@@ -4252,7 +4252,7 @@ static void *bridge_thread_fn(void *arg) {
                                 int arena_prot = 0, rw_prot = 0;
                                 if (st_init && pic_buf) {
                                     st_init->orig_get_text = arena_tramps[0];
-                                    st_init->orig_get_text_1 = arena_tramps[1];
+                                    st_init->orig_get_text_1 = 0;
                                     st_init->orig_get_text_2 = 0;
                                     st_init->mode = req_mode;
                                     if (mdbg_copyin(gpid, st_init, (intptr_t)arena_rw, sizeof(Rdr2HookState)) == 0) {
