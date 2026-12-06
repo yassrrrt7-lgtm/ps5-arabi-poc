@@ -1288,14 +1288,15 @@ static struct {
 
 static struct {
     int active;
+    int hook_cnt;
     pid_t pid;
     uint64_t arena_rx;
     uint64_t arena_rw;
-    uint64_t arena_tramp_va;
-    uint64_t tramp_va;
-    uint64_t orig_get_text_va;
-    uint8_t orig_prol[6];
-    uint8_t orig_tramp[12];
+    uint64_t arena_tramp_va[3];
+    uint64_t tramp_va[3];
+    uint64_t orig_get_text_va[3];
+    uint8_t orig_prol[3][6];
+    uint8_t orig_tramp[3][12];
 } g_rdr2_hook = {0};
 
 static uint64_t json_get_u64_hex(const char *json, const char *key, uint64_t def_val) {
@@ -4181,46 +4182,77 @@ static void *bridge_thread_fn(void *arg) {
                             send_all(sock, resp, strlen(resp));
                         } else {
                             uint64_t slide = (mapbase >= 0x400000ULL) ? (mapbase - 0x400000ULL) : 0;
-                            uint64_t orig_fn_va = 0x21b6b70ULL + slide;
+                            static const uint64_t RDR2_FN_OFFS[3] = {0x21b6b70ULL, 0x21b1ca0ULL, 0x21b69c0ULL};
+                            static const uint64_t RDR2_ENTRY_OFFS[3] = {0x00ULL, 0x10ULL, 0x18ULL};
+                            uint64_t fn_vas[3] = {
+                                RDR2_FN_OFFS[0] + slide, RDR2_FN_OFFS[1] + slide, RDR2_FN_OFFS[2] + slide
+                            };
 
-                            /* Find .text tail slack for 12-byte trampoline */
-                            uint64_t tramp_va = 0;
+                            /* Find .text tail slack for 3 x 12-byte relays (48 bytes total, 16-byte aligned) */
+                            uint64_t tramp_base = 0;
                             for (int pi = 0; pi < ehdr.e_phnum && pi < 64; pi++) {
                                 if (phdrs[pi].p_type == PT_LOAD && (phdrs[pi].p_flags & PF_X)) {
                                     uint64_t seg_va = mapbase + (phdrs[pi].p_vaddr - first_vaddr);
                                     uint64_t text_end = seg_va + phdrs[pi].p_memsz;
                                     uint64_t page_end = (text_end + (SYNAPSE_PAGE_SIZE - 1ULL)) & ~(SYNAPSE_PAGE_SIZE - 1ULL);
                                     uint64_t cand = (text_end + 15ULL) & ~15ULL;
-                                    if (cand + 12ULL <= page_end) tramp_va = cand;
+                                    if (cand + 48ULL <= page_end) tramp_base = cand;
                                     break;
                                 }
                             }
 
-                            uint8_t prol[6] = {0};
                             const uint8_t exp_prol[6] = {0x55, 0x48, 0x89, 0xE5, 0x53, 0x50};
-                            int prol_ok = (mdbg_copyout(gpid, (intptr_t)orig_fn_va, prol, sizeof(prol)) == 0 &&
-                                           memcmp(prol, exp_prol, sizeof(prol)) == 0);
+                            uint8_t prols[3][6];
+                            int prol_ok = 1;
+                            for (int fi = 0; fi < 3; fi++) {
+                                memset(prols[fi], 0, 6);
+                                if (mdbg_copyout(gpid, (intptr_t)fn_vas[fi], prols[fi], 6) != 0) {
+                                    prol_ok = 0;
+                                    break;
+                                }
+                                /* If already E9-detoured from an earlier hub instance, restore original prologue first */
+                                if (prols[fi][0] == 0xE9 && prols[fi][5] == 0x90) {
+                                    if (mdbg_copyin(gpid, exp_prol, (intptr_t)fn_vas[fi], 6) != 0 ||
+                                        mdbg_copyout(gpid, (intptr_t)fn_vas[fi], prols[fi], 6) != 0) {
+                                        prol_ok = 0;
+                                        break;
+                                    }
+                                }
+                                if (memcmp(prols[fi], exp_prol, 6) != 0) {
+                                    prol_ok = 0;
+                                    break;
+                                }
+                            }
 
                             uint64_t arena_tramp_off = (RDR2_MENU_PIC_BLOB_LEN + 15ULL) & ~15ULL;
-                            int arena_fit = (arena_tramp_off + 18ULL <= SYNAPSE_ARENA_RX_SIZE);
+                            int arena_fit = (arena_tramp_off + 96ULL <= SYNAPSE_ARENA_RX_SIZE);
 
-                            if (!prol_ok || tramp_va == 0 || !arena_fit) {
+                            if (!prol_ok || tramp_base == 0 || !arena_fit) {
                                 char resp[384];
                                 snprintf(resp, sizeof(resp),
                                          "{\"ok\":false,\"error\":\"signature/trampoline check failed\",\"prol_ok\":%s,\"tramp_va\":\"0x%llx\",\"arena_fit\":%s}\n",
-                                         prol_ok ? "true" : "false", (unsigned long long)tramp_va, arena_fit ? "true" : "false");
+                                         prol_ok ? "true" : "false", (unsigned long long)tramp_base, arena_fit ? "true" : "false");
                                 send_all(sock, resp, strlen(resp));
                             } else {
                                 uint64_t arena_rx = arena_base;
                                 uint64_t arena_rw = arena_rw_reg;
-                                uint64_t arena_tramp_va = arena_rx + arena_tramp_off;
+                                uint64_t arena_tramps[3] = {
+                                    arena_rx + arena_tramp_off + 0ULL,
+                                    arena_rx + arena_tramp_off + 32ULL,
+                                    arena_rx + arena_tramp_off + 64ULL
+                                };
+                                uint64_t tramp_vas[3] = {
+                                    tramp_base + 0ULL, tramp_base + 16ULL, tramp_base + 32ULL
+                                };
 
                                 Rdr2HookState *st_init = (Rdr2HookState *)calloc(1, sizeof(Rdr2HookState));
                                 uint8_t *pic_buf = (uint8_t *)malloc(RDR2_MENU_PIC_BLOB_LEN);
-                                int rw_ok = 0, rx_ok = 0, tramp_ok = 0, prol_patched = 0;
+                                int rw_ok = 0, rx_ok = 0, tramp_ok = 0, patched_cnt = 0;
                                 int arena_prot = 0, rw_prot = 0;
                                 if (st_init && pic_buf) {
-                                    st_init->orig_get_text = arena_tramp_va;
+                                    st_init->orig_get_text = arena_tramps[0];
+                                    st_init->orig_get_text_1 = arena_tramps[1];
+                                    st_init->orig_get_text_2 = arena_tramps[2];
                                     st_init->mode = req_mode;
                                     if (mdbg_copyin(gpid, st_init, (intptr_t)arena_rw, sizeof(Rdr2HookState)) == 0) {
                                         rw_ok = 1;
@@ -4229,27 +4261,31 @@ static void *bridge_thread_fn(void *arg) {
                                     memcpy(pic_buf, RDR2_MENU_PIC_BLOB, RDR2_MENU_PIC_BLOB_LEN);
                                     memcpy(pic_buf + 8, &arena_rw, sizeof(uint64_t));
 
-                                    /* Build 18-byte trampoline inside arena_rx: stolen 6 bytes + movabs rax, (orig_fn_va+6); jmp rax */
-                                    uint8_t arena_tramp[18];
-                                    uint64_t resume_va = orig_fn_va + 6ULL;
-                                    memcpy(arena_tramp, prol, 6);
-                                    arena_tramp[6] = 0x48;
-                                    arena_tramp[7] = 0xB8;
-                                    memcpy(arena_tramp + 8, &resume_va, 8);
-                                    arena_tramp[16] = 0xFF;
-                                    arena_tramp[17] = 0xE0;
+                                    /* Build 3 x 18-byte trampolines inside arena_rx */
+                                    uint8_t arena_tramp_buf[96];
+                                    memset(arena_tramp_buf, 0xCC, sizeof(arena_tramp_buf));
+                                    for (int fi = 0; fi < 3; fi++) {
+                                        uint8_t *tp = arena_tramp_buf + (fi * 32);
+                                        uint64_t resume_va = fn_vas[fi] + 6ULL;
+                                        memcpy(tp, prols[fi], 6);
+                                        tp[6] = 0x48;
+                                        tp[7] = 0xB8;
+                                        memcpy(tp + 8, &resume_va, 8);
+                                        tp[16] = 0xFF;
+                                        tp[17] = 0xE0;
+                                    }
 
-                                    /* Temporarily ensure arena_rx is writable, copyin PIC + trampoline, then set PROT_READ | PROT_EXEC */
+                                    /* Temporarily ensure arena_rx is writable, copyin PIC + 3 trampolines, then set PROT_READ | PROT_EXEC */
                                     if (rw_ok) {
                                         kernel_set_vmem_protection(gpid, (intptr_t)arena_rx, (size_t)SYNAPSE_ARENA_RX_SIZE, PROT_READ | PROT_WRITE);
                                         if (mdbg_copyin(gpid, pic_buf, (intptr_t)arena_rx, RDR2_MENU_PIC_BLOB_LEN) == 0 &&
-                                            mdbg_copyin(gpid, arena_tramp, (intptr_t)arena_tramp_va, sizeof(arena_tramp)) == 0) {
+                                            mdbg_copyin(gpid, arena_tramp_buf, (intptr_t)arena_tramps[0], sizeof(arena_tramp_buf)) == 0) {
                                             uint8_t chk[16] = {0};
-                                            uint8_t tchk[18] = {0};
+                                            uint8_t tchk[96] = {0};
                                             if (mdbg_copyout(gpid, (intptr_t)arena_rx, chk, sizeof(chk)) == 0 &&
                                                 memcmp(chk, pic_buf, sizeof(chk)) == 0 &&
-                                                mdbg_copyout(gpid, (intptr_t)arena_tramp_va, tchk, sizeof(tchk)) == 0 &&
-                                                memcmp(tchk, arena_tramp, sizeof(tchk)) == 0) {
+                                                mdbg_copyout(gpid, (intptr_t)arena_tramps[0], tchk, sizeof(tchk)) == 0 &&
+                                                memcmp(tchk, arena_tramp_buf, sizeof(tchk)) == 0) {
                                                 if (kernel_set_vmem_protection(gpid, (intptr_t)arena_rx, (size_t)SYNAPSE_ARENA_RX_SIZE, PROT_READ | PROT_EXEC) == 0 ||
                                                     kernel_mprotect(gpid, (intptr_t)arena_rx, (size_t)SYNAPSE_ARENA_RX_SIZE, PROT_READ | PROT_EXEC) == 0) {
                                                     if (synapse_query_arena_vmmap(gpid, arena_rx, SYNAPSE_ARENA_RX_SIZE, &arena_prot) &&
@@ -4263,40 +4299,50 @@ static void *bridge_thread_fn(void *arg) {
                                         }
                                     }
 
-                                    uint8_t orig_tramp[12] = {0};
-                                    if (rx_ok && mdbg_copyout(gpid, (intptr_t)tramp_va, orig_tramp, 12) == 0) {
-                                        uint8_t tramp_code[12] = {0x48, 0xB8, 0,0,0,0,0,0,0,0, 0xFF, 0xE0};
-                                        memcpy(tramp_code + 2, &arena_rx, 8);
-                                        uint8_t tramp_chk[12] = {0};
-                                        if (mdbg_copyin(gpid, tramp_code, (intptr_t)tramp_va, 12) == 0 &&
-                                            mdbg_copyout(gpid, (intptr_t)tramp_va, tramp_chk, 12) == 0 &&
-                                            memcmp(tramp_code, tramp_chk, 12) == 0) {
-                                            tramp_ok = 1;
+                                    uint8_t orig_tramps[3][12];
+                                    memset(orig_tramps, 0, sizeof(orig_tramps));
+                                    if (rx_ok) {
+                                        tramp_ok = 1;
+                                        for (int fi = 0; fi < 3; fi++) {
+                                            uint64_t entry_va = arena_rx + RDR2_ENTRY_OFFS[fi];
+                                            uint8_t tramp_code[12] = {0x48, 0xB8, 0,0,0,0,0,0,0,0, 0xFF, 0xE0};
+                                            memcpy(tramp_code + 2, &entry_va, 8);
+                                            uint8_t tramp_chk[12] = {0};
+                                            if (mdbg_copyout(gpid, (intptr_t)tramp_vas[fi], orig_tramps[fi], 12) != 0 ||
+                                                mdbg_copyin(gpid, tramp_code, (intptr_t)tramp_vas[fi], 12) != 0 ||
+                                                mdbg_copyout(gpid, (intptr_t)tramp_vas[fi], tramp_chk, 12) != 0 ||
+                                                memcmp(tramp_code, tramp_chk, 12) != 0) {
+                                                tramp_ok = 0;
+                                                break;
+                                            }
                                         }
                                     }
 
                                     if (tramp_ok) {
                                         memset(&g_rdr2_hook, 0, sizeof(g_rdr2_hook));
                                         g_rdr2_hook.pid = gpid;
+                                        g_rdr2_hook.hook_cnt = 3;
                                         g_rdr2_hook.arena_rx = arena_rx;
                                         g_rdr2_hook.arena_rw = arena_rw;
-                                        g_rdr2_hook.arena_tramp_va = arena_tramp_va;
-                                        g_rdr2_hook.tramp_va = tramp_va;
-                                        g_rdr2_hook.orig_get_text_va = orig_fn_va;
-                                        memcpy(g_rdr2_hook.orig_prol, prol, 6);
-                                        memcpy(g_rdr2_hook.orig_tramp, orig_tramp, 12);
+                                        for (int fi = 0; fi < 3; fi++) {
+                                            g_rdr2_hook.arena_tramp_va[fi] = arena_tramps[fi];
+                                            g_rdr2_hook.tramp_va[fi] = tramp_vas[fi];
+                                            g_rdr2_hook.orig_get_text_va[fi] = fn_vas[fi];
+                                            memcpy(g_rdr2_hook.orig_prol[fi], prols[fi], 6);
+                                            memcpy(g_rdr2_hook.orig_tramp[fi], orig_tramps[fi], 12);
 
-                                        /* Inline Prologue Detour: E9 rel32 (to tramp_va) + 90 */
-                                        uint8_t detour[6] = {0xE9, 0, 0, 0, 0, 0x90};
-                                        int32_t jmp_rel = (int32_t)((int64_t)tramp_va - (int64_t)(orig_fn_va + 5ULL));
-                                        memcpy(detour + 1, &jmp_rel, 4);
-                                        uint8_t det_chk[6] = {0};
-                                        if (mdbg_copyin(gpid, detour, (intptr_t)orig_fn_va, 6) == 0 &&
-                                            mdbg_copyout(gpid, (intptr_t)orig_fn_va, det_chk, 6) == 0 &&
-                                            memcmp(detour, det_chk, 6) == 0) {
-                                            prol_patched = 1;
+                                            /* Inline Prologue Detour: E9 rel32 (to tramp_vas[fi]) + 90 */
+                                            uint8_t detour[6] = {0xE9, 0, 0, 0, 0, 0x90};
+                                            int32_t jmp_rel = (int32_t)((int64_t)tramp_vas[fi] - (int64_t)(fn_vas[fi] + 5ULL));
+                                            memcpy(detour + 1, &jmp_rel, 4);
+                                            uint8_t det_chk[6] = {0};
+                                            if (mdbg_copyin(gpid, detour, (intptr_t)fn_vas[fi], 6) == 0 &&
+                                                mdbg_copyout(gpid, (intptr_t)fn_vas[fi], det_chk, 6) == 0 &&
+                                                memcmp(detour, det_chk, 6) == 0) {
+                                                patched_cnt++;
+                                            }
                                         }
-                                        g_rdr2_hook.active = prol_patched;
+                                        g_rdr2_hook.active = (patched_cnt == 3);
                                     }
                                 }
                                 free(st_init);
@@ -4306,14 +4352,15 @@ static void *bridge_thread_fn(void *arg) {
                                 snprintf(resp, sizeof(resp),
                                          "{\"ok\":%s,\"title_id\":\"%s\",\"pid\":%d,\"arena_rx\":\"0x%llx\",\"arena_rw\":\"0x%llx\","
                                          "\"pre_rx_prot\":\"0x%x\",\"pre_rw_prot\":\"0x%x\",\"arena_prot\":\"0x%x\",\"rw_prot\":\"0x%x\","
-                                         "\"arena_tramp\":\"0x%llx\",\"tramp_va\":\"0x%llx\",\"orig_fn\":\"0x%llx\",\"mode\":%u,\"pic_bytes\":%zu,\"prologue_patched\":%s}\n",
-                                         prol_patched ? "true" : "false", found_tid, (int)gpid,
+                                         "\"tramp_base\":\"0x%llx\",\"hooked_funcs\":%d,\"orig_fns\":[\"0x%llx\",\"0x%llx\",\"0x%llx\"],"
+                                         "\"mode\":%u,\"pic_bytes\":%zu,\"prologue_patched\":%s}\n",
+                                         (patched_cnt == 3) ? "true" : "false", found_tid, (int)gpid,
                                          (unsigned long long)arena_rx, (unsigned long long)arena_rw,
                                          (unsigned int)pre_rx_prot, (unsigned int)pre_rw_prot,
                                          (unsigned int)arena_prot, (unsigned int)rw_prot,
-                                         (unsigned long long)arena_tramp_va,
-                                         (unsigned long long)tramp_va, (unsigned long long)orig_fn_va,
-                                         req_mode, RDR2_MENU_PIC_BLOB_LEN, prol_patched ? "true" : "false");
+                                         (unsigned long long)tramp_base, patched_cnt,
+                                         (unsigned long long)fn_vas[0], (unsigned long long)fn_vas[1], (unsigned long long)fn_vas[2],
+                                         req_mode, RDR2_MENU_PIC_BLOB_LEN, (patched_cnt == 3) ? "true" : "false");
                                 send_all(sock, resp, strlen(resp));
                             }
                         }
@@ -4325,20 +4372,28 @@ static void *bridge_thread_fn(void *arg) {
                     const char *err = "{\"ok\":false,\"error\":\"no active RDR2 hook\"}\n";
                     send_all(sock, err, strlen(err));
                 } else {
-                    uint8_t pr_rd[6] = {0};
-                    int prol_restored = (mdbg_copyin(g_rdr2_hook.pid, g_rdr2_hook.orig_prol, (intptr_t)g_rdr2_hook.orig_get_text_va, 6) == 0 &&
-                                         mdbg_copyout(g_rdr2_hook.pid, (intptr_t)g_rdr2_hook.orig_get_text_va, pr_rd, 6) == 0 &&
-                                         memcmp(pr_rd, g_rdr2_hook.orig_prol, 6) == 0);
-                    uint8_t tr_rd[12] = {0};
-                    int tramp_restored = (mdbg_copyin(g_rdr2_hook.pid, g_rdr2_hook.orig_tramp, (intptr_t)g_rdr2_hook.tramp_va, 12) == 0 &&
-                                          mdbg_copyout(g_rdr2_hook.pid, (intptr_t)g_rdr2_hook.tramp_va, tr_rd, 12) == 0 &&
-                                          memcmp(tr_rd, g_rdr2_hook.orig_tramp, 12) == 0);
-                    if (prol_restored) g_rdr2_hook.active = 0;
+                    int cnt = (g_rdr2_hook.hook_cnt > 0 && g_rdr2_hook.hook_cnt <= 3) ? g_rdr2_hook.hook_cnt : 3;
+                    int prol_restored = 0, tramp_restored = 0;
+                    for (int fi = 0; fi < cnt; fi++) {
+                        uint8_t pr_rd[6] = {0};
+                        if (mdbg_copyin(g_rdr2_hook.pid, g_rdr2_hook.orig_prol[fi], (intptr_t)g_rdr2_hook.orig_get_text_va[fi], 6) == 0 &&
+                            mdbg_copyout(g_rdr2_hook.pid, (intptr_t)g_rdr2_hook.orig_get_text_va[fi], pr_rd, 6) == 0 &&
+                            memcmp(pr_rd, g_rdr2_hook.orig_prol[fi], 6) == 0) {
+                            prol_restored++;
+                        }
+                        uint8_t tr_rd[12] = {0};
+                        if (mdbg_copyin(g_rdr2_hook.pid, g_rdr2_hook.orig_tramp[fi], (intptr_t)g_rdr2_hook.tramp_va[fi], 12) == 0 &&
+                            mdbg_copyout(g_rdr2_hook.pid, (intptr_t)g_rdr2_hook.tramp_va[fi], tr_rd, 12) == 0 &&
+                            memcmp(tr_rd, g_rdr2_hook.orig_tramp[fi], 12) == 0) {
+                            tramp_restored++;
+                        }
+                    }
+                    if (prol_restored == cnt) g_rdr2_hook.active = 0;
                     char resp[256];
                     snprintf(resp, sizeof(resp),
-                             "{\"ok\":%s,\"restored_prologue\":%s,\"tramp_restored\":%s}\n",
-                             (prol_restored && tramp_restored) ? "true" : "false",
-                             prol_restored ? "true" : "false", tramp_restored ? "true" : "false");
+                             "{\"ok\":%s,\"restored_prologues\":%d,\"restored_tramps\":%d}\n",
+                             (prol_restored == cnt && tramp_restored == cnt) ? "true" : "false",
+                             prol_restored, tramp_restored);
                     send_all(sock, resp, strlen(resp));
                 }
             } else if (strcmp(cmd, "SYNAPSE_RDR2_LOG") == 0) {

@@ -2,15 +2,17 @@
  * ARABI-SYNAPSE v3.5 — RDR2 (CUSA08519) Freestanding PIC Post-Lookup Hook
  * Zero libc / zero malloc / zero GOT-PLT dependencies.
  *
- * Target function: 0x21b6b70 — CText::Get(uint32_t hash) (165 E8 callers)
- *   Signature: const char *fn(uint32_t hash in rdi)
- *   Stolen prologue (6 bytes): 55 48 89 E5 53 50 (push rbp; mov rbp,rsp; push rbx; push rax)
- *   st->orig_get_text points to the 18-byte Trampoline inside arena_rx
- *   (stolen 6 bytes + movabs rax, orig_fn_va+6; jmp rax).
+ * Target functions (all share 6-byte prologue 55 48 89 E5 53 50):
+ *   +0x00: 0x21b6b70 — CText::Get(uint32_t hash in rdi)         (165 E8 callers)
+ *   +0x10: 0x21b1ca0 — CText::Get(const char* label in rdi)     (28 E8 callers)
+ *   +0x18: 0x21b69c0 — CText::Get(const char* label in rdi)     (13 E8 callers)
+ *   st->orig_get_text / _1 / _2 point to 18-byte Trampolines inside arena_rx.
  *
  * Flat PIC binary layout (when compiled with -DRDR2_PIC_FLAT):
- *   +0x00: jmp rdr2_hook_entry (5 bytes) + 3 bytes NOP
- *   +0x08: uint64_t state_va   (patched by arabi_hub.c to arena_rw before copyin)
+ *   +0x00: jmp rdr2_hook_entry_0 (5 bytes) + 3 bytes NOP
+ *   +0x08: uint64_t state_va     (patched by arabi_hub.c to arena_rw before copyin)
+ *   +0x10: jmp rdr2_hook_entry_1 (5 bytes) + 3 bytes NOP
+ *   +0x18: jmp rdr2_hook_entry_2 (5 bytes) + 3 bytes NOP
  *
  * Host test mode (default / -DRDR2_HOST_TEST):
  *   Uses rdr2_set_state(Rdr2HookState *st).
@@ -57,7 +59,25 @@ static const Rdr2MenuStrEntry RDR2_MENU_STR_TABLE[] = {
     {"Confirm",            "\xD8\xAA\xD8\xA3\xD9\x83\xD9\x8A\xD8\xAF"}, /* تأكيد */
     {"Cancel",             "\xD8\xA5\xD9\x84\xD8\xBA\xD8\xA7\xD8\xA1"}, /* إلغاء */
     {"Yes",                "\xD9\x86\xD8\xB9\xD9\x85"}, /* نعم */
-    {"No",                 "\xD9\x84\xD8\xA7"} /* لا */
+    {"No",                 "\xD9\x84\xD8\xA7"}, /* لا */
+    {"Select",             "\xD8\xAA\xD8\xAD\xD8\xAF\xD9\x8A\xD8\xAF"}, /* تحديد */
+    {"Restore Default",    "\xD8\xA7\xD8\xB3\xD8\xAA\xD8\xB9\xD8\xA7\xD8\xAF\xD8\xA9 \xD8\xA7\xD9\x84\xD8\xA7\xD9\x81\xD8\xAA\xD8\xB1\xD8\xA7\xD8\xB6\xD9\x8A"}, /* استعادة الافتراضي */
+    {"Restore All",        "\xD8\xA7\xD8\xB3\xD8\xAA\xD8\xB9\xD8\xA7\xD8\xAF\xD8\xA9 \xD8\xA7\xD9\x84\xD9\x83\xD9\x84"}, /* استعادة الكل */
+    {"Profile Settings",   "\xD8\xA5\xD8\xB9\xD8\xAF\xD8\xA7\xD8\xAF\xD8\xA7\xD8\xAA \xD8\xA7\xD9\x84\xD9\x85\xD9\x84\xD9\x81"}, /* إعدادات الملف */
+    {"View Controls",      "\xD8\xB9\xD8\xB1\xD8\xB6 \xD8\xA7\xD9\x84\xD8\xAA\xD8\xAD\xD9\x83\xD9\x85"}, /* عرض التحكم */
+    {"Cheats",             "\xD8\xA7\xD9\x84\xD8\xBA\xD8\xB4"}, /* الغش */
+    {"Enter Cheat",        "\xD8\xA5\xD8\xAF\xD8\xAE\xD8\xA7\xD9\x84 \xD8\xB4\xD9\x81\xD8\xB1\xD8\xA9"}, /* إدخال شفرة */
+    {"Skip",               "\xD8\xAA\xD8\xAE\xD8\xB7\xD9\x8A"}, /* تخطي */
+    {"Move",               "\xD8\xAA\xD8\xAD\xD8\xB1\xD9\x8A\xD9\x83"}, /* تحريك */
+    {"Save Game",          "\xD8\xAD\xD9\x81\xD8\xB8 \xD8\xA7\xD9\x84\xD9\x84\xD8\xB9\xD8\xA8\xD8\xA9"}, /* حفظ اللعبة */
+    {"Pause Menu",         "\xD9\x82\xD8\xA7\xD8\xA6\xD9\x85\xD8\xA9 \xD8\xA7\xD9\x84\xD8\xA5\xD9\x8A\xD9\x82\xD8\xA7\xD9\x81"}, /* قائمة الإيقاف */
+    {"Keyboard & Mouse",   "\xD9\x84\xD9\x88\xD8\xAD\xD8\xA9 \xD8\xA7\xD9\x84\xD9\x85\xD9\x81\xD8\xA7\xD8\xAA\xD9\x8A\xD8\xAD \xD9\x88\xD8\xA7\xD9\x84\xD9\x81\xD8\xA3\xD8\xB1\xD8\xA9"}, /* لوحة المفاتيح والفأرة */
+    {"Gamepad",            "\xD9\x8A\xD8\xAF \xD8\xA7\xD9\x84\xD8\xAA\xD8\xAD\xD9\x83\xD9\x85"}, /* يد التحكم */
+    {"First Person",       "\xD9\x85\xD9\x86\xD8\xB8\xD9\x88\xD8\xB1 \xD8\xA7\xD9\x84\xD8\xB4\xD8\xAE\xD8\xB5 \xD8\xA7\xD9\x84\xD8\xA3\xD9\x88\xD9\x84"}, /* منظور الشخص الأول */
+    {"Third Person",       "\xD9\x85\xD9\x86\xD8\xB8\xD9\x88\xD8\xB1 \xD8\xA7\xD9\x84\xD8\xB4\xD8\xAE\xD8\xB5 \xD8\xA7\xD9\x84\xD8\xAB\xD8\xA7\xD9\x84\xD8\xAB"}, /* منظور الشخص الثالث */
+    {"HUD",                "\xD9\x88\xD8\xA7\xD8\xAC\xD9\x87\xD8\xA9 \xD8\xA7\xD9\x84\xD9\x84\xD8\xB9\xD8\xA8"}, /* واجهة اللعب */
+    {"Radar",              "\xD8\xA7\xD9\x84\xD8\xB1\xD8\xA7\xD8\xAF\xD8\xA7\xD8\xB1"}, /* الرادار */
+    {"Notifications",      "\xD8\xA7\xD9\x84\xD8\xA5\xD8\xB4\xD8\xB9\xD8\xA7\xD8\xB1\xD8\xA7\xD8\xAA"} /* الإشعارات */
 };
 
 static size_t pic_strlen(const char *s) {
@@ -85,13 +105,21 @@ static int pic_strcasecmp(const char *a, const char *b) {
 __attribute__((section(".text.entry"), naked))
 void _start(void) {
     __asm__ volatile(
-        "jmp rdr2_hook_entry\n\t"
+        "jmp rdr2_hook_entry_0\n\t"
         "nop\n\t"
         "nop\n\t"
         "nop\n\t"
         ".globl rdr2_state_va_slot\n\t"
         "rdr2_state_va_slot:\n\t"
         ".quad 0\n\t"
+        "jmp rdr2_hook_entry_1\n\t"
+        "nop\n\t"
+        "nop\n\t"
+        "nop\n\t"
+        "jmp rdr2_hook_entry_2\n\t"
+        "nop\n\t"
+        "nop\n\t"
+        "nop\n\t"
     );
 }
 
@@ -146,17 +174,24 @@ static const Rdr2MenuStrEntry *rdr2_match_orig(const char *orig) {
 
 typedef const char *(*rdr2_orig_fn_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
 
-const char *rdr2_hook_entry(uint64_t rdi, uint64_t rsi, uint64_t rdx,
-                            uint64_t rcx, uint64_t r8, uint64_t r9) {
-    Rdr2HookState *st = rdr2_get_state();
-    if (!st || !st->orig_get_text) return NULL;
+static uint32_t pic_joaat(const char *s) {
+    if (!s) return 0;
+    uint32_t h = 0;
+    for (size_t i = 0; i < 128 && s[i]; i++) {
+        uint8_t c = (uint8_t)pic_tolower(s[i]);
+        h += c;
+        h += (h << 10);
+        h ^= (h >> 6);
+    }
+    h += (h << 3);
+    h ^= (h >> 11);
+    h += (h << 15);
+    return h;
+}
 
-    __atomic_fetch_add(&st->call_count, 1, __ATOMIC_RELAXED);
-
-    const char *orig = ((rdr2_orig_fn_t)(uintptr_t)st->orig_get_text)(rdi, rsi, rdx, rcx, r8, r9);
+static const char *rdr2_post_lookup(Rdr2HookState *st, uint32_t hash, const char *orig) {
     if (!orig || orig[0] == '\0') return orig;
 
-    uint32_t hash = (uint32_t)rdi;
     rdr2_log_record(st, hash, orig);
 
     if (st->mode == 0) return orig;
@@ -181,6 +216,38 @@ const char *rdr2_hook_entry(uint64_t rdi, uint64_t rsi, uint64_t rdx,
     size_t written = arabi_shape_utf8(m->ar_utf8, pic_strlen(m->ar_utf8), dst, RDR2_OUT_SLOT_SZ, 0);
     if (written == 0) return orig;
     return dst;
+}
+
+const char *rdr2_hook_entry_0(uint64_t rdi, uint64_t rsi, uint64_t rdx,
+                              uint64_t rcx, uint64_t r8, uint64_t r9) {
+    Rdr2HookState *st = rdr2_get_state();
+    if (!st || !st->orig_get_text) return NULL;
+    __atomic_fetch_add(&st->call_count, 1, __ATOMIC_RELAXED);
+    const char *orig = ((rdr2_orig_fn_t)(uintptr_t)st->orig_get_text)(rdi, rsi, rdx, rcx, r8, r9);
+    return rdr2_post_lookup(st, (uint32_t)rdi, orig);
+}
+
+const char *rdr2_hook_entry_1(uint64_t rdi, uint64_t rsi, uint64_t rdx,
+                              uint64_t rcx, uint64_t r8, uint64_t r9) {
+    Rdr2HookState *st = rdr2_get_state();
+    if (!st || !st->orig_get_text_1) return NULL;
+    __atomic_fetch_add(&st->call_count, 1, __ATOMIC_RELAXED);
+    const char *orig = ((rdr2_orig_fn_t)(uintptr_t)st->orig_get_text_1)(rdi, rsi, rdx, rcx, r8, r9);
+    return rdr2_post_lookup(st, pic_joaat((const char *)(uintptr_t)rdi), orig);
+}
+
+const char *rdr2_hook_entry_2(uint64_t rdi, uint64_t rsi, uint64_t rdx,
+                              uint64_t rcx, uint64_t r8, uint64_t r9) {
+    Rdr2HookState *st = rdr2_get_state();
+    if (!st || !st->orig_get_text_2) return NULL;
+    __atomic_fetch_add(&st->call_count, 1, __ATOMIC_RELAXED);
+    const char *orig = ((rdr2_orig_fn_t)(uintptr_t)st->orig_get_text_2)(rdi, rsi, rdx, rcx, r8, r9);
+    return rdr2_post_lookup(st, pic_joaat((const char *)(uintptr_t)rdi), orig);
+}
+
+const char *rdr2_hook_entry(uint64_t rdi, uint64_t rsi, uint64_t rdx,
+                            uint64_t rcx, uint64_t r8, uint64_t r9) {
+    return rdr2_hook_entry_0(rdi, rsi, rdx, rcx, r8, r9);
 }
 
 /* Kept for compatibility with unit tests */

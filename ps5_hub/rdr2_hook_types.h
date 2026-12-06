@@ -25,6 +25,8 @@ typedef struct {
     uint32_t out_slot;
     Rdr2LogEntry logs[RDR2_LOG_CAP];
     char out_tls[RDR2_OUT_SLOTS][RDR2_OUT_SLOT_SZ];
+    uint64_t orig_get_text_1; /* arena_rx trampoline -> 0x21b1ca0 + 6 */
+    uint64_t orig_get_text_2; /* arena_rx trampoline -> 0x21b69c0 + 6 */
 } Rdr2HookState;
 
 #endif /* RDR2_HOOK_TYPES_H */
