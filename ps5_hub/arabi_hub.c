@@ -1252,7 +1252,7 @@ static int connect_with_timeout(int sock, const struct sockaddr *sa, socklen_t s
 #define SYNAPSE_PAGE_SIZE 0x4000ULL
 #define SYNAPSE_ARENA_TOTAL (32ULL * 1024ULL * 1024ULL)
 #define SYNAPSE_ARENA_RX_SIZE (256ULL * 1024ULL)
-#define SYNAPSE_CODE_MIN_SLACK 160ULL
+#define SYNAPSE_CODE_MIN_SLACK 192ULL
 #define SYNAPSE_STATE_MIN_SLACK 64ULL
 #define SYNAPSE_MAX_DISABLED 16
 
@@ -1262,7 +1262,8 @@ typedef struct __attribute__((packed)) {
     uint64_t mmap_addr;  /* +0x10: libkernel mmap address */
     uint64_t orig_func;  /* +0x18: original GOT target */
     uint64_t call_count; /* +0x20: diagnostic call counter */
-    uint64_t reserved[3];/* +0x28..0x3F (total 64 bytes) */
+    uint64_t arena_size; /* +0x28: actual allocated arena size */
+    uint64_t reserved[2];/* +0x30..0x3F (total 64 bytes) */
 } SynapseState;
 
 typedef struct {
@@ -1286,6 +1287,30 @@ static int synapse_is_valid_user_arena(uint64_t base) {
     if ((base & (SYNAPSE_PAGE_SIZE - 1ULL)) != 0) return 0;
     if (base < 0x10000ULL || base >= 0x800000000000ULL) return 0;
     return 1;
+}
+
+static int synapse_is_arena_in_vmmap(pid_t pid, uint64_t base, uint64_t min_size) {
+    if (!synapse_is_valid_user_arena(base)) return 0;
+    if (min_size < SYNAPSE_PAGE_SIZE) min_size = SYNAPSE_PAGE_SIZE;
+    int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
+    size_t vmsz = 0;
+    if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) != 0 || vmsz == 0) return 0;
+    void *vmbuf = malloc(vmsz);
+    if (!vmbuf) return 0;
+    int found = 0;
+    if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
+        for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz;) {
+            struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+            if (kve->kve_structsize <= 0) break;
+            vp += kve->kve_structsize;
+            if (base >= kve->kve_start && (base + min_size) <= kve->kve_end) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    free(vmbuf);
+    return found;
 }
 
 static uint64_t arabi_mono_ms(void) {
@@ -1924,10 +1949,14 @@ static size_t synapse_build_bootstrapper(uint8_t *out, uint64_t state_va) {
     out[p++] = 0x41; out[p++] = 0x53; /* push r11 */
     out[p++] = 0x48; out[p++] = 0x83; out[p++] = 0xEC; out[p++] = 0x08; /* sub rsp, 8 */
 
+    /* mov esi, 0x02000000 (32 MB -> 8 MB -> 4 MB fallback) */
+    out[p++] = 0xBE; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x02;
+
+    size_t retry_off = p;
+    /* mov dword ptr [rsp], esi */
+    out[p++] = 0x89; out[p++] = 0x34; out[p++] = 0x24;
     /* xor edi, edi */
     out[p++] = 0x31; out[p++] = 0xFF;
-    /* mov esi, 0x02000000 (32 MB) */
-    out[p++] = 0xBE; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x02;
     /* mov edx, PROT_READ|PROT_WRITE */
     out[p++] = 0xBA; memcpy(out + p, &prot_rw, 4); p += 4;
     /* mov ecx, MAP_PRIVATE|MAP_ANON */
@@ -1937,14 +1966,46 @@ static size_t synapse_build_bootstrapper(uint8_t *out, uint64_t state_va) {
     out[p++] = 0xFF; out[p++] = 0xFF; out[p++] = 0xFF; out[p++] = 0xFF;
     /* xor r9d, r9d */
     out[p++] = 0x45; out[p++] = 0x31; out[p++] = 0xC9;
+    /* mov r11, [rsp + 8] */
+    out[p++] = 0x4C; out[p++] = 0x8B; out[p++] = 0x5C; out[p++] = 0x24; out[p++] = 0x08;
     /* mov rax, [r11 + 0x10] */
     out[p++] = 0x49; out[p++] = 0x8B; out[p++] = 0x43; out[p++] = 0x10;
     /* call rax */
     out[p++] = 0xFF; out[p++] = 0xD0;
+    /* mov esi, dword ptr [rsp] */
+    out[p++] = 0x8B; out[p++] = 0x34; out[p++] = 0x24;
+    /* cmp rax, -1 */
+    out[p++] = 0x48; out[p++] = 0x83; out[p++] = 0xF8; out[p++] = 0xFF;
+    /* jne got_arena */
+    out[p++] = 0x75;
+    size_t jne_got_arena_disp = p++;
+    /* shr esi, 1 */
+    out[p++] = 0xD1; out[p++] = 0xEE;
+    /* cmp esi, 0x01000000 (16 MB -> skip to 8 MB) */
+    out[p++] = 0x81; out[p++] = 0xFE; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x01;
+    /* jne check_min (+2) */
+    out[p++] = 0x75; out[p++] = 0x02;
+    /* shr esi, 1 */
+    out[p++] = 0xD1; out[p++] = 0xEE;
+    /* check_min: cmp esi, 0x00400000 (4 MB) */
+    out[p++] = 0x81; out[p++] = 0xFE; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x40; out[p++] = 0x00;
+    /* jae retry_mmap */
+    out[p++] = 0x73;
+    {
+        int disp = (int)retry_off - (int)(p + 1);
+        out[p++] = (uint8_t)disp;
+    }
+    /* xor esi, esi */
+    out[p++] = 0x31; out[p++] = 0xF6;
+
+    /* got_arena: */
+    out[jne_got_arena_disp] = (uint8_t)(p - (jne_got_arena_disp + 1));
     /* mov r11, [rsp + 8] */
     out[p++] = 0x4C; out[p++] = 0x8B; out[p++] = 0x5C; out[p++] = 0x24; out[p++] = 0x08;
     /* mov [r11 + 0x08], rax */
     out[p++] = 0x49; out[p++] = 0x89; out[p++] = 0x43; out[p++] = 0x08;
+    /* mov [r11 + 0x28], rsi */
+    out[p++] = 0x49; out[p++] = 0x89; out[p++] = 0x73; out[p++] = 0x28;
     /* mov qword ptr [r11], 2 */
     out[p++] = 0x49; out[p++] = 0xC7; out[p++] = 0x03;
     out[p++] = 0x02; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x00;
@@ -3737,7 +3798,7 @@ static void *bridge_thread_fn(void *arg) {
                                 st_init.mmap_addr = mmap_addr;
                                 st_init.orig_func = orig_func_va;
 
-                                uint8_t boot[160];
+                                uint8_t boot[192];
                                 memset(boot, 0xCC, sizeof(boot));
                                 size_t boot_len = synapse_build_bootstrapper(boot, state_va);
 
@@ -3814,8 +3875,9 @@ static void *bridge_thread_fn(void *arg) {
                                         int jit_fallback_checked = 0;
                                         int probe_verified = 0;
                                         pid_alive = synapse_is_pid_alive(gpid);
-                                        if (pid_alive && st_cur.state == 2 &&
-                                            synapse_is_valid_user_arena(st_cur.arena_base)) {
+                                        int arena_vm_ok = (pid_alive && st_cur.state == 2 &&
+                                                           synapse_is_arena_in_vmmap(gpid, st_cur.arena_base, SYNAPSE_ARENA_RX_SIZE));
+                                        if (arena_vm_ok) {
                                             if (kernel_set_vmem_protection(gpid, (intptr_t)st_cur.arena_base,
                                                                            (size_t)SYNAPSE_ARENA_RX_SIZE, PROT_READ | PROT_EXEC) == 0 ||
                                                 kernel_mprotect(gpid, (intptr_t)st_cur.arena_base,
@@ -3838,13 +3900,13 @@ static void *bridge_thread_fn(void *arg) {
                                         }
 
                                         int all_ok = (pid_alive && st_cur.state == 2 &&
-                                                      synapse_is_valid_user_arena(st_cur.arena_base) &&
+                                                      arena_vm_ok &&
                                                       got_restored && arena_rx_ok && probe_verified);
                                         const char *arena_err = "";
                                         if (!all_ok) {
                                             if (!pid_alive) arena_err = "game process exited during GOT hook poll";
                                             else if (st_cur.state != 2) arena_err = "bootstrapper timeout (state != 2)";
-                                            else if (!synapse_is_valid_user_arena(st_cur.arena_base)) arena_err = "invalid arena_base from mmap";
+                                            else if (!arena_vm_ok) arena_err = "invalid arena_base from mmap";
                                             else if (!got_restored) arena_err = "failed restoring original GOT slot";
                                             else if (!arena_rx_ok) arena_err = "failed setting RX on arena_base";
                                             else if (!probe_verified) arena_err = "arena probe write/read verification failed";
@@ -3857,7 +3919,7 @@ static void *bridge_thread_fn(void *arg) {
                                                  "\"state_va\":\"0x%llx\",\"state_slack\":%llu,"
                                                  "\"got_sym\":\"%s\",\"got_slot_va\":\"0x%llx\",\"got_restored\":%s,"
                                                  "\"state\":%llu,\"call_count\":%llu,\"waited_ms\":%d,"
-                                                 "\"arena_base\":\"0x%llx\",\"arena_rx_256k\":%s,"
+                                                 "\"arena_base\":\"0x%llx\",\"arena_size\":%llu,\"arena_rx_256k\":%s,"
                                                  "\"jit_fallback_checked\":%s,\"probe_verified\":%s}\n",
                                                  all_ok ? "true" : "false", arena_err, found_tid, (int)gpid,
                                                  pid_alive ? "true" : "false",
@@ -3869,6 +3931,7 @@ static void *bridge_thread_fn(void *arg) {
                                                  (unsigned long long)st_cur.state,
                                                  (unsigned long long)st_cur.call_count, waited_ms,
                                                  (unsigned long long)st_cur.arena_base,
+                                                 (unsigned long long)st_cur.arena_size,
                                                  arena_rx_ok ? "true" : "false",
                                                  jit_fallback_checked ? "true" : "false",
                                                  probe_verified ? "true" : "false");
