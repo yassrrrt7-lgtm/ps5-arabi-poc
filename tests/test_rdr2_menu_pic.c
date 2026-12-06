@@ -126,7 +126,8 @@ int main(void) {
     typedef int64_t (*tell_fn_t)(void *);
     typedef int32_t (*seek32_fn_t)(void *, int32_t, int32_t);
     typedef int64_t (*rel_fn_t)(void *);
-    assert(((mtime_fn_t)(uintptr_t)st.opener_vtable[3])(&st.fake_opener, "font_lib_efigs.gfx") == 1);
+    assert(((mtime_fn_t)(uintptr_t)st.opener_vtable[3])(&st.fake_opener, "font_lib_efigs.gfx") == 0x10001);
+    assert(st.mtime_hits == 1 && (st.font_step_mask & RDR2_STEP_MTIME));
     Rdr2MemGFile *gf = (Rdr2MemGFile *)((open_ex_fn_t)(uintptr_t)st.opener_vtable[4])(&st.fake_opener, "font_lib_efigs.gfx", NULL, 0x21, 0x1b6);
     assert(gf == &st.mem_gfile);
     assert(st.font_open_hits == 1);
@@ -142,10 +143,27 @@ int main(void) {
     assert(((read_fn_t)(uintptr_t)st.gfile_vtable[11])(gf, hdr_rd, 4) == 4);
     assert(st.font_read_hits == 2);
     assert(hdr_rd[0] == 1 && hdr_rd[1] == 2 && hdr_rd[2] == 3 && hdr_rd[3] == 4);
+    assert((st.font_step_mask & (RDR2_STEP_OPEN_ANY | RDR2_STEP_OPEN_SERVED | RDR2_STEP_TELL | RDR2_STEP_READ | RDR2_STEP_SEEK | RDR2_STEP_LEN)) ==
+           (RDR2_STEP_OPEN_ANY | RDR2_STEP_OPEN_SERVED | RDR2_STEP_TELL | RDR2_STEP_READ | RDR2_STEP_SEEK | RDR2_STEP_LEN));
+    gf->ref = 0;
     assert(((rel_fn_t)(uintptr_t)st.gfile_vtable[1])(gf) == 0);
+    assert(gf->ref == 0x100000 && gf->pos == 0 && st.release_hits == 1 && (st.font_step_mask & RDR2_STEP_RELEASE));
+    assert(((rel_fn_t)(uintptr_t)st.gfile_vtable[0])(gf) == 0 && st.release_hits == 2);
     Rdr2MemGFile *gf2 = (Rdr2MemGFile *)((open_fn_t)(uintptr_t)st.opener_vtable[2])(&st.fake_opener, "font_lib_efigs.gfx", 0, 0);
     assert(gf2 == &st.mem_gfiles[1] && st.font_open_hits == 2);
     assert(((open_ex_fn_t)(uintptr_t)st.opener_vtable[4])(&st.fake_opener, "other_movie.gfx", NULL, 0x21, 0x1b6) == NULL);
+
+    /* 5c2. URL-agnostic serving: armed + built URL that does NOT contain the file name (INT<hash>) */
+    uint32_t hits_before = st.font_open_hits;
+    assert(((open_ex_fn_t)(uintptr_t)st.opener_vtable[4])(&st.fake_opener, "INT1442468227", NULL, 0x21, 0x1b6) == NULL);
+    assert(st.font_open_hits == hits_before);
+    st.font_armed = 1; st.font_serve_pending = 1;
+    assert(((mtime_fn_t)(uintptr_t)st.opener_vtable[3])(&st.fake_opener, "INT1442468227") == 0x10001);
+    void *gfa = ((open_ex_fn_t)(uintptr_t)st.opener_vtable[4])(&st.fake_opener, "INT1442468227", NULL, 0x21, 0x1b6);
+    assert(gfa != NULL && st.font_open_hits == hits_before + 1 && st.font_serve_pending == 0);
+    assert(strcmp(st.last_open_url, "INT1442468227") == 0);
+    assert(((open_ex_fn_t)(uintptr_t)st.opener_vtable[4])(&st.fake_opener, "INT999", NULL, 0x21, 0x1b6) == NULL); /* serve-once */
+    st.font_armed = 0;
 
     /* 5d. Test rdr2_hook_entry_2 font_create_ok / font_create_fail and >=2 freeze guard */
     struct { uint64_t pad0; uint64_t pad1; uint64_t opener; } mock_bag = {0, 0, 0x12345678ULL};
@@ -167,8 +185,14 @@ int main(void) {
     assert(st.font_create_fail == 1);
     assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)&mock_url, 0, 0, 0, 0) == 0);
     assert(st.font_create_fail == 2);
+    assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)&mock_url, 0, 0, 0, 0) == 0);
+    assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)&mock_url, 0, 0, 0, 0) == 0);
+    assert(st.font_create_fail == 4);
+    assert(st.font_armed == 0 && st.font_serve_pending == 0);
+    assert((st.font_step_mask & (RDR2_STEP_HOOK_ENTER | RDR2_STEP_SWAPPED | RDR2_STEP_ORIG_OK | RDR2_STEP_ORIG_NULL)) ==
+           (RDR2_STEP_HOOK_ENTER | RDR2_STEP_SWAPPED | RDR2_STEP_ORIG_OK | RDR2_STEP_ORIG_NULL));
 
-    /* Guard active (font_create_fail >= 2): must bypass fake_opener and pass original opener directly */
+    /* Guard active (font_create_fail >= 4): must bypass fake_opener and pass original opener directly */
     uint32_t prev_font_hits = st.font_hits;
     g_mock_create_ret = 0xBEEF;
     assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)&mock_url, 0, 0, 0, 0) == 0xBEEF);

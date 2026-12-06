@@ -59,6 +59,33 @@ typedef struct {
     uint32_t font_create_ok;  /* CreateMovie_LoadState returned non-zero for font_lib_efigs */
     uint32_t font_create_fail;/* CreateMovie_LoadState returned 0 for font_lib_efigs */
     uint32_t _pad_font;
+    /* --- diagnostics / bypass state (appended: older offsets unchanged) --- */
+    uint32_t font_step_mask;  /* RDR2_STEP_* bits: which stages of the font path really executed */
+    uint32_t font_armed;      /* 1 while rdr2_hook_entry_2 is inside CreateMovie_LoadState for font_lib */
+    uint32_t font_serve_pending; /* 1 = next OpenFile/OpenFileEx (any URL) serves our GFile */
+    uint32_t open_any_hits;   /* OpenFile/OpenFileEx calls seen on fake_opener (any URL) */
+    uint32_t mtime_hits;      /* GetFileModifyTime calls seen on fake_opener */
+    uint32_t release_hits;    /* GFile destructor (vt[0]/vt[1]) calls on our GFile */
+    uint32_t fwd_open_hits;   /* OpenFile/OpenFileEx forwarded to the original opener */
+    uint32_t font_attempts;   /* times the font swap was armed */
+    char last_open_url[96];   /* URL seen by the last OpenFile/OpenFileEx while armed */
 } Rdr2HookState;
+
+#define RDR2_STEP_HOOK_ENTER   (1u << 0)  /* hook entry_2 reached for font_lib_efigs */
+#define RDR2_STEP_SWAPPED      (1u << 1)  /* state_bag->opener replaced by fake_opener */
+#define RDR2_STEP_MTIME        (1u << 2)  /* vt[3] GetFileModifyTime called (cache key built) */
+#define RDR2_STEP_OPEN_ANY     (1u << 3)  /* vt[2]/vt[4] reached (cache miss -> real open) */
+#define RDR2_STEP_OPEN_SERVED  (1u << 4)  /* our GFile handed to the loader */
+#define RDR2_STEP_TELL         (1u << 5)  /* GFile vt[5] Tell */
+#define RDR2_STEP_READ         (1u << 6)  /* GFile vt[11] Read */
+#define RDR2_STEP_SEEK         (1u << 7)  /* GFile vt[15] Seek */
+#define RDR2_STEP_GETPATH      (1u << 8)  /* GFile vt[2] GetFilePath */
+#define RDR2_STEP_RELEASE      (1u << 9)  /* GFile destructor reached via refcount==0 */
+#define RDR2_STEP_ORIG_OK      (1u << 10) /* CreateMovie_LoadState returned non-NULL */
+#define RDR2_STEP_ORIG_NULL    (1u << 11) /* CreateMovie_LoadState returned NULL */
+#define RDR2_STEP_FWD_OPEN     (1u << 12) /* open forwarded to original opener */
+#define RDR2_STEP_LEN          (1u << 13) /* GFile vt[7]/vt[8] GetLength */
+#define RDR2_STEP_SKIP         (1u << 14) /* GFile vt[12] SkipBytes */
+
 
 #endif /* RDR2_HOOK_TYPES_H */

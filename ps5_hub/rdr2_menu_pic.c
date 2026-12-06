@@ -296,16 +296,29 @@ static int pic_strstr_ci(const char *hay, const char *needle) {
 }
 
 /* ===== Minimal GFile + GFxFileOpener implementation in PIC ===== */
+static inline void pic_step(Rdr2HookState *st, uint32_t bit) {
+    if (st) __atomic_fetch_or(&st->font_step_mask, bit, __ATOMIC_RELAXED);
+}
 static int64_t pic_gfile_ret0(void *self) { (void)self; return 0; }
+/* GFile vt[0]/vt[1] (Itanium complete + deleting dtors): NEVER free, just re-arm the refcount. */
+static int64_t pic_gfile_dtor(Rdr2MemGFile *f) {
+    Rdr2HookState *st = rdr2_get_state();
+    if (st) {
+        __atomic_fetch_add(&st->release_hits, 1, __ATOMIC_RELAXED);
+        pic_step(st, RDR2_STEP_RELEASE);
+    }
+    if (f) { f->ref = 0x100000; f->pos = 0; }
+    return 0;
+}
 static int64_t pic_gfile_ret1(void *self) { (void)self; return 1; }
-static const char *pic_gfile_get_path(Rdr2MemGFile *f) { return f ? f->path : ""; }
-static int64_t pic_gfile_tell(Rdr2MemGFile *f) { return f ? (int64_t)f->pos : 0; }
-static int64_t pic_gfile_len(Rdr2MemGFile *f) { return f ? (int64_t)f->size : 0; }
+static const char *pic_gfile_get_path(Rdr2MemGFile *f) { pic_step(rdr2_get_state(), RDR2_STEP_GETPATH); return f ? f->path : ""; }
+static int64_t pic_gfile_tell(Rdr2MemGFile *f) { pic_step(rdr2_get_state(), RDR2_STEP_TELL); return f ? (int64_t)f->pos : 0; }
+static int64_t pic_gfile_len(Rdr2MemGFile *f) { pic_step(rdr2_get_state(), RDR2_STEP_LEN); return f ? (int64_t)f->size : 0; }
 
 static int32_t pic_gfile_read(Rdr2MemGFile *f, uint8_t *dst, int32_t num_bytes) {
     if (!f || !dst || num_bytes <= 0 || !f->data) return 0;
     Rdr2HookState *st = rdr2_get_state();
-    if (st) __atomic_fetch_add(&st->font_read_hits, 1, __ATOMIC_RELAXED);
+    if (st) { __atomic_fetch_add(&st->font_read_hits, 1, __ATOMIC_RELAXED); pic_step(st, RDR2_STEP_READ); }
     if (f->pos >= f->size) return 0;
     uint64_t avail = f->size - f->pos;
     uint64_t n = ((uint64_t)num_bytes < avail) ? (uint64_t)num_bytes : avail;
@@ -316,6 +329,7 @@ static int32_t pic_gfile_read(Rdr2MemGFile *f, uint8_t *dst, int32_t num_bytes) 
 }
 
 static int32_t pic_gfile_skip(Rdr2MemGFile *f, int32_t num_bytes) {
+    pic_step(rdr2_get_state(), RDR2_STEP_SKIP);
     if (!f || num_bytes <= 0) return 0;
     if (f->pos >= f->size) return 0;
     uint64_t avail = f->size - f->pos;
@@ -330,6 +344,7 @@ static int64_t pic_gfile_avail(Rdr2MemGFile *f) {
 }
 
 static int64_t pic_gfile_seek64(Rdr2MemGFile *f, int64_t offset, int32_t origin) {
+    pic_step(rdr2_get_state(), RDR2_STEP_SEEK);
     if (!f) return -1;
     int64_t target = 0;
     if (origin == 0) target = offset;
@@ -360,7 +375,29 @@ static Rdr2MemGFile *pic_alloc_mem_gfile(Rdr2HookState *st) {
         for (size_t i = 0; i < 19; i++) gf->path[i] = p[i];
     }
     __atomic_fetch_add(&st->font_open_hits, 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&st->font_serve_pending, 0, __ATOMIC_RELAXED);
+    pic_step(st, RDR2_STEP_OPEN_SERVED);
     return gf;
+}
+
+/* Serve our GFile when the URL names font_lib_efigs, OR (URL-agnostic) when the hook is armed and no
+ * file was served yet during this CreateMovie_LoadState call: the URL the loader hands to the opener
+ * is the *built* URL (after GFxURLBuilder), which need not contain the original file name. */
+static int pic_should_serve(Rdr2HookState *st, const char *purl) {
+    if (purl && pic_strstr_ci(purl, "font_lib_efigs")) return 1;
+    if (__atomic_load_n(&st->font_armed, __ATOMIC_RELAXED) &&
+        __atomic_exchange_n(&st->font_serve_pending, 0, __ATOMIC_RELAXED)) return 1;
+    return 0;
+}
+
+static void pic_note_open(Rdr2HookState *st, const char *purl) {
+    __atomic_fetch_add(&st->open_any_hits, 1, __ATOMIC_RELAXED);
+    pic_step(st, RDR2_STEP_OPEN_ANY);
+    if (__atomic_load_n(&st->font_armed, __ATOMIC_RELAXED) && purl) {
+        size_t k = 0;
+        while (k + 1 < sizeof(st->last_open_url) && purl[k]) { st->last_open_url[k] = purl[k]; k++; }
+        st->last_open_url[k] = '\0';
+    }
 }
 
 typedef int64_t (*opener_mtime_fn_t)(void *, const char *);
@@ -371,8 +408,13 @@ typedef uint64_t (*opener_slot5_fn_t)(void *, uint64_t, uint64_t, uint64_t);
 static int64_t pic_opener_get_modify_time(void *opener, const char *purl) {
     (void)opener;
     Rdr2HookState *st = rdr2_get_state();
-    if (purl && pic_strstr_ci(purl, "font_lib_efigs")) {
-        return 1;
+    if (st) {
+        __atomic_fetch_add(&st->mtime_hits, 1, __ATOMIC_RELAXED);
+        pic_step(st, RDR2_STEP_MTIME);
+    }
+    /* Unique per failed attempt so a cached failed MovieDef entry is never re-hit; stable once ok. */
+    if (st && ((purl && pic_strstr_ci(purl, "font_lib_efigs")) || __atomic_load_n(&st->font_armed, __ATOMIC_RELAXED))) {
+        return (int64_t)(0x10001 + st->font_create_fail);
     }
     if (st && st->orig_opener_va) {
         uint64_t *vt = *(uint64_t **)(uintptr_t)st->orig_opener_va;
@@ -387,12 +429,15 @@ static void *pic_opener_open_file(void *opener, const char *purl, int32_t flags,
     (void)opener;
     Rdr2HookState *st = rdr2_get_state();
     if (!st) return NULL;
-    if (purl && pic_strstr_ci(purl, "font_lib_efigs")) {
+    pic_note_open(st, purl);
+    if (pic_should_serve(st, purl)) {
         return pic_alloc_mem_gfile(st);
     }
     if (st->orig_opener_va) {
         uint64_t *vt = *(uint64_t **)(uintptr_t)st->orig_opener_va;
         if (vt && vt[2]) {
+            __atomic_fetch_add(&st->fwd_open_hits, 1, __ATOMIC_RELAXED);
+            pic_step(st, RDR2_STEP_FWD_OPEN);
             return ((opener_open_fn_t)(uintptr_t)vt[2])((void *)(uintptr_t)st->orig_opener_va, purl, flags, mode);
         }
     }
@@ -403,12 +448,15 @@ static void *pic_opener_open_file_ex(void *opener, const char *purl, void *plog,
     (void)opener;
     Rdr2HookState *st = rdr2_get_state();
     if (!st) return NULL;
-    if (purl && pic_strstr_ci(purl, "font_lib_efigs")) {
+    pic_note_open(st, purl);
+    if (pic_should_serve(st, purl)) {
         return pic_alloc_mem_gfile(st);
     }
     if (st->orig_opener_va) {
         uint64_t *vt = *(uint64_t **)(uintptr_t)st->orig_opener_va;
         if (vt && vt[4]) {
+            __atomic_fetch_add(&st->fwd_open_hits, 1, __ATOMIC_RELAXED);
+            pic_step(st, RDR2_STEP_FWD_OPEN);
             return ((opener_open_ex_fn_t)(uintptr_t)vt[4])((void *)(uintptr_t)st->orig_opener_va, purl, plog, flags, mode);
         }
     }
@@ -429,8 +477,8 @@ static uint64_t pic_opener_slot5(void *opener, uint64_t a1, uint64_t a2, uint64_
 
 static void pic_init_gfile_vtables(Rdr2HookState *st) {
     if (st->gfile_vtable[11] != 0 && st->opener_vtable[4] != 0) return;
-    st->gfile_vtable[0]  = (uint64_t)(uintptr_t)pic_gfile_ret0;
-    st->gfile_vtable[1]  = (uint64_t)(uintptr_t)pic_gfile_ret0;
+    st->gfile_vtable[0]  = (uint64_t)(uintptr_t)pic_gfile_dtor;
+    st->gfile_vtable[1]  = (uint64_t)(uintptr_t)pic_gfile_dtor;
     st->gfile_vtable[2]  = (uint64_t)(uintptr_t)pic_gfile_get_path;
     st->gfile_vtable[3]  = (uint64_t)(uintptr_t)pic_gfile_ret1;
     st->gfile_vtable[4]  = (uint64_t)(uintptr_t)pic_gfile_ret0;
@@ -498,8 +546,9 @@ uint64_t rdr2_hook_entry_2(uint64_t rdi, uint64_t rsi, uint64_t rdx,
             st->last_gfx_url[k] = '\0';
         }
         if (st->font_gfx_va && st->font_gfx_size > 0 &&
-            __atomic_load_n(&st->font_create_fail, __ATOMIC_RELAXED) < 2 &&
+            __atomic_load_n(&st->font_create_fail, __ATOMIC_RELAXED) < 4 &&
             purl && pic_strstr_ci(purl, "font_lib_efigs")) {
+            pic_step(st, RDR2_STEP_HOOK_ENTER);
             uint64_t state_bag = *(const uint64_t *)(uintptr_t)(rdi + 0x10ULL);
             if (state_bag) {
                 pic_init_gfile_vtables(st);
@@ -508,15 +557,23 @@ uint64_t rdr2_hook_entry_2(uint64_t rdi, uint64_t rsi, uint64_t rdx,
                     st->orig_opener_va = orig_opener;
                 }
                 *(volatile uint64_t *)(uintptr_t)(state_bag + 0x10ULL) = (uint64_t)(uintptr_t)&st->fake_opener;
+                pic_step(st, RDR2_STEP_SWAPPED);
                 __atomic_fetch_add(&st->font_hits, 1, __ATOMIC_RELAXED);
+                __atomic_fetch_add(&st->font_attempts, 1, __ATOMIC_RELAXED);
+                __atomic_store_n(&st->font_serve_pending, 1, __ATOMIC_RELAXED);
+                __atomic_store_n(&st->font_armed, 1, __ATOMIC_RELEASE);
                 uint64_t ret = ((rdr2_gfx_fn_t)(uintptr_t)st->orig_get_text_2)(rdi, rsi, rdx, rcx, r8, r9);
+                __atomic_store_n(&st->font_armed, 0, __ATOMIC_RELEASE);
+                __atomic_store_n(&st->font_serve_pending, 0, __ATOMIC_RELAXED);
                 if (orig_opener && orig_opener != (uint64_t)(uintptr_t)&st->fake_opener) {
                     *(volatile uint64_t *)(uintptr_t)(state_bag + 0x10ULL) = orig_opener;
                 }
                 if (ret != 0) {
                     __atomic_fetch_add(&st->font_create_ok, 1, __ATOMIC_RELAXED);
+                    pic_step(st, RDR2_STEP_ORIG_OK);
                 } else {
                     __atomic_fetch_add(&st->font_create_fail, 1, __ATOMIC_RELAXED);
+                    pic_step(st, RDR2_STEP_ORIG_NULL);
                 }
                 return ret;
             }

@@ -2109,6 +2109,87 @@ static size_t synapse_build_bootstrapper(uint8_t *out, uint64_t state_va) {
     return p;
 }
 
+/* ---- Auto-Hook (RDR2 / CUSA08519): non-blocking tick driven by bridge poll loop, no extra threads ---- */
+static pid_t g_ah_pid = -1;        /* pid currently being processed */
+static pid_t g_ah_done_pid = -1;   /* pid already hooked (or given up) */
+static int g_ah_tries = 0;
+static int g_ah_hook_pending = 0;
+static uint64_t g_ah_next_ms = 0;
+/* 0 idle/no game, 1 wait proc ready, 2 wait eboot layout, 3 prologue mismatch, 4 arena retry,
+ * 5 hook sent, 6 hooked, 7 gave up (20 retries) */
+static int g_ah_state = 0;
+static const char *autohook_state_name(int st) {
+    switch (st) {
+        case 0: return "idle";
+        case 1: return "wait_proc_ready";
+        case 2: return "wait_eboot_layout";
+        case 3: return "prologue_mismatch";
+        case 4: return "arena_retry";
+        case 5: return "hook_sent";
+        case 6: return "hooked";
+        case 7: return "gave_up";
+    }
+    return "unknown";
+}
+
+static int autohook_next_cmd(char *out, size_t out_sz) {
+    uint64_t now = arabi_mono_ms();
+    if (now < g_ah_next_ms) return 0;
+    g_ah_next_ms = now + 250;
+    pid_t pid = afr_find_game_pid("CUSA08519", NULL, 0);
+    if (pid <= 0) { g_ah_pid = -1; g_ah_tries = 0; g_ah_hook_pending = 0; g_ah_state = 0; if (g_ah_done_pid > 0) g_ah_done_pid = -1; return 0; }
+    if (pid == g_ah_done_pid) return 0;
+    if (pid != g_ah_pid) { g_ah_pid = pid; g_ah_tries = 0; g_ah_hook_pending = 0; }
+    char rerr[192] = "";
+    if (!synapse_is_proc_ready(pid, rerr, sizeof(rerr))) { g_ah_state = 1; return 0; }
+    uint64_t mapbase = 0, first_vaddr = 0;
+    int from_file = 0;
+    Elf64_Ehdr ehdr;
+    Elf64_Phdr phdrs[64];
+    char emsg[256] = "";
+    if (synapse_find_eboot_layout(pid, &mapbase, &ehdr, phdrs, &first_vaddr, &from_file, emsg, sizeof(emsg)) != 0) { g_ah_state = 2; return 0; }
+    uint64_t slide = (mapbase >= 0x400000ULL) ? (mapbase - 0x400000ULL) : 0;
+    uint8_t pro[6] = {0};
+    static const uint8_t want[6] = {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57};
+    if (mdbg_copyout(pid, (intptr_t)(0x54d7bb0ULL + slide), pro, 6) != 0 || memcmp(pro, want, 6) != 0) { g_ah_state = 3; return 0; }
+    if (g_synapse_last_arena.pid != pid) synapse_load_arena_state();
+    int rxp = 0, rwp = 0;
+    int ready = (g_synapse_last_arena.pid == pid && g_synapse_last_arena.arena_base != 0 &&
+                 g_synapse_last_arena.arena_rw != 0 && g_synapse_last_arena.arena_rw != g_synapse_last_arena.arena_base &&
+                 synapse_query_arena_vmmap(pid, g_synapse_last_arena.arena_base, SYNAPSE_ARENA_RX_SIZE, &rxp) &&
+                 synapse_query_arena_vmmap(pid, g_synapse_last_arena.arena_rw, sizeof(Rdr2HookState), &rwp) &&
+                 (rxp & 5) == 5 && (rwp & 3) == 3 && !(rwp & 4));
+    if (ready) {
+        g_ah_hook_pending = 1;
+        g_ah_state = 5;
+        snprintf(out, out_sz, "{\"cmd\":\"SYNAPSE_RDR2_HOOK\",\"title_id\":\"CUSA08519\",\"mode\":1}");
+        return 1;
+    }
+    if (g_ah_tries >= 20) { g_ah_done_pid = pid; g_ah_state = 7; return 0; }
+    g_ah_tries++;
+    g_ah_state = 4;
+    g_ah_next_ms = now + 300;
+    snprintf(out, out_sz, "{\"cmd\":\"SYNAPSE_ARENA_TEST\",\"title_id\":\"CUSA08519\"}");
+    return 1;
+}
+
+static void autohook_consume(int sink_rd) {
+    char buf[2048];
+    size_t n = 0;
+    ssize_t r;
+    while ((r = recv(sink_rd, buf + n, sizeof(buf) - 1 - n, MSG_DONTWAIT)) > 0) {
+        n += (size_t)r;
+        if (n >= sizeof(buf) - 1) { n = 0; }
+    }
+    buf[n] = '\0';
+    if (g_ah_hook_pending) {
+        g_ah_hook_pending = 0;
+        if (strstr(buf, "\"ok\":true")) { g_ah_done_pid = g_ah_pid; g_ah_state = 6; }
+        else if (++g_ah_tries >= 20) { g_ah_done_pid = g_ah_pid; g_ah_state = 7; }
+        else { g_ah_state = 4; g_ah_next_ms = arabi_mono_ms() + 300; }
+    }
+}
+
 static void *bridge_thread_fn(void *arg) {
     (void)arg;
     unsigned char *io_buf = malloc(CHUNK_BUF_SIZE);
@@ -2187,17 +2268,28 @@ static void *bridge_thread_fn(void *arg) {
 
         time_t last_rx = time(NULL);
         char line[4096];
+        int synth = 0, real_sock = sock, sink[2] = {-1, -1};
+        uint64_t last_idle_ms = 0;
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sink) != 0) { sink[0] = sink[1] = -1; }
         while (g_bridge_running) {
+            if (synth) { sock = real_sock; synth = 0; autohook_consume(sink[1]); }
             struct pollfd pfd;
             pfd.fd = sock;
             pfd.events = POLLIN;
             pfd.revents = 0;
-            int prc = poll(&pfd, 1, 2000);
+            int prc = poll(&pfd, 1, 250);
             if (prc < 0) {
                 if (errno == EINTR) continue;
                 break;
             }
             if (prc == 0) {
+                if (sink[0] >= 0 && autohook_next_cmd(line, sizeof(line))) {
+                    synth = 1;
+                    sock = sink[0];
+                    goto dispatch_cmd;
+                }
+                if (arabi_mono_ms() - last_idle_ms < 2000) continue;
+                last_idle_ms = arabi_mono_ms();
                 /* Periodic check while idle: detect game launch/exit/switch within 2s */
                 char cur_title[64] = "", cur_app0[MAX_PATH_LEN] = "";
                 if (!detect_running_game(cur_title, sizeof(cur_title), cur_app0, sizeof(cur_app0))) {
@@ -2224,6 +2316,7 @@ static void *bridge_thread_fn(void *arg) {
             }
             last_rx = time(NULL);
 
+            dispatch_cmd: ;
             char cmd[32] = "";
             json_get_str(line, "cmd", cmd, sizeof(cmd));
 
@@ -4265,7 +4358,10 @@ static void *bridge_thread_fn(void *arg) {
                                     st_init->font_gfx_size = (uint32_t)FONT_LIB_EFIGS_AR_GFX_LEN;
                                     st_init->font_gfx_va = font_buf_va;
                                     memcpy(st_init->mem_gfile.path, "font_lib_efigs.gfx", 19);
-                                    if (mdbg_copyin(gpid, st_init, (intptr_t)arena_rw, sizeof(Rdr2HookState)) == 0 &&
+                                    int rw_fits = !(g_synapse_last_arena.pid == gpid && g_synapse_last_arena.arena_rw == arena_rw &&
+                                                    g_synapse_last_arena.arena_rw_size != 0 &&
+                                                    (font_buf_va - arena_rw) + (uint64_t)FONT_LIB_EFIGS_AR_GFX_LEN > g_synapse_last_arena.arena_rw_size);
+                                    if (rw_fits && mdbg_copyin(gpid, st_init, (intptr_t)arena_rw, sizeof(Rdr2HookState)) == 0 &&
                                         mdbg_copyin(gpid, FONT_LIB_EFIGS_AR_GFX, (intptr_t)font_buf_va, FONT_LIB_EFIGS_AR_GFX_LEN) == 0) {
                                         rw_ok = 1;
                                     }
@@ -4712,17 +4808,29 @@ static void *bridge_thread_fn(void *arg) {
                         if (cnt > RDR2_LOG_CAP) cnt = RDR2_LOG_CAP;
                         st_rd->last_gfx_url[sizeof(st_rd->last_gfx_url) - 1] = '\0';
                         StrBuf sb = {0};
-                        char hdr[512];
+                        char hdr[1536];
+                        pid_t ah_pid = (g_ah_state == 6 && g_ah_done_pid > 0) ? g_ah_done_pid :
+                                       ((g_rdr2_hook.active && g_rdr2_hook.pid > 0) ? g_rdr2_hook.pid : -1);
+                        int ah_state = (ah_pid > 0) ? 6 : g_ah_state;
+                        st_rd->last_open_url[sizeof(st_rd->last_open_url) - 1] = '\0';
                         snprintf(hdr, sizeof(hdr),
-                                 "{\"ok\":true,\"mode\":%u,\"call_count\":%llu,\"hit_count\":%u,\"font_hits\":%u,\"font_open_hits\":%u,"
+                                 "{\"ok\":true,\"auto_hooked_pid\":%d,\"auto_state\":\"%s\",\"auto_tries\":%d,"
+                                 "\"font_step_mask\":\"0x%04x\",\"font_attempts\":%u,\"open_any_hits\":%u,\"mtime_hits\":%u,"
+                                 "\"release_hits\":%u,\"fwd_open_hits\":%u,\"font_armed\":%u,"
+                                 "\"mode\":%u,\"call_count\":%llu,\"hit_count\":%u,\"font_hits\":%u,\"font_open_hits\":%u,"
                                  "\"font_read_hits\":%u,\"font_create_ok\":%u,\"font_create_fail\":%u,"
                                  "\"reload_done\":%s,\"ptr\":\"0x%llx\",\"flag_6e4690d\":%u,\"flag_6e3a0c0\":%u,"
-                                 "\"hash_before\":\"0x%08x\",\"hash_after\":\"0x%08x\",\"last_gfx_url\":",
+                                 "\"hash_before\":\"0x%08x\",\"hash_after\":\"0x%08x\",\"last_open_url\":",
+                                 (int)ah_pid, autohook_state_name(ah_state), g_ah_tries,
+                                 (unsigned int)st_rd->font_step_mask, st_rd->font_attempts, st_rd->open_any_hits, st_rd->mtime_hits,
+                                 st_rd->release_hits, st_rd->fwd_open_hits, st_rd->font_armed,
                                  st_rd->mode, (unsigned long long)st_rd->call_count, st_rd->hit_count, st_rd->font_hits, st_rd->font_open_hits,
                                  st_rd->font_read_hits, st_rd->font_create_ok, st_rd->font_create_fail,
                                  rf_done ? "true" : "false", (unsigned long long)rf_ptr, (unsigned int)rf_f1, (unsigned int)rf_f2,
                                  rf_before, rf_after);
                         sb_append(&sb, hdr);
+                        sb_append_json_escaped(&sb, st_rd->last_open_url);
+                        sb_append(&sb, ",\"last_gfx_url\":");
                         sb_append_json_escaped(&sb, st_rd->last_gfx_url);
                         char hdr2[64];
                         snprintf(hdr2, sizeof(hdr2), ",\"log_count\":%u,\"entries\":[", cnt);
@@ -4750,6 +4858,8 @@ static void *bridge_thread_fn(void *arg) {
         pthread_mutex_lock(&g_sock_lock);
         g_active_sock = -1;
         pthread_mutex_unlock(&g_sock_lock);
+        if (synth) sock = real_sock;
+        if (sink[0] >= 0) { close(sink[0]); close(sink[1]); }
         close(sock);
         g_bridge_connected = 0;
         if (g_bridge_running) sleep(3);
