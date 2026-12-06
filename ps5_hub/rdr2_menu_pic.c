@@ -2,6 +2,12 @@
  * ARABI-SYNAPSE v3.5 — RDR2 (CUSA08519) Freestanding PIC Post-Lookup Hook
  * Zero libc / zero malloc / zero GOT-PLT dependencies.
  *
+ * Target function: 0x21b6b70 — CText::Get(uint32_t hash) (165 E8 callers)
+ *   Signature: const char *fn(uint32_t hash in rdi)
+ *   Stolen prologue (6 bytes): 55 48 89 E5 53 50 (push rbp; mov rbp,rsp; push rbx; push rax)
+ *   st->orig_get_text points to the 18-byte Trampoline inside arena_rx
+ *   (stolen 6 bytes + movabs rax, orig_fn_va+6; jmp rax).
+ *
  * Flat PIC binary layout (when compiled with -DRDR2_PIC_FLAT):
  *   +0x00: jmp rdr2_hook_entry (5 bytes) + 3 bytes NOP
  *   +0x08: uint64_t state_va   (patched by arabi_hub.c to arena_rw before copyin)

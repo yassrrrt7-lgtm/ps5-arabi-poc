@@ -15,7 +15,7 @@ typedef struct {
 } Rdr2LogEntry;
 
 typedef struct {
-    uint64_t orig_get_text; /* 0x51a19b0 */
+    uint64_t orig_get_text; /* arena_rx trampoline -> 0x21b6b70 + 6 */
     uint32_t mode;          /* 0=passthrough, 1=Arabic shaped+RTL, 2=Latin "[AR] <orig>" */
     uint32_t log_count;     /* number of populated entries (<= RDR2_LOG_CAP) */
     uint32_t log_write_idx; /* ring buffer write cursor */
