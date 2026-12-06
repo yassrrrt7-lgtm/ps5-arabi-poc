@@ -4383,12 +4383,17 @@ static void *bridge_thread_fn(void *arg) {
                                     st_init->orig_get_text_2 = arena_tramps[2];
                                     st_init->mode = req_mode;
                                     st_init->font_hits = 0;
+                                    uint64_t orig_cap_va = (font_buf_va + (uint64_t)FONT_LIB_EFIGS_AR_GFX_LEN + 15ULL) & ~15ULL;
+                                    uint32_t orig_cap_sz = 2U * 1024U * 1024U;
                                     st_init->font_gfx_size = (uint32_t)FONT_LIB_EFIGS_AR_GFX_LEN;
                                     st_init->font_gfx_va = font_buf_va;
+                                    st_init->capture_mode = 1;
+                                    st_init->orig_font_buf_cap = orig_cap_sz;
+                                    st_init->orig_font_buf_va = orig_cap_va;
                                     memcpy(st_init->mem_gfile.path, "font_lib_efigs.gfx", 19);
                                     int rw_fits = !(g_synapse_last_arena.pid == gpid && g_synapse_last_arena.arena_rw == arena_rw &&
                                                     g_synapse_last_arena.arena_rw_size != 0 &&
-                                                    (font_buf_va - arena_rw) + (uint64_t)FONT_LIB_EFIGS_AR_GFX_LEN > g_synapse_last_arena.arena_rw_size);
+                                                    (orig_cap_va - arena_rw) + (uint64_t)orig_cap_sz > g_synapse_last_arena.arena_rw_size);
                                     if (rw_fits && mdbg_copyin(gpid, st_init, (intptr_t)arena_rw, sizeof(Rdr2HookState)) == 0 &&
                                         mdbg_copyin(gpid, FONT_LIB_EFIGS_AR_GFX, (intptr_t)font_buf_va, FONT_LIB_EFIGS_AR_GFX_LEN) == 0) {
                                         rw_ok = 1;
@@ -4569,6 +4574,52 @@ static void *bridge_thread_fn(void *arg) {
                              (int)gpid, (unsigned long long)ptr, (unsigned int)f1, (unsigned int)f2,
                              h_before, h_after, did_zero ? "true" : "false");
                     send_all(sock, resp, strlen(resp));
+                }
+            } else if (strcmp(cmd, "SYNAPSE_RDR2_DUMP_ORIG_FONT") == 0) {
+                char req_tid[64] = "", found_tid[16] = "";
+                json_get_str(line, "title_id", req_tid, sizeof(req_tid));
+                long long off_ll = json_get_ll(line, "offset", 0);
+                long long len_ll = json_get_ll(line, "length", 0);
+                pid_t gpid = afr_find_game_pid(req_tid, found_tid, sizeof(found_tid));
+                if (gpid <= 0) {
+                    const char *err = "{\"ok\":false,\"error\":\"no running game found\"}\n";
+                    send_all(sock, err, strlen(err));
+                } else {
+                    if (g_synapse_last_arena.pid != gpid) synapse_load_arena_state();
+                    uint64_t arena_rw = (g_synapse_last_arena.pid == gpid) ? g_synapse_last_arena.arena_rw : 0;
+                    Rdr2HookState *st_rd = (Rdr2HookState *)malloc(sizeof(Rdr2HookState));
+                    if (!arena_rw || !st_rd || mdbg_copyout(gpid, (intptr_t)arena_rw, st_rd, sizeof(Rdr2HookState)) != 0) {
+                        free(st_rd);
+                        const char *err = "{\"ok\":false,\"error\":\"read Rdr2HookState failed\"}\n";
+                        send_all(sock, err, strlen(err));
+                    } else if (!st_rd->orig_font_captured || st_rd->orig_font_size == 0 ||
+                               st_rd->orig_font_size > st_rd->orig_font_buf_cap || !st_rd->orig_font_buf_va) {
+                        free(st_rd);
+                        const char *err = "{\"ok\":false,\"error\":\"orig_font not captured yet\"}\n";
+                        send_all(sock, err, strlen(err));
+                    } else {
+                        uint32_t total = st_rd->orig_font_size;
+                        uint64_t buf_va = st_rd->orig_font_buf_va;
+                        uint64_t orig_va = st_rd->orig_font_addr;
+                        free(st_rd);
+                        uint32_t off = (off_ll > 0 && (uint64_t)off_ll < total) ? (uint32_t)off_ll : 0;
+                        uint32_t want = (len_ll > 0) ? (uint32_t)len_ll : (total - off);
+                        if (want > total - off) want = total - off;
+                        uint8_t *raw = (want > 0) ? (uint8_t *)malloc(want) : NULL;
+                        if (want > 0 && (!raw || mdbg_copyout(gpid, (intptr_t)(buf_va + off), raw, want) != 0)) {
+                            free(raw);
+                            const char *err = "{\"ok\":false,\"error\":\"mdbg_copyout orig_font failed\"}\n";
+                            send_all(sock, err, strlen(err));
+                        } else {
+                            char hdr[256];
+                            snprintf(hdr, sizeof(hdr),
+                                     "{\"ok\":true,\"orig_font_size\":%u,\"orig_font_addr\":\"0x%llx\",\"offset\":%u,\"bin_len\":%u}\n",
+                                     total, (unsigned long long)orig_va, off, want);
+                            send_all(sock, hdr, strlen(hdr));
+                            if (want > 0) send_all(sock, raw, want);
+                            free(raw);
+                        }
+                    }
                 }
             } else if (strcmp(cmd, "SYNAPSE_RDR2_LOG") == 0) {
                 uint64_t arena_rw = g_rdr2_hook.arena_rw;
@@ -4845,6 +4896,7 @@ static void *bridge_thread_fn(void *arg) {
                                  "{\"ok\":true,\"auto_hooked_pid\":%d,\"auto_state\":\"%s\",\"auto_tries\":%d,"
                                  "\"font_step_mask\":\"0x%04x\",\"font_attempts\":%u,\"open_any_hits\":%u,\"mtime_hits\":%u,"
                                  "\"release_hits\":%u,\"fwd_open_hits\":%u,\"font_armed\":%u,"
+                                 "\"capture_mode\":%u,\"orig_font_captured\":%u,\"orig_font_size\":%u,\"orig_font_addr\":\"0x%llx\","
                                  "\"mode\":%u,\"call_count\":%llu,\"hit_count\":%u,\"font_hits\":%u,\"font_open_hits\":%u,"
                                  "\"font_read_hits\":%u,\"font_create_ok\":%u,\"font_create_fail\":%u,"
                                  "\"reload_done\":%s,\"ptr\":\"0x%llx\",\"flag_6e4690d\":%u,\"flag_6e3a0c0\":%u,"
@@ -4852,6 +4904,8 @@ static void *bridge_thread_fn(void *arg) {
                                  (int)ah_pid, autohook_state_name(ah_state), g_ah_tries,
                                  (unsigned int)st_rd->font_step_mask, st_rd->font_attempts, st_rd->open_any_hits, st_rd->mtime_hits,
                                  st_rd->release_hits, st_rd->fwd_open_hits, st_rd->font_armed,
+                                 st_rd->capture_mode, st_rd->orig_font_captured, st_rd->orig_font_size,
+                                 (unsigned long long)st_rd->orig_font_addr,
                                  st_rd->mode, (unsigned long long)st_rd->call_count, st_rd->hit_count, st_rd->font_hits, st_rd->font_open_hits,
                                  st_rd->font_read_hits, st_rd->font_create_ok, st_rd->font_create_fail,
                                  rf_done ? "true" : "false", (unsigned long long)rf_ptr, (unsigned int)rf_f1, (unsigned int)rf_f2,

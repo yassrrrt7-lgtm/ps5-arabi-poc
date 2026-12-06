@@ -69,6 +69,13 @@ typedef struct {
     uint32_t fwd_open_hits;   /* OpenFile/OpenFileEx forwarded to the original opener */
     uint32_t font_attempts;   /* times the font swap was armed */
     char last_open_url[96];   /* URL seen by the last OpenFile/OpenFileEx while armed */
+    /* --- safe pass-through capture for original font_lib_efigs --- */
+    uint32_t capture_mode;       /* 1 = capture original memory:$ buffer & pass through to orig_opener */
+    uint32_t orig_font_captured; /* 1 once captured */
+    uint64_t orig_font_addr;     /* parsed VA from memory:$<hex>,<dec>,... */
+    uint32_t orig_font_size;     /* parsed byte length */
+    uint32_t orig_font_buf_cap;  /* capacity of capture buffer in arena_rw */
+    uint64_t orig_font_buf_va;   /* VA of capture buffer in arena_rw */
 } Rdr2HookState;
 
 #define RDR2_STEP_HOOK_ENTER   (1u << 0)  /* hook entry_2 reached for font_lib_efigs */

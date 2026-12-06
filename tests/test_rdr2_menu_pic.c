@@ -188,6 +188,30 @@ int main(void) {
     st.orig_opener_va = 0;
     st.font_armed = 0;
 
+    /* 5c4. Pass-through capture mode: copy original memory:$ bytes & forward original URL untouched */
+    uint8_t fake_orig_font[64];
+    for (size_t i = 0; i < sizeof(fake_orig_font); i++) fake_orig_font[i] = (uint8_t)(0xA0 + (i & 0x1F));
+    uint8_t cap_buf[128];
+    memset(cap_buf, 0, sizeof(cap_buf));
+    st.orig_opener_va = (uint64_t)(uintptr_t)&mock_orig_opener;
+    st.capture_mode = 1;
+    st.orig_font_captured = 0;
+    st.orig_font_buf_va = (uint64_t)(uintptr_t)cap_buf;
+    st.orig_font_buf_cap = sizeof(cap_buf);
+    char orig_mem_url[128];
+    snprintf(orig_mem_url, sizeof(orig_mem_url), "memory:$%llx,%zu,0:str:00005(329248).gfx",
+             (unsigned long long)(uintptr_t)fake_orig_font, sizeof(fake_orig_font));
+    st.font_armed = 1; st.font_serve_pending = 1;
+    void *gf_cap = ((open_ex_fn_t)(uintptr_t)st.opener_vtable[4])(&st.fake_opener, orig_mem_url, NULL, 0x21, 0x1b6);
+    assert(gf_cap == g_mock_orig_gfile);
+    assert(strcmp(g_mock_orig_open_url, orig_mem_url) == 0);
+    assert(st.orig_font_captured == 1 && st.orig_font_size == sizeof(fake_orig_font));
+    assert(st.orig_font_addr == (uint64_t)(uintptr_t)fake_orig_font);
+    assert(memcmp(cap_buf, fake_orig_font, sizeof(fake_orig_font)) == 0);
+    st.capture_mode = 0;
+    st.orig_opener_va = 0;
+    st.font_armed = 0;
+
     /* 5d. Test rdr2_hook_entry_2 font_create_ok / font_create_fail and >=2 freeze guard */
     struct { uint64_t pad0; uint64_t pad1; uint64_t opener; } mock_bag = {0, 0, 0x12345678ULL};
     struct { uint64_t pad0; uint64_t pad1; uint64_t state_bag; } mock_loader = {0, 0, (uint64_t)(uintptr_t)&mock_bag};

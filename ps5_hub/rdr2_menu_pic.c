@@ -383,6 +383,57 @@ static Rdr2MemGFile *pic_alloc_mem_gfile(Rdr2HookState *st) {
 /* Serve our GFile when the URL names font_lib_efigs, OR (URL-agnostic) when the hook is armed and no
  * file was served yet during this CreateMovie_LoadState call: the URL the loader hands to the opener
  * is the *built* URL (after GFxURLBuilder), which need not contain the original file name. */
+static int pic_parse_mem_url(const char *purl, uint64_t *addr_out, uint32_t *size_out) {
+    if (!purl) return 0;
+    const char *pfx = "memory:$";
+    for (size_t i = 0; pfx[i]; i++) {
+        if (purl[i] != pfx[i]) return 0;
+    }
+    const char *p = purl + 8;
+    if (p[0] == '0' && (p[1] == 'x' || p[1] == 'X')) p += 2;
+    uint64_t addr = 0;
+    int any_hex = 0;
+    while (*p && *p != ',') {
+        char c = *p++;
+        uint8_t d;
+        if (c >= '0' && c <= '9') d = (uint8_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') d = (uint8_t)(10 + c - 'a');
+        else if (c >= 'A' && c <= 'F') d = (uint8_t)(10 + c - 'A');
+        else return 0;
+        addr = (addr << 4) | d;
+        any_hex = 1;
+    }
+    if (!any_hex || *p != ',') return 0;
+    p++;
+    uint64_t sz = 0;
+    int any_dec = 0;
+    while (*p && *p != ',' && *p != ':') {
+        char c = *p++;
+        if (c < '0' || c > '9') return 0;
+        sz = sz * 10ULL + (uint64_t)(c - '0');
+        any_dec = 1;
+    }
+    if (!any_dec || sz == 0 || sz > 0x7fffffffULL) return 0;
+    *addr_out = addr;
+    *size_out = (uint32_t)sz;
+    return 1;
+}
+
+static void pic_capture_orig_font(Rdr2HookState *st, const char *purl) {
+    if (!st || !purl || !st->orig_font_buf_va || st->orig_font_buf_cap == 0) return;
+    if (__atomic_load_n(&st->orig_font_captured, __ATOMIC_ACQUIRE)) return;
+    uint64_t addr = 0;
+    uint32_t sz = 0;
+    if (!pic_parse_mem_url(purl, &addr, &sz)) return;
+    if (addr < 0x10000ULL || sz > st->orig_font_buf_cap) return;
+    const uint8_t *src = (const uint8_t *)(uintptr_t)addr;
+    uint8_t *dst = (uint8_t *)(uintptr_t)st->orig_font_buf_va;
+    for (uint32_t i = 0; i < sz; i++) dst[i] = src[i];
+    st->orig_font_addr = addr;
+    st->orig_font_size = sz;
+    __atomic_store_n(&st->orig_font_captured, 1, __ATOMIC_RELEASE);
+}
+
 static void pic_fmt_mem_url(char *dst, size_t cap, uint64_t va, uint32_t size) {
     const char *pfx = "memory:$";
     const char *sfx = ",0:font_lib_efigs.gfx";
@@ -440,7 +491,9 @@ static int64_t pic_opener_get_modify_time(void *opener, const char *purl) {
     }
     /* Unique per failed attempt so a cached failed MovieDef entry is never re-hit; stable once ok. */
     if (st && ((purl && pic_strstr_ci(purl, "font_lib_efigs")) || __atomic_load_n(&st->font_armed, __ATOMIC_RELAXED))) {
-        return (int64_t)(0x10001 + st->font_create_fail);
+        if (!st->capture_mode || !__atomic_load_n(&st->orig_font_captured, __ATOMIC_ACQUIRE)) {
+            return (int64_t)(0x10001 + st->font_create_fail);
+        }
     }
     if (st && st->orig_opener_va) {
         uint64_t *vt = *(uint64_t **)(uintptr_t)st->orig_opener_va;
@@ -457,6 +510,19 @@ static void *pic_opener_open_file(void *opener, const char *purl, int32_t flags,
     if (!st) return NULL;
     pic_note_open(st, purl);
     if (pic_should_serve(st, purl)) {
+        if (st->capture_mode) {
+            pic_capture_orig_font(st, purl);
+            if (st->orig_opener_va) {
+                uint64_t *vt = *(uint64_t **)(uintptr_t)st->orig_opener_va;
+                if (vt && vt[2]) {
+                    __atomic_fetch_add(&st->fwd_open_hits, 1, __ATOMIC_RELAXED);
+                    pic_step(st, RDR2_STEP_FWD_OPEN);
+                    return ((opener_open_fn_t)(uintptr_t)vt[2])(
+                        (void *)(uintptr_t)st->orig_opener_va, purl, flags, mode);
+                }
+            }
+            return NULL;
+        }
         if (st->orig_opener_va && st->font_gfx_va && st->font_gfx_size > 0) {
             char mem_url[128];
             pic_fmt_mem_url(mem_url, sizeof(mem_url), st->font_gfx_va, st->font_gfx_size);
@@ -491,6 +557,19 @@ static void *pic_opener_open_file_ex(void *opener, const char *purl, void *plog,
     if (!st) return NULL;
     pic_note_open(st, purl);
     if (pic_should_serve(st, purl)) {
+        if (st->capture_mode) {
+            pic_capture_orig_font(st, purl);
+            if (st->orig_opener_va) {
+                uint64_t *vt = *(uint64_t **)(uintptr_t)st->orig_opener_va;
+                if (vt && vt[4]) {
+                    __atomic_fetch_add(&st->fwd_open_hits, 1, __ATOMIC_RELAXED);
+                    pic_step(st, RDR2_STEP_FWD_OPEN);
+                    return ((opener_open_ex_fn_t)(uintptr_t)vt[4])(
+                        (void *)(uintptr_t)st->orig_opener_va, purl, plog, flags, mode);
+                }
+            }
+            return NULL;
+        }
         if (st->orig_opener_va && st->font_gfx_va && st->font_gfx_size > 0) {
             char mem_url[128];
             pic_fmt_mem_url(mem_url, sizeof(mem_url), st->font_gfx_va, st->font_gfx_size);
@@ -602,6 +681,7 @@ uint64_t rdr2_hook_entry_2(uint64_t rdi, uint64_t rsi, uint64_t rdx,
             st->last_gfx_url[k] = '\0';
         }
         if (st->font_gfx_va && st->font_gfx_size > 0 &&
+            !(st->capture_mode && __atomic_load_n(&st->orig_font_captured, __ATOMIC_ACQUIRE)) &&
             __atomic_load_n(&st->font_create_fail, __ATOMIC_RELAXED) < 4 &&
             purl && pic_strstr_ci(purl, "font_lib_efigs")) {
             pic_step(st, RDR2_STEP_HOOK_ENTER);
