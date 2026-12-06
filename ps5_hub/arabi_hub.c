@@ -31,6 +31,8 @@
 #include <unistd.h>
 
 #include "dashboard_html.h"
+#include "rdr2_hook_types.h"
+#include "rdr2_menu_pic_blob.h"
 
 #define HTTP_PORT 8080
 #define MAX_PATH_LEN 1024
@@ -1275,6 +1277,30 @@ typedef struct {
 static pthread_mutex_t g_synapse_wd_lock = PTHREAD_MUTEX_INITIALIZER;
 static SynapseDisabledEntry g_synapse_disabled[SYNAPSE_MAX_DISABLED];
 static int g_synapse_disabled_cnt = 0;
+
+static struct {
+    pid_t pid;
+    uint64_t arena_base;
+    uint64_t arena_size;
+} g_synapse_last_arena = {0, 0, 0};
+
+static struct {
+    int active;
+    pid_t pid;
+    uint64_t arena_rx;
+    uint64_t arena_rw;
+    uint64_t tramp_va;
+    uint64_t orig_get_text_va;
+    uint64_t call_sites[6];
+    uint8_t orig_calls[6][5];
+    uint8_t orig_tramp[12];
+} g_rdr2_hook = {0};
+
+static uint64_t json_get_u64_hex(const char *json, const char *key, uint64_t def_val) {
+    char buf[64] = "";
+    if (!json_get_str(json, key, buf, sizeof(buf)) || !buf[0]) return def_val;
+    return strtoull(buf, NULL, 0);
+}
 
 static int synapse_is_pid_alive(pid_t pid) {
     if (pid <= 1) return 0;
@@ -3902,6 +3928,11 @@ static void *bridge_thread_fn(void *arg) {
                                         int all_ok = (pid_alive && st_cur.state == 2 &&
                                                       arena_vm_ok &&
                                                       got_restored && arena_rx_ok && probe_verified);
+                                        if (all_ok) {
+                                            g_synapse_last_arena.pid = gpid;
+                                            g_synapse_last_arena.arena_base = st_cur.arena_base;
+                                            g_synapse_last_arena.arena_size = st_cur.arena_size;
+                                        }
                                         const char *arena_err = "";
                                         if (!all_ok) {
                                             if (!pid_alive) arena_err = "game process exited during GOT hook poll";
@@ -3941,6 +3972,253 @@ static void *bridge_thread_fn(void *arg) {
                                 }
                             }
                         }
+                    }
+                }
+            } else if (strcmp(cmd, "SYNAPSE_RDR2_HOOK") == 0) {
+                char req_tid[64] = "", found_tid[16] = "", ready_err[192] = "";
+                json_get_str(line, "title_id", req_tid, sizeof(req_tid));
+                uint64_t req_arena = json_get_u64_hex(line, "arena_base", 0);
+                long long req_mode_ll = json_get_ll(line, "mode", 2);
+                uint32_t req_mode = (req_mode_ll >= 0 && req_mode_ll <= 2) ? (uint32_t)req_mode_ll : 2U;
+
+                pid_t gpid = afr_find_game_pid(req_tid, found_tid, sizeof(found_tid));
+                if (gpid <= 0) {
+                    const char *err = "{\"ok\":false,\"error\":\"no running game found\"}\n";
+                    send_all(sock, err, strlen(err));
+                } else if (!synapse_is_proc_ready(gpid, ready_err, sizeof(ready_err))) {
+                    char resp[256];
+                    snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}\n",
+                             ready_err[0] ? ready_err : "game still booting, retry");
+                    send_all(sock, resp, strlen(resp));
+                } else {
+                    uint64_t arena_base = req_arena;
+                    if (arena_base == 0 && g_synapse_last_arena.pid == gpid) {
+                        arena_base = g_synapse_last_arena.arena_base;
+                    }
+                    if (!synapse_is_arena_in_vmmap(gpid, arena_base, SYNAPSE_ARENA_RX_SIZE + sizeof(Rdr2HookState))) {
+                        const char *err = "{\"ok\":false,\"error\":\"no valid arena_base; run SYNAPSE_ARENA_TEST first\"}\n";
+                        send_all(sock, err, strlen(err));
+                    } else if (RDR2_MENU_PIC_BLOB_LEN < 16 || RDR2_MENU_PIC_BLOB_LEN > SYNAPSE_ARENA_RX_SIZE) {
+                        const char *err = "{\"ok\":false,\"error\":\"invalid RDR2_MENU_PIC_BLOB size\"}\n";
+                        send_all(sock, err, strlen(err));
+                    } else {
+                        uint64_t mapbase = 0, first_vaddr = 0;
+                        int from_file = 0;
+                        Elf64_Ehdr ehdr;
+                        Elf64_Phdr phdrs[64];
+                        char err_msg[768] = "";
+                        if (synapse_find_eboot_layout(gpid, &mapbase, &ehdr, phdrs, &first_vaddr, &from_file, err_msg, sizeof(err_msg)) != 0) {
+                            char resp[1024];
+                            snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}\n", err_msg);
+                            send_all(sock, resp, strlen(resp));
+                        } else {
+                            static const uint64_t RDR2_CALL_OFFS[6] = {
+                                0x8efe66ULL, 0x8f06cbULL, 0x8f075eULL, 0x8f07eeULL, 0x5379ca3ULL, 0x537a3d7ULL
+                            };
+                            uint64_t slide = (mapbase >= 0x400000ULL) ? (mapbase - 0x400000ULL) : 0;
+                            uint64_t orig_fn_va = 0x51a19b0ULL + slide;
+
+                            /* Find .text tail slack for 12-byte trampoline */
+                            uint64_t tramp_va = 0;
+                            for (int pi = 0; pi < ehdr.e_phnum && pi < 64; pi++) {
+                                if (phdrs[pi].p_type == PT_LOAD && (phdrs[pi].p_flags & PF_X)) {
+                                    uint64_t seg_va = mapbase + (phdrs[pi].p_vaddr - first_vaddr);
+                                    uint64_t text_end = seg_va + phdrs[pi].p_memsz;
+                                    uint64_t page_end = (text_end + (SYNAPSE_PAGE_SIZE - 1ULL)) & ~(SYNAPSE_PAGE_SIZE - 1ULL);
+                                    uint64_t cand = (text_end + 15ULL) & ~15ULL;
+                                    if (cand + 12ULL <= page_end) tramp_va = cand;
+                                    break;
+                                }
+                            }
+
+                            uint8_t prol[6] = {0};
+                            const uint8_t exp_prol[6] = {0x55, 0x48, 0x89, 0xE5, 0x53, 0x50};
+                            int prol_ok = (mdbg_copyout(gpid, (intptr_t)orig_fn_va, prol, sizeof(prol)) == 0 &&
+                                           memcmp(prol, exp_prol, sizeof(prol)) == 0);
+
+                            uint64_t call_vas[6];
+                            uint8_t saved_calls[6][5];
+                            int calls_ok = (tramp_va != 0 && prol_ok);
+                            if (calls_ok) {
+                                for (int ci = 0; ci < 6; ci++) {
+                                    call_vas[ci] = RDR2_CALL_OFFS[ci] + slide;
+                                    if (mdbg_copyout(gpid, (intptr_t)call_vas[ci], saved_calls[ci], 5) != 0 ||
+                                        saved_calls[ci][0] != 0xE8) {
+                                        calls_ok = 0;
+                                        break;
+                                    }
+                                    int32_t disp = 0;
+                                    memcpy(&disp, saved_calls[ci] + 1, 4);
+                                    uint64_t target = (uint64_t)((int64_t)(call_vas[ci] + 5ULL) + (int64_t)disp);
+                                    if (target != orig_fn_va) {
+                                        calls_ok = 0;
+                                        break;
+                                    }
+                                }
+                            }
+
+                            if (!prol_ok || tramp_va == 0 || !calls_ok) {
+                                char resp[384];
+                                snprintf(resp, sizeof(resp),
+                                         "{\"ok\":false,\"error\":\"signature/trampoline check failed\",\"prol_ok\":%s,\"tramp_va\":\"0x%llx\",\"calls_ok\":%s}\n",
+                                         prol_ok ? "true" : "false", (unsigned long long)tramp_va, calls_ok ? "true" : "false");
+                                send_all(sock, resp, strlen(resp));
+                            } else {
+                                uint64_t arena_rx = arena_base;
+                                uint64_t arena_rw = arena_base + SYNAPSE_ARENA_RX_SIZE;
+
+                                Rdr2HookState *st_init = (Rdr2HookState *)calloc(1, sizeof(Rdr2HookState));
+                                uint8_t *pic_buf = (uint8_t *)malloc(RDR2_MENU_PIC_BLOB_LEN);
+                                int rw_ok = 0, rx_ok = 0, tramp_ok = 0, patched_cnt = 0;
+                                if (st_init && pic_buf) {
+                                    st_init->orig_get_text = orig_fn_va;
+                                    st_init->mode = req_mode;
+                                    if (mdbg_copyin(gpid, st_init, (intptr_t)arena_rw, sizeof(Rdr2HookState)) == 0) {
+                                        rw_ok = 1;
+                                    }
+
+                                    memcpy(pic_buf, RDR2_MENU_PIC_BLOB, RDR2_MENU_PIC_BLOB_LEN);
+                                    memcpy(pic_buf + 8, &arena_rw, sizeof(uint64_t));
+
+                                    /* Temporarily ensure arena_rx is writable, copyin, then set PROT_READ | PROT_EXEC */
+                                    if (rw_ok) {
+                                        kernel_set_vmem_protection(gpid, (intptr_t)arena_rx, (size_t)SYNAPSE_ARENA_RX_SIZE, PROT_READ | PROT_WRITE);
+                                        if (mdbg_copyin(gpid, pic_buf, (intptr_t)arena_rx, RDR2_MENU_PIC_BLOB_LEN) == 0) {
+                                            uint8_t chk[16] = {0};
+                                            if (mdbg_copyout(gpid, (intptr_t)arena_rx, chk, sizeof(chk)) == 0 &&
+                                                memcmp(chk, pic_buf, sizeof(chk)) == 0) {
+                                                if (kernel_set_vmem_protection(gpid, (intptr_t)arena_rx, (size_t)SYNAPSE_ARENA_RX_SIZE, PROT_READ | PROT_EXEC) == 0 ||
+                                                    kernel_mprotect(gpid, (intptr_t)arena_rx, (size_t)SYNAPSE_ARENA_RX_SIZE, PROT_READ | PROT_EXEC) == 0) {
+                                                    rx_ok = 1;
+                                                }
+                                            }
+                                        }
+                                    }
+
+                                    uint8_t orig_tramp[12] = {0};
+                                    if (rx_ok && mdbg_copyout(gpid, (intptr_t)tramp_va, orig_tramp, 12) == 0) {
+                                        uint8_t tramp_code[12] = {0x48, 0xB8, 0,0,0,0,0,0,0,0, 0xFF, 0xE0};
+                                        memcpy(tramp_code + 2, &arena_rx, 8);
+                                        uint8_t tramp_chk[12] = {0};
+                                        if (mdbg_copyin(gpid, tramp_code, (intptr_t)tramp_va, 12) == 0 &&
+                                            mdbg_copyout(gpid, (intptr_t)tramp_va, tramp_chk, 12) == 0 &&
+                                            memcmp(tramp_code, tramp_chk, 12) == 0) {
+                                            tramp_ok = 1;
+                                        }
+                                    }
+
+                                    if (tramp_ok) {
+                                        memset(&g_rdr2_hook, 0, sizeof(g_rdr2_hook));
+                                        g_rdr2_hook.pid = gpid;
+                                        g_rdr2_hook.arena_rx = arena_rx;
+                                        g_rdr2_hook.arena_rw = arena_rw;
+                                        g_rdr2_hook.tramp_va = tramp_va;
+                                        g_rdr2_hook.orig_get_text_va = orig_fn_va;
+                                        memcpy(g_rdr2_hook.orig_tramp, orig_tramp, 12);
+                                        for (int ci = 0; ci < 6; ci++) {
+                                            g_rdr2_hook.call_sites[ci] = call_vas[ci];
+                                            memcpy(g_rdr2_hook.orig_calls[ci], saved_calls[ci], 5);
+                                            int32_t new_rel = (int32_t)((int64_t)tramp_va - (int64_t)(call_vas[ci] + 5ULL));
+                                            int32_t rd_rel = 0;
+                                            if (mdbg_copyin(gpid, &new_rel, (intptr_t)(call_vas[ci] + 1ULL), 4) == 0 &&
+                                                mdbg_copyout(gpid, (intptr_t)(call_vas[ci] + 1ULL), &rd_rel, 4) == 0 &&
+                                                rd_rel == new_rel) {
+                                                patched_cnt++;
+                                            }
+                                        }
+                                        g_rdr2_hook.active = (patched_cnt == 6);
+                                    }
+                                }
+                                free(st_init);
+                                free(pic_buf);
+
+                                char resp[512];
+                                snprintf(resp, sizeof(resp),
+                                         "{\"ok\":%s,\"title_id\":\"%s\",\"pid\":%d,\"arena_rx\":\"0x%llx\",\"arena_rw\":\"0x%llx\","
+                                         "\"tramp_va\":\"0x%llx\",\"orig_fn\":\"0x%llx\",\"mode\":%u,\"pic_bytes\":%zu,\"patched_calls\":%d}\n",
+                                         (patched_cnt == 6) ? "true" : "false", found_tid, (int)gpid,
+                                         (unsigned long long)arena_rx, (unsigned long long)arena_rw,
+                                         (unsigned long long)tramp_va, (unsigned long long)orig_fn_va,
+                                         req_mode, RDR2_MENU_PIC_BLOB_LEN, patched_cnt);
+                                send_all(sock, resp, strlen(resp));
+                            }
+                        }
+                    }
+                }
+            } else if (strcmp(cmd, "SYNAPSE_RDR2_UNHOOK") == 0) {
+                if (!g_rdr2_hook.active || !synapse_is_pid_alive(g_rdr2_hook.pid)) {
+                    g_rdr2_hook.active = 0;
+                    const char *err = "{\"ok\":false,\"error\":\"no active RDR2 hook\"}\n";
+                    send_all(sock, err, strlen(err));
+                } else {
+                    int restored_cnt = 0;
+                    for (int ci = 0; ci < 6; ci++) {
+                        uint8_t rd[5] = {0};
+                        if (mdbg_copyin(g_rdr2_hook.pid, g_rdr2_hook.orig_calls[ci], (intptr_t)g_rdr2_hook.call_sites[ci], 5) == 0 &&
+                            mdbg_copyout(g_rdr2_hook.pid, (intptr_t)g_rdr2_hook.call_sites[ci], rd, 5) == 0 &&
+                            memcmp(rd, g_rdr2_hook.orig_calls[ci], 5) == 0) {
+                            restored_cnt++;
+                        }
+                    }
+                    uint8_t tr_rd[12] = {0};
+                    int tramp_restored = (mdbg_copyin(g_rdr2_hook.pid, g_rdr2_hook.orig_tramp, (intptr_t)g_rdr2_hook.tramp_va, 12) == 0 &&
+                                          mdbg_copyout(g_rdr2_hook.pid, (intptr_t)g_rdr2_hook.tramp_va, tr_rd, 12) == 0 &&
+                                          memcmp(tr_rd, g_rdr2_hook.orig_tramp, 12) == 0);
+                    if (restored_cnt == 6) g_rdr2_hook.active = 0;
+                    char resp[256];
+                    snprintf(resp, sizeof(resp),
+                             "{\"ok\":%s,\"restored_calls\":%d,\"tramp_restored\":%s}\n",
+                             (restored_cnt == 6 && tramp_restored) ? "true" : "false",
+                             restored_cnt, tramp_restored ? "true" : "false");
+                    send_all(sock, resp, strlen(resp));
+                }
+            } else if (strcmp(cmd, "SYNAPSE_RDR2_LOG") == 0) {
+                uint64_t arena_rw = g_rdr2_hook.arena_rw;
+                pid_t gpid = g_rdr2_hook.pid;
+                uint64_t req_arena = json_get_u64_hex(line, "arena_base", 0);
+                if (req_arena != 0) arena_rw = req_arena + SYNAPSE_ARENA_RX_SIZE;
+                if (gpid <= 0) {
+                    char ftid[16] = "";
+                    gpid = afr_find_game_pid("", ftid, sizeof(ftid));
+                }
+                if (gpid <= 0 || !synapse_is_pid_alive(gpid) || arena_rw == 0) {
+                    const char *err = "{\"ok\":false,\"error\":\"no active RDR2 hook state\"}\n";
+                    send_all(sock, err, strlen(err));
+                } else {
+                    long long new_mode_ll = json_get_ll(line, "mode", -1);
+                    if (new_mode_ll >= 0 && new_mode_ll <= 2) {
+                        uint32_t nm = (uint32_t)new_mode_ll;
+                        mdbg_copyin(gpid, &nm, (intptr_t)(arena_rw + __builtin_offsetof(Rdr2HookState, mode)), sizeof(nm));
+                    }
+                    Rdr2HookState *st_rd = (Rdr2HookState *)malloc(sizeof(Rdr2HookState));
+                    if (!st_rd || mdbg_copyout(gpid, (intptr_t)arena_rw, st_rd, sizeof(Rdr2HookState)) != 0) {
+                        free(st_rd);
+                        const char *err = "{\"ok\":false,\"error\":\"mdbg_copyout Rdr2HookState failed\"}\n";
+                        send_all(sock, err, strlen(err));
+                    } else {
+                        uint32_t cnt = st_rd->log_count;
+                        if (cnt > RDR2_LOG_CAP) cnt = RDR2_LOG_CAP;
+                        StrBuf sb = {0};
+                        char hdr[256];
+                        snprintf(hdr, sizeof(hdr),
+                                 "{\"ok\":true,\"mode\":%u,\"call_count\":%llu,\"hit_count\":%u,\"log_count\":%u,\"entries\":[",
+                                 st_rd->mode, (unsigned long long)st_rd->call_count, st_rd->hit_count, cnt);
+                        sb_append(&sb, hdr);
+                        for (uint32_t i = 0; i < cnt; i++) {
+                            st_rd->logs[i].orig[RDR2_LOG_STR_MAX - 1] = '\0';
+                            char ebuf[96];
+                            snprintf(ebuf, sizeof(ebuf), "%s{\"hash\":\"0x%08x\",\"seen\":%u,\"orig\":\"",
+                                     (i > 0) ? "," : "", st_rd->logs[i].hash, st_rd->logs[i].seen_count);
+                            sb_append(&sb, ebuf);
+                            sb_append_json_escaped(&sb, st_rd->logs[i].orig);
+                            sb_append(&sb, "\"}");
+                        }
+                        sb_append(&sb, "]}\n");
+                        if (sb.data) {
+                            send_all(sock, sb.data, sb.len);
+                            free(sb.data);
+                        }
+                        free(st_rd);
                     }
                 }
             }
