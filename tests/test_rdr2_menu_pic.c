@@ -33,6 +33,12 @@ static int has_pfb_utf8(const char *s) {
     return 0;
 }
 
+static const char *mock_orig_ctext_get(uint64_t rdi, uint64_t rsi, uint64_t rdx,
+                                        uint64_t rcx, uint64_t r8, uint64_t r9) {
+    (void)rdi; (void)rsi; (void)rdx; (void)rcx; (void)r8; (void)r9;
+    return "Back";
+}
+
 int main(void) {
     Rdr2HookState st;
     memset(&st, 0, sizeof(st));
@@ -82,11 +88,43 @@ int main(void) {
     assert(strcmp(g_last_str, "[AR] Controls") == 0);
     assert(st.log_count == prev_logs);
 
-    /* 5. Test mode=1 (Arabic shaped + RTL + updated len) */
+    /* 5. Test mode=1 (Arabic shaped + Visual RTL byte-by-byte + updated len) */
     st.mode = 1;
-    assert(rdr2_hook_entry_0(0x11, (uint64_t)(uintptr_t)"Vibration", (uint64_t)-1, 0, 0, 0) == 1);
+    assert(rdr2_hook_entry_0(0x11, (uint64_t)(uintptr_t)"Settings", (uint64_t)-1, 0, 0, 0) == 1);
     assert(has_pfb_utf8(g_last_str));
     assert(g_last_len == strlen(g_last_str));
+    /* "الإعدادات" in Visual RTL starts with isolated Teh (U+FE95: EF BA 95) and ends with isolated Alef (U+FE8D: EF BA 8D) */
+    assert((uint8_t)g_last_str[0] == 0xEF && (uint8_t)g_last_str[1] == 0xBA && (uint8_t)g_last_str[2] == 0x95);
+    assert((uint8_t)g_last_str[g_last_len - 3] == 0xEF && (uint8_t)g_last_str[g_last_len - 2] == 0xBA && (uint8_t)g_last_str[g_last_len - 1] == 0x8D);
+
+    /* 5b. Test CText::Get footer hook (rdr2_hook_entry_1) */
+    st.orig_get_text_1 = (uint64_t)(uintptr_t)mock_orig_ctext_get;
+    const char *footer_res = (const char *)(uintptr_t)rdr2_hook_entry_1(0x1234, 0, 0, 0, 0, 0);
+    assert(footer_res != NULL && has_pfb_utf8(footer_res));
+
+    /* 5c. Test GFile vtable simulation (GFX header + Tell + Seek + Read + Release) */
+    static const uint8_t fake_gfx[16] = {'G', 'F', 'X', 8, 16, 0, 0, 0, 1, 2, 3, 4, 5, 6, 7, 8};
+    st.font_gfx_va = (uint64_t)(uintptr_t)fake_gfx;
+    st.font_gfx_size = sizeof(fake_gfx);
+    memcpy(st.mem_gfile.path, "font_lib_efigs.gfx", 19);
+    pic_init_gfile_vtables(&st);
+    typedef void *(*open_fn_t)(void *, const char *, int32_t, int32_t);
+    typedef int32_t (*read_fn_t)(void *, uint8_t *, int32_t);
+    typedef int64_t (*tell_fn_t)(void *);
+    typedef int64_t (*seek_fn_t)(void *, int64_t, int32_t);
+    typedef int64_t (*rel_fn_t)(void *);
+    Rdr2MemGFile *gf = (Rdr2MemGFile *)((open_fn_t)(uintptr_t)st.opener_vtable[3])(&st.fake_opener, "font_lib_efigs.gfx", 0, 0);
+    assert(gf == &st.mem_gfile);
+    assert(((tell_fn_t)(uintptr_t)st.gfile_vtable[5])(gf) == 0);
+    assert(((tell_fn_t)(uintptr_t)st.gfile_vtable[7])(gf) == 16);
+    uint8_t hdr_rd[4] = {0};
+    assert(((read_fn_t)(uintptr_t)st.gfile_vtable[11])(gf, hdr_rd, 4) == 4);
+    assert(hdr_rd[0] == 'G' && hdr_rd[1] == 'F' && hdr_rd[2] == 'X' && hdr_rd[3] == 8);
+    assert(((tell_fn_t)(uintptr_t)st.gfile_vtable[5])(gf) == 4);
+    assert(((seek_fn_t)(uintptr_t)st.gfile_vtable[15])(gf, 8, 0) == 8);
+    assert(((read_fn_t)(uintptr_t)st.gfile_vtable[11])(gf, hdr_rd, 4) == 4);
+    assert(hdr_rd[0] == 1 && hdr_rd[1] == 2 && hdr_rd[2] == 3 && hdr_rd[3] == 4);
+    assert(((rel_fn_t)(uintptr_t)st.gfile_vtable[1])(gf) == 0);
 
     /* NULL / len==0 safety */
     assert(rdr2_hook_entry_0(0, 0, 0, 0, 0, 0) == 1);

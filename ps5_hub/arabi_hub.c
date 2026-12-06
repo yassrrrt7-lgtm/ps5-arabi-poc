@@ -33,6 +33,7 @@
 #include "dashboard_html.h"
 #include "rdr2_hook_types.h"
 #include "rdr2_menu_pic_blob.h"
+#include "font_lib_efigs_ar_gfx.h"
 
 #define HTTP_PORT 8080
 #define MAX_PATH_LEN 1024
@@ -4182,14 +4183,14 @@ static void *bridge_thread_fn(void *arg) {
                             send_all(sock, resp, strlen(resp));
                         } else {
                             uint64_t slide = (mapbase >= 0x400000ULL) ? (mapbase - 0x400000ULL) : 0;
-                            static const int RDR2_FN_CNT = 1;
-                            static const uint64_t RDR2_FN_OFFS[1] = {0x561cf90ULL};
-                            static const uint64_t RDR2_ENTRY_OFFS[1] = {0x00ULL};
+                            static const int RDR2_FN_CNT = 3;
+                            static const uint64_t RDR2_FN_OFFS[3] = {0x561cf90ULL, 0x21b6b70ULL, 0x54d7bb0ULL};
+                            static const uint64_t RDR2_ENTRY_OFFS[3] = {0x00ULL, 0x10ULL, 0x18ULL};
                             uint64_t fn_vas[3] = {
-                                RDR2_FN_OFFS[0] + slide, 0ULL, 0ULL
+                                RDR2_FN_OFFS[0] + slide, RDR2_FN_OFFS[1] + slide, RDR2_FN_OFFS[2] + slide
                             };
 
-                            /* Find .text tail slack for 1 x 12-byte relay (16 bytes total, 16-byte aligned) */
+                            /* Find .text tail slack for 3 x 12-byte relays (48 bytes total, 16-byte aligned) */
                             uint64_t tramp_base = 0;
                             for (int pi = 0; pi < ehdr.e_phnum && pi < 64; pi++) {
                                 if (phdrs[pi].p_type == PT_LOAD && (phdrs[pi].p_flags & PF_X)) {
@@ -4197,12 +4198,16 @@ static void *bridge_thread_fn(void *arg) {
                                     uint64_t text_end = seg_va + phdrs[pi].p_memsz;
                                     uint64_t page_end = (text_end + (SYNAPSE_PAGE_SIZE - 1ULL)) & ~(SYNAPSE_PAGE_SIZE - 1ULL);
                                     uint64_t cand = (text_end + 15ULL) & ~15ULL;
-                                    if (cand + 16ULL <= page_end) tramp_base = cand;
+                                    if (cand + 48ULL <= page_end) tramp_base = cand;
                                     break;
                                 }
                             }
 
-                            const uint8_t exp_prol[6] = {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57};
+                            static const uint8_t exp_prols[3][6] = {
+                                {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57}, /* 0x561cf90 GFxStyledText::SetText */
+                                {0x55, 0x48, 0x89, 0xE5, 0x53, 0x50}, /* 0x21b6b70 CText::Get */
+                                {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57}  /* 0x54d7bb0 CreateMovie_LoadState */
+                            };
                             uint8_t prols[3][6];
                             int prol_ok = 1;
                             for (int fi = 0; fi < RDR2_FN_CNT; fi++) {
@@ -4213,13 +4218,13 @@ static void *bridge_thread_fn(void *arg) {
                                 }
                                 /* If already E9-detoured from an earlier hub instance, restore original prologue first */
                                 if (prols[fi][0] == 0xE9 && prols[fi][5] == 0x90) {
-                                    if (mdbg_copyin(gpid, exp_prol, (intptr_t)fn_vas[fi], 6) != 0 ||
+                                    if (mdbg_copyin(gpid, exp_prols[fi], (intptr_t)fn_vas[fi], 6) != 0 ||
                                         mdbg_copyout(gpid, (intptr_t)fn_vas[fi], prols[fi], 6) != 0) {
                                         prol_ok = 0;
                                         break;
                                     }
                                 }
-                                if (memcmp(prols[fi], exp_prol, 6) != 0) {
+                                if (memcmp(prols[fi], exp_prols[fi], 6) != 0) {
                                     prol_ok = 0;
                                     break;
                                 }
@@ -4251,11 +4256,17 @@ static void *bridge_thread_fn(void *arg) {
                                 int rw_ok = 0, rx_ok = 0, tramp_ok = 0, patched_cnt = 0;
                                 int arena_prot = 0, rw_prot = 0;
                                 if (st_init && pic_buf) {
+                                    uint64_t font_buf_va = (arena_rw + sizeof(Rdr2HookState) + 15ULL) & ~15ULL;
                                     st_init->orig_get_text = arena_tramps[0];
-                                    st_init->orig_get_text_1 = 0;
-                                    st_init->orig_get_text_2 = 0;
+                                    st_init->orig_get_text_1 = arena_tramps[1];
+                                    st_init->orig_get_text_2 = arena_tramps[2];
                                     st_init->mode = req_mode;
-                                    if (mdbg_copyin(gpid, st_init, (intptr_t)arena_rw, sizeof(Rdr2HookState)) == 0) {
+                                    st_init->font_hits = 0;
+                                    st_init->font_gfx_size = (uint32_t)FONT_LIB_EFIGS_AR_GFX_LEN;
+                                    st_init->font_gfx_va = font_buf_va;
+                                    memcpy(st_init->mem_gfile.path, "font_lib_efigs.gfx", 19);
+                                    if (mdbg_copyin(gpid, st_init, (intptr_t)arena_rw, sizeof(Rdr2HookState)) == 0 &&
+                                        mdbg_copyin(gpid, FONT_LIB_EFIGS_AR_GFX, (intptr_t)font_buf_va, FONT_LIB_EFIGS_AR_GFX_LEN) == 0) {
                                         rw_ok = 1;
                                     }
 
@@ -4432,8 +4443,8 @@ static void *bridge_thread_fn(void *arg) {
                         StrBuf sb = {0};
                         char hdr[256];
                         snprintf(hdr, sizeof(hdr),
-                                 "{\"ok\":true,\"mode\":%u,\"call_count\":%llu,\"hit_count\":%u,\"log_count\":%u,\"entries\":[",
-                                 st_rd->mode, (unsigned long long)st_rd->call_count, st_rd->hit_count, cnt);
+                                 "{\"ok\":true,\"mode\":%u,\"call_count\":%llu,\"hit_count\":%u,\"font_hits\":%u,\"log_count\":%u,\"entries\":[",
+                                 st_rd->mode, (unsigned long long)st_rd->call_count, st_rd->hit_count, st_rd->font_hits, cnt);
                         sb_append(&sb, hdr);
                         for (uint32_t i = 0; i < cnt; i++) {
                             st_rd->logs[i].orig[RDR2_LOG_STR_MAX - 1] = '\0';

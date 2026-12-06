@@ -1,19 +1,11 @@
 /*
- * ARABI-SYNAPSE v3.7 — RDR2 (CUSA08519) Freestanding PIC GFxStyledText::SetText Hook
+ * ARABI-SYNAPSE v4.0 — RDR2 (CUSA08519) Freestanding PIC Triple Hook
  * Zero libc / zero malloc / zero GOT-PLT dependencies.
  *
- * Target function (17-byte safe prologue, first 6 bytes: 55 48 89 E5 41 57):
- *   +0x00: 0x561cf90 — GFxStyledText::SetText(this, const char* putf8Str, size_t len, ...)
- *   st->orig_get_text points to 18-byte Trampoline inside arena_rx.
- *
- * Flat PIC binary layout (when compiled with -DRDR2_PIC_FLAT):
- *   +0x00: jmp rdr2_hook_entry_0 (5 bytes) + 3 bytes NOP
- *   +0x08: uint64_t state_va     (patched by arabi_hub.c to arena_rw before copyin)
- *   +0x10: jmp rdr2_hook_entry_1 (5 bytes) + 3 bytes NOP (unused)
- *   +0x18: jmp rdr2_hook_entry_2 (5 bytes) + 3 bytes NOP (unused)
- *
- * Host test mode (default / -DRDR2_HOST_TEST):
- *   Uses rdr2_set_state(Rdr2HookState *st).
+ * Target functions:
+ *   +0x00: 0x561cf90 — GFxStyledText::SetText(this, putf8Str, len, ...)   [prol: 55 48 89 E5 41 57]
+ *   +0x10: 0x21b6b70 — CText::Get(uint32_t hash in rdi) for footer buttons [prol: 55 48 89 E5 53 50]
+ *   +0x18: 0x54d7bb0 — GFxLoaderImpl::CreateMovie_LoadState (font_lib)     [prol: 55 48 89 E5 41 57]
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -21,8 +13,8 @@
 #include "rdr2_hook_types.h"
 
 typedef struct {
-    char en[24];
-    char ar_utf8[40];
+    char en[64];
+    char ar_utf8[96];
 } Rdr2MenuStrEntry;
 
 static const Rdr2MenuStrEntry RDR2_MENU_STR_TABLE[] = {
@@ -42,13 +34,14 @@ static const Rdr2MenuStrEntry RDR2_MENU_STR_TABLE[] = {
     {"Help",               "\xD9\x85\xD8\xB3\xD8\xA7\xD8\xB9\xD8\xAF\xD8\xA9"}, /* مساعدة */
     {"Quit",               "\xD8\xAE\xD8\xB1\xD9\x88\xD8\xAC"}, /* خروج */
     {"Exit Game",          "\xD8\xA5\xD9\x86\xD9\x87\xD8\xA7\xD8\xA1 \xD8\xA7\xD9\x84\xD9\x84\xD8\xB9\xD8\xA8\xD8\xA9"}, /* إنهاء اللعبة */
+    {"Exit",               "\xD8\xAE\xD8\xB1\xD9\x88\xD8\xAC"}, /* خروج */
     {"Graphics",           "\xD8\xA7\xD9\x84\xD8\xB1\xD8\xB3\xD9\x88\xD9\x85\xD8\xA7\xD8\xAA"}, /* الرسومات */
     {"Subtitles",          "\xD8\xA7\xD9\x84\xD8\xAA\xD8\xB1\xD8\xAC\xD9\x85\xD8\xA9"}, /* الترجمة */
     {"Brightness",         "\xD8\xA7\xD9\x84\xD8\xB3\xD8\xB7\xD9\x88\xD8\xB9"}, /* السطوع */
     {"New Game",           "\xD9\x84\xD8\xB9\xD8\xA8\xD8\xA9 \xD8\xAC\xD8\xAF\xD9\x8A\xD8\xAF\xD8\xA9"}, /* لعبة جديدة */
     {"Load Game",          "\xD8\xAA\xD8\xAD\xD9\x85\xD9\x8A\xD9\x84 \xD9\x84\xD8\xB9\xD8\xA8\xD8\xA9"}, /* تحميل لعبة */
     {"Play",               "\xD9\x84\xD8\xB9\xD8\xA8"}, /* لعب */
-    {"Social Club",        "\xD8\xA7\xD9\x84\xD9\x86\xD8\xA7\xD8\xAF\xD9\x8A \xD8\xA7\xD9\x84\xD8\xA7\xD8\xAC\xD8\xAA\xD9\x85\xD8\xA7\xD8\xB9\xD9\x8A"}, /* النادي الاجتماعي */
+    {"Social Club",        "\xD8\xB3\xD9\x88\xD8\xB4\xD9\x8A\xD8\xA7\xD9\x84 \xD9\x83\xD9\x84\xD9\x88\xD8\xA8"}, /* سوشيال كلوب */
     {"Accessibility",      "\xD8\xA5\xD9\x85\xD9\x83\xD8\xA7\xD9\x86\xD9\x8A\xD8\xA9 \xD8\xA7\xD9\x84\xD9\x88\xD8\xB5\xD9\x88\xD9\x84"}, /* إمكانية الوصول */
     {"Saving and Loading", "\xD8\xA7\xD9\x84\xD8\xAD\xD9\x81\xD8\xB8 \xD9\x88\xD8\xA7\xD9\x84\xD8\xAA\xD8\xAD\xD9\x85\xD9\x8A\xD9\x84"}, /* الحفظ والتحميل */
     {"Continue",           "\xD9\x85\xD8\xAA\xD8\xA7\xD8\xA8\xD8\xB9\xD8\xA9"}, /* متابعة */
@@ -58,7 +51,7 @@ static const Rdr2MenuStrEntry RDR2_MENU_STR_TABLE[] = {
     {"Cancel",             "\xD8\xA5\xD9\x84\xD8\xBA\xD8\xA7\xD8\xA1"}, /* إلغاء */
     {"Yes",                "\xD9\x86\xD8\xB9\xD9\x85"}, /* نعم */
     {"No",                 "\xD9\x84\xD8\xA7"}, /* لا */
-    {"Select",             "\xD8\xAA\xD8\xAD\xD8\xAF\xD9\x8A\xD8\xAF"}, /* تحديد */
+    {"Select",             "\xD8\xA7\xD8\xAE\xD8\xAA\xD9\x8A\xD8\xA7\xD8\xB1"}, /* اختيار */
     {"Restore Default",    "\xD8\xA7\xD8\xB3\xD8\xAA\xD8\xB9\xD8\xA7\xD8\xAF\xD8\xA9 \xD8\xA7\xD9\x84\xD8\xA7\xD9\x81\xD8\xAA\xD8\xB1\xD8\xA7\xD8\xB6\xD9\x8A"}, /* استعادة الافتراضي */
     {"Restore All",        "\xD8\xA7\xD8\xB3\xD8\xAA\xD8\xB9\xD8\xA7\xD8\xAF\xD8\xA9 \xD8\xA7\xD9\x84\xD9\x83\xD9\x84"}, /* استعادة الكل */
     {"Profile Settings",   "\xD8\xA5\xD8\xB9\xD8\xAF\xD8\xA7\xD8\xAF\xD8\xA7\xD8\xAA \xD8\xA7\xD9\x84\xD9\x85\xD9\x84\xD9\x81"}, /* إعدادات الملف */
@@ -71,14 +64,41 @@ static const Rdr2MenuStrEntry RDR2_MENU_STR_TABLE[] = {
     {"Pause Menu",         "\xD9\x82\xD8\xA7\xD8\xA6\xD9\x85\xD8\xA9 \xD8\xA7\xD9\x84\xD8\xA5\xD9\x8A\xD9\x82\xD8\xA7\xD9\x81"}, /* قائمة الإيقاف */
     {"Keyboard & Mouse",   "\xD9\x84\xD9\x88\xD8\xAD\xD8\xA9 \xD8\xA7\xD9\x84\xD9\x85\xD9\x81\xD8\xA7\xD8\xAA\xD9\x8A\xD8\xAD \xD9\x88\xD8\xA7\xD9\x84\xD9\x81\xD8\xA3\xD8\xB1\xD8\xA9"}, /* لوحة المفاتيح والفأرة */
     {"Gamepad",            "\xD9\x8A\xD8\xAF \xD8\xA7\xD9\x84\xD8\xAA\xD8\xAD\xD9\x83\xD9\x85"}, /* يد التحكم */
-    {"First Person",       "\xD9\x85\xD9\x86\xD8\xB8\xD9\x88\xD8\xB1 \xD8\xA7\xD9\x84\xD8\xB4\xD8\xAE\xD8\xB5 \xD8\xA7\xD9\x84\xD8\xA3\xD9\x88\xD9\x84"}, /* منظور الشخص الأول */
-    {"Third Person",       "\xD9\x85\xD9\x86\xD8\xB8\xD9\x88\xD8\xB1 \xD8\xA7\xD9\x84\xD8\xB4\xD8\xAE\xD8\xB5 \xD8\xA7\xD9\x84\xD8\xAB\xD8\xA7\xD9\x84\xD8\xAB"}, /* منظور الشخص الثالث */
+    {"First Person",       "\xD8\xA7\xD9\x84\xD8\xB4\xD8\xAE\xD8\xB5 \xD8\xA7\xD9\x84\xD8\xA3\xD9\x88\xD9\x84"}, /* الشخص الأول */
+    {"Third Person",       "\xD8\xA7\xD9\x84\xD8\xB4\xD8\xAE\xD8\xB5 \xD8\xA7\xD9\x84\xD8\xAB\xD8\xA7\xD9\x84\xD8\xAB"}, /* الشخص الثالث */
     {"HUD",                "\xD9\x88\xD8\xA7\xD8\xAC\xD9\x87\xD8\xA9 \xD8\xA7\xD9\x84\xD9\x84\xD8\xB9\xD8\xA8"}, /* واجهة اللعب */
     {"Radar",              "\xD8\xA7\xD9\x84\xD8\xB1\xD8\xA7\xD8\xAF\xD8\xA7\xD8\xB1"}, /* الرادار */
     {"Notifications",      "\xD8\xA7\xD9\x84\xD8\xA5\xD8\xB4\xD8\xB9\xD8\xA7\xD8\xB1\xD8\xA7\xD8\xAA"}, /* الإشعارات */
-    {"Invert Look",        "\xD8\xB9\xD9\x83\xD8\xB3 \xD8\xA7\xD9\x84\xD9\x86\xD8\xB8\xD8\xB1"}, /* عكس النظر */
+    {"Invert Look",        "\xD8\xB9\xD9\x83\xD8\xB3 \xD8\xA7\xD9\x84\xD9\x83\xD8\xA7\xD9\x85\xD9\x8A\xD8\xB1\xD8\xA7"}, /* عكس الكاميرا */
     {"Vibration",          "\xD8\xA7\xD9\x84\xD8\xA7\xD9\x87\xD8\xAA\xD8\xB2\xD8\xA7\xD8\xB2"}, /* الاهتزاز */
-    {"Targeting",          "\xD8\xA7\xD9\x84\xD8\xAA\xD8\xB5\xD9\x88\xD9\x8A\xD8\xA8"} /* التصويب */
+    {"Targeting",          "\xD8\xA7\xD9\x84\xD8\xAA\xD8\xB5\xD9\x88\xD9\x8A\xD8\xA8"}, /* التصويب */
+    {"On",                 "\xD8\xAA\xD8\xB4\xD8\xBA\xD9\x8A\xD9\x84"}, /* تشغيل */
+    {"Off",                "\xD8\xA5\xD9\x8A\xD9\x82\xD8\xA7\xD9\x81"}, /* إيقاف */
+    {"Normal",             "\xD8\xB9\xD8\xA7\xD8\xAF\xD9\x8A"}, /* عادي */
+    {"Standard",           "\xD9\x82\xD9\x8A\xD8\xA7\xD8\xB3\xD9\x8A"}, /* قياسي */
+    {"Look Sensitivity",   "\xD8\xAD\xD8\xB3\xD8\xA7\xD8\xB3\xD9\x8A\xD8\xA9 \xD8\xA7\xD9\x84\xD9\x86\xD8\xB8\xD8\xB1"}, /* حساسية النظر */
+    {"Aim Sensitivity",    "\xD8\xAD\xD8\xB3\xD8\xA7\xD8\xB3\xD9\x8A\xD8\xA9 \xD8\xA7\xD9\x84\xD8\xAA\xD8\xB5\xD9\x88\xD9\x8A\xD8\xA8"}, /* حساسية التصويب */
+    {"Aim/Look Acceleration", "\xD8\xAA\xD8\xB3\xD8\xA7\xD8\xB1\xD8\xB9 \xD8\xA7\xD9\x84\xD8\xAA\xD8\xB5\xD9\x88\xD9\x8A\xD8\xA8 \xD9\x88\xD8\xA7\xD9\x84\xD9\x86\xD8\xB8\xD8\xB1"}, /* تسارع التصويب والنظر */
+    {"Aim/Look Dead Zone", "\xD9\x86\xD8\xB7\xD8\xA7\xD9\x82 \xD8\xA7\xD9\x84\xD8\xB9\xD8\xB5\xD8\xA7 \xD8\xA7\xD9\x84\xD9\x85\xD9\x8A\xD8\xAA"}, /* نطاق العصا الميت */
+    {"Lock-On Mode (On-Foot)", "\xD9\x88\xD8\xB6\xD8\xB9 \xD8\xA7\xD9\x84\xD8\xAA\xD8\xAB\xD8\xA8\xD9\x8A\xD8\xAA (\xD8\xB3\xD9\x8A\xD8\xB1\xD8\xA7\xD9\x8B)"}, /* وضع التثبيت (سيراً) */
+    {"Aim Assist Strength (On-Foot)", "\xD9\x82\xD9\x88\xD8\xA9 \xD9\x85\xD8\xB3\xD8\xA7\xD8\xB9\xD8\xAF \xD8\xA7\xD9\x84\xD8\xAA\xD8\xB5\xD9\x88\xD9\x8A\xD8\xA8 (\xD8\xB3\xD9\x8A\xD8\xB1\xD8\xA7\xD9\x8B)"}, /* قوة مساعد التصويب (سيراً) */
+    {"Lock-On Mode (Mount/Vehicle)", "\xD9\x88\xD8\xB6\xD8\xB9 \xD8\xA7\xD9\x84\xD8\xAA\xD8\xAB\xD8\xA8\xD9\x8A\xD8\xAA (\xD8\xA7\xD9\x84\xD9\x85\xD8\xB7\xD9\x8A\xD8\xA9)"}, /* وضع التثبيت (المطية) */
+    {"Aim Assist Strength (Mount/Vehicle)", "\xD9\x82\xD9\x88\xD8\xA9 \xD9\x85\xD8\xB3\xD8\xA7\xD8\xB9\xD8\xAF \xD8\xA7\xD9\x84\xD8\xAA\xD8\xB5\xD9\x88\xD9\x8A\xD8\xA8 (\xD8\xA7\xD9\x84\xD9\x85\xD8\xB7\xD9\x8A\xD8\xA9)"}, /* قوة مساعد التصويب (المطية) */
+    {"Third Person Controls", "\xD8\xAA\xD8\xAD\xD9\x83\xD9\x85 \xD8\xA7\xD9\x84\xD8\xB4\xD8\xAE\xD8\xB5 \xD8\xA7\xD9\x84\xD8\xAB\xD8\xA7\xD9\x84\xD8\xAB"}, /* تحكم الشخص الثالث */
+    {"First Person Controls", "\xD8\xAA\xD8\xAD\xD9\x83\xD9\x85 \xD8\xA7\xD9\x84\xD8\xB4\xD8\xAE\xD8\xB5 \xD8\xA7\xD9\x84\xD8\xA3\xD9\x88\xD9\x84"}, /* تحكم الشخص الأول */
+    {"Horse Control (Third Person)", "\xD8\xAA\xD8\xAD\xD9\x83\xD9\x85 \xD8\xA7\xD9\x84\xD8\xAD\xD8\xB5\xD8\xA7\xD9\x86"}, /* تحكم الحصان */
+    {"Camera Relative",    "\xD8\xAD\xD8\xB3\xD8\xA8 \xD8\xA7\xD9\x84\xD9\x83\xD8\xA7\xD9\x85\xD9\x8A\xD8\xB1\xD8\xA7"}, /* حسب الكاميرا */
+    {"Running Mode (On-Foot Only)", "\xD9\x88\xD8\xB6\xD8\xB9 \xD8\xA7\xD9\x84\xD8\xB1\xD9\x83\xD8\xB6"}, /* وضع الركض */
+    {"Hold to Run",        "\xD8\xA7\xD9\x84\xD8\xB6\xD8\xBA\xD8\xB7 \xD8\xA7\xD9\x84\xD9\x85\xD8\xB3\xD8\xAA\xD9\x85\xD8\xB1 \xD9\x84\xD9\x84\xD8\xB1\xD9\x83\xD8\xB6"}, /* الضغط المستمر للركض */
+    {"Tap Assist",         "\xD9\x85\xD8\xB3\xD8\xA7\xD8\xB9\xD8\xAF \xD8\xA7\xD9\x84\xD9\x86\xD9\x82\xD8\xB1"}, /* مساعد النقر */
+    {"Tap to Hold Delay",  "\xD8\xAA\xD8\xA3\xD8\xAE\xD9\x8A\xD8\xB1 \xD8\xA7\xD9\x84\xD9\x86\xD9\x82\xD8\xB1"}, /* تأخير النقر */
+    {"Loading",            "\xD8\xAC\xD8\xA7\xD8\xB1\xD9\x8A \xD8\xA7\xD9\x84\xD8\xAA\xD8\xAD\xD9\x85\xD9\x8A\xD9\x84"}, /* جاري التحميل */
+    {"Alert",              "\xD8\xAA\xD9\x86\xD8\xA8\xD9\x8A\xD9\x87"}, /* تنبيه */
+    {"FEED",               "\xD8\xA7\xD9\x84\xD8\xA3\xD8\xAE\xD8\xA8\xD8\xA7\xD8\xB1"}, /* الأخبار */
+    {"PHOTOS",             "\xD8\xA7\xD9\x84\xD8\xB5\xD9\x88\xD8\xB1"}, /* الصور */
+    {"Arthur",             "\xD8\xA2\xD8\xB1\xD8\xAB\xD8\xB1"}, /* آرثر */
+    {"Horse",              "\xD8\xA7\xD9\x84\xD8\xAD\xD8\xB5\xD8\xA7\xD9\x86"}, /* الحصان */
+    {"Invert the Y-axis of the main camera and aiming control", "\xD8\xB9\xD9\x83\xD8\xB3 \xD8\xA7\xD9\x84\xD9\x85\xD8\xAD\xD9\x88\xD8\xB1 \xD8\xA7\xD9\x84\xD8\xB1\xD8\xA3\xD8\xB3\xD9\x8A \xD9\x84\xD9\x84\xD9\x83\xD8\xA7\xD9\x85\xD9\x8A\xD8\xB1\xD8\xA7 \xD9\x88\xD8\xA7\xD9\x84\xD8\xAA\xD8\xB5\xD9\x88\xD9\x8A\xD8\xA8"} /* عكس المحور الرأسي للكاميرا والتصويب */
 };
 
 static size_t pic_strlen(const char *s) {
@@ -263,17 +283,143 @@ uint64_t rdr2_hook_entry_0(uint64_t rdi, uint64_t rsi, uint64_t rdx,
     return ((rdr2_gfx_fn_t)(uintptr_t)st->orig_get_text)(rdi, rsi, rdx, rcx, r8, r9);
 }
 
+static int pic_strstr_ci(const char *hay, const char *needle) {
+    if (!hay || !needle) return 0;
+    for (size_t i = 0; hay[i]; i++) {
+        size_t j = 0;
+        while (needle[j] && hay[i + j] && pic_tolower(hay[i + j]) == pic_tolower(needle[j])) {
+            j++;
+        }
+        if (needle[j] == '\0') return 1;
+    }
+    return 0;
+}
+
+/* ===== Minimal GFile + GFxFileOpener implementation in PIC ===== */
+static int64_t pic_gfile_ret0(void *self) { (void)self; return 0; }
+static int64_t pic_gfile_ret1(void *self) { (void)self; return 1; }
+static const char *pic_gfile_get_path(Rdr2MemGFile *f) { return f ? f->path : ""; }
+static int64_t pic_gfile_tell(Rdr2MemGFile *f) { return f ? (int64_t)f->pos : 0; }
+static int64_t pic_gfile_len(Rdr2MemGFile *f) { return f ? (int64_t)f->size : 0; }
+
+static int32_t pic_gfile_read(Rdr2MemGFile *f, uint8_t *dst, int32_t num_bytes) {
+    if (!f || !dst || num_bytes <= 0 || !f->data) return 0;
+    if (f->pos >= f->size) return 0;
+    uint64_t avail = f->size - f->pos;
+    uint64_t n = ((uint64_t)num_bytes < avail) ? (uint64_t)num_bytes : avail;
+    const uint8_t *src = (const uint8_t *)(uintptr_t)f->data + f->pos;
+    for (uint64_t i = 0; i < n; i++) dst[i] = src[i];
+    f->pos += n;
+    return (int32_t)n;
+}
+
+static int32_t pic_gfile_skip(Rdr2MemGFile *f, int32_t num_bytes) {
+    if (!f || num_bytes <= 0) return 0;
+    if (f->pos >= f->size) return 0;
+    uint64_t avail = f->size - f->pos;
+    uint64_t n = ((uint64_t)num_bytes < avail) ? (uint64_t)num_bytes : avail;
+    f->pos += n;
+    return (int32_t)n;
+}
+
+static int64_t pic_gfile_avail(Rdr2MemGFile *f) {
+    if (!f || f->pos >= f->size) return 0;
+    return (int64_t)(f->size - f->pos);
+}
+
+static int64_t pic_gfile_seek(Rdr2MemGFile *f, int64_t offset, int32_t origin) {
+    if (!f) return -1;
+    int64_t target = 0;
+    if (origin == 0) target = offset;
+    else if (origin == 1) target = (int64_t)f->pos + offset;
+    else if (origin == 2) target = (int64_t)f->size + offset;
+    else return -1;
+    if (target < 0) target = 0;
+    if ((uint64_t)target > f->size) target = (int64_t)f->size;
+    f->pos = (uint64_t)target;
+    return target;
+}
+
+static void *pic_opener_open_file(void *opener, const char *purl, int32_t flags, int32_t mode) {
+    (void)opener; (void)purl; (void)flags; (void)mode;
+    Rdr2HookState *st = rdr2_get_state();
+    if (!st || !st->font_gfx_va || st->font_gfx_size == 0) return NULL;
+    st->mem_gfile.pos = 0;
+    st->mem_gfile.ref = 0x100000;
+    return &st->mem_gfile;
+}
+
+static void pic_init_gfile_vtables(Rdr2HookState *st) {
+    if (st->gfile_vtable[11] != 0) return;
+    st->gfile_vtable[0]  = (uint64_t)(uintptr_t)pic_gfile_ret0;
+    st->gfile_vtable[1]  = (uint64_t)(uintptr_t)pic_gfile_ret0;
+    st->gfile_vtable[2]  = (uint64_t)(uintptr_t)pic_gfile_get_path;
+    st->gfile_vtable[3]  = (uint64_t)(uintptr_t)pic_gfile_ret1;
+    st->gfile_vtable[4]  = (uint64_t)(uintptr_t)pic_gfile_ret0;
+    st->gfile_vtable[5]  = (uint64_t)(uintptr_t)pic_gfile_tell;
+    st->gfile_vtable[6]  = (uint64_t)(uintptr_t)pic_gfile_tell;
+    st->gfile_vtable[7]  = (uint64_t)(uintptr_t)pic_gfile_len;
+    st->gfile_vtable[8]  = (uint64_t)(uintptr_t)pic_gfile_len;
+    st->gfile_vtable[9]  = (uint64_t)(uintptr_t)pic_gfile_ret0;
+    st->gfile_vtable[10] = (uint64_t)(uintptr_t)pic_gfile_ret0;
+    st->gfile_vtable[11] = (uint64_t)(uintptr_t)pic_gfile_read;
+    st->gfile_vtable[12] = (uint64_t)(uintptr_t)pic_gfile_skip;
+    st->gfile_vtable[13] = (uint64_t)(uintptr_t)pic_gfile_avail;
+    st->gfile_vtable[14] = (uint64_t)(uintptr_t)pic_gfile_ret1;
+    st->gfile_vtable[15] = (uint64_t)(uintptr_t)pic_gfile_seek;
+    st->gfile_vtable[16] = (uint64_t)(uintptr_t)pic_gfile_seek;
+    st->gfile_vtable[17] = (uint64_t)(uintptr_t)pic_gfile_ret0;
+    st->gfile_vtable[18] = (uint64_t)(uintptr_t)pic_gfile_ret0;
+    st->gfile_vtable[19] = (uint64_t)(uintptr_t)pic_gfile_ret1;
+
+    st->opener_vtable[0] = (uint64_t)(uintptr_t)pic_gfile_ret0;
+    st->opener_vtable[1] = (uint64_t)(uintptr_t)pic_gfile_ret0;
+    st->opener_vtable[2] = (uint64_t)(uintptr_t)pic_gfile_ret1;
+    st->opener_vtable[3] = (uint64_t)(uintptr_t)pic_opener_open_file;
+
+    st->mem_gfile.vtable = (uint64_t)(uintptr_t)st->gfile_vtable;
+    st->mem_gfile.ref = 0x100000;
+    st->mem_gfile.data = st->font_gfx_va;
+    st->mem_gfile.size = (uint64_t)st->font_gfx_size;
+    st->mem_gfile.pos = 0;
+
+    st->fake_opener.vtable = (uint64_t)(uintptr_t)st->opener_vtable;
+    st->fake_opener.ref = 0x100000;
+}
+
+/* +0x10: 0x21b6b70 — CText::Get(uint32_t hash in rdi) for footer buttons */
 uint64_t rdr2_hook_entry_1(uint64_t rdi, uint64_t rsi, uint64_t rdx,
                            uint64_t rcx, uint64_t r8, uint64_t r9) {
     Rdr2HookState *st = rdr2_get_state();
     if (!st || !st->orig_get_text_1) return 0;
-    return ((rdr2_gfx_fn_t)(uintptr_t)st->orig_get_text_1)(rdi, rsi, rdx, rcx, r8, r9);
+    __atomic_fetch_add(&st->call_count, 1, __ATOMIC_RELAXED);
+    const char *orig = (const char *)(uintptr_t)((rdr2_gfx_fn_t)(uintptr_t)st->orig_get_text_1)(rdi, rsi, rdx, rcx, r8, r9);
+    return (uint64_t)(uintptr_t)rdr2_post_lookup(st, (uint32_t)rdi, orig);
 }
 
+/* +0x18: 0x54d7bb0 — GFxLoaderImpl::CreateMovie_LoadState (intercept font_lib_efigs.gfx) */
 uint64_t rdr2_hook_entry_2(uint64_t rdi, uint64_t rsi, uint64_t rdx,
                            uint64_t rcx, uint64_t r8, uint64_t r9) {
     Rdr2HookState *st = rdr2_get_state();
     if (!st || !st->orig_get_text_2) return 0;
+
+    if (st->font_gfx_va && st->font_gfx_size > 0 && rdi && rsi) {
+        uint64_t gf_str = *(const uint64_t *)(uintptr_t)(rsi + 8ULL);
+        uint64_t node = gf_str & ~3ULL;
+        const char *purl = node ? (const char *)(uintptr_t)(node + 0x0CULL) : NULL;
+        if (purl && pic_strstr_ci(purl, "font_lib_efigs")) {
+            uint64_t state_bag = *(const uint64_t *)(uintptr_t)(rdi + 0x10ULL);
+            if (state_bag) {
+                pic_init_gfile_vtables(st);
+                uint64_t orig_opener = *(volatile uint64_t *)(uintptr_t)(state_bag + 0x10ULL);
+                *(volatile uint64_t *)(uintptr_t)(state_bag + 0x10ULL) = (uint64_t)(uintptr_t)&st->fake_opener;
+                __atomic_fetch_add(&st->font_hits, 1, __ATOMIC_RELAXED);
+                uint64_t ret = ((rdr2_gfx_fn_t)(uintptr_t)st->orig_get_text_2)(rdi, rsi, rdx, rcx, r8, r9);
+                *(volatile uint64_t *)(uintptr_t)(state_bag + 0x10ULL) = orig_opener;
+                return ret;
+            }
+        }
+    }
     return ((rdr2_gfx_fn_t)(uintptr_t)st->orig_get_text_2)(rdi, rsi, rdx, rcx, r8, r9);
 }
 
