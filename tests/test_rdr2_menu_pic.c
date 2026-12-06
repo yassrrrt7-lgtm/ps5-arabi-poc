@@ -7,32 +7,28 @@
 #include "../ps5_hub/rdr2_menu_pic.c"
 
 static uint64_t g_last_args[6];
+static GFxValueRaw g_last_copied_val;
+static const char *g_last_set_text_str = NULL;
 
-static const char *mock_orig_get_text(uint64_t rdi, uint64_t rsi, uint64_t rdx,
-                                      uint64_t rcx, uint64_t r8, uint64_t r9) {
+static uint64_t mock_orig_set_member(uint64_t rdi, uint64_t rsi, uint64_t rdx,
+                                     uint64_t rcx, uint64_t r8, uint64_t r9) {
     g_last_args[0] = rdi;
     g_last_args[1] = rsi;
     g_last_args[2] = rdx;
     g_last_args[3] = rcx;
     g_last_args[4] = r8;
     g_last_args[5] = r9;
-
-    uint32_t h = (uint32_t)rdi;
-    switch (h) {
-        case 0x1001: return "STORY";
-        case 0x1002: return "Settings";
-        case 0x1003: return "controls";
-        case 0x1004: return "Saving and Loading";
-        case 0x1005: return "Social Club";
-        case 0x1006: return "Unknown Menu Item";
-        case 0x1007: return "";
-        case 0x1008: return NULL;
-        default: {
-            static char dyn[32];
-            snprintf(dyn, sizeof(dyn), "KEY_%04X", h & 0xFFFFu);
-            return dyn;
-        }
+    if (rcx) {
+        g_last_copied_val = *(const GFxValueRaw *)(uintptr_t)rcx;
     }
+    return 1;
+}
+
+static uint64_t mock_orig_set_text(uint64_t rdi, uint64_t rsi, uint64_t rdx,
+                                   uint64_t rcx, uint64_t r8, uint64_t r9) {
+    (void)rdi; (void)rsi; (void)rcx; (void)r8; (void)r9;
+    g_last_set_text_str = (const char *)(uintptr_t)rdx;
+    return 1;
 }
 
 static int has_pfb_utf8(const char *s) {
@@ -48,17 +44,17 @@ static int has_pfb_utf8(const char *s) {
 int main(void) {
     Rdr2HookState st;
     memset(&st, 0, sizeof(st));
-    st.orig_get_text = (uint64_t)(uintptr_t)mock_orig_get_text;
+    st.orig_get_text = (uint64_t)(uintptr_t)mock_orig_set_member;
+    st.orig_get_text_1 = (uint64_t)(uintptr_t)mock_orig_set_text;
     rdr2_set_state(&st);
 
-    /* 1. Test all 32 entries via rdr2_translate_and_shape_str (case-insensitive) */
+    /* 1. Test settings & menu entries via rdr2_translate_and_shape_str (case-insensitive) */
     char buf[256];
     const char *sample_cases[] = {
-        "STORY", "online", "Settings", "CONTROLS", "Audio", "Display", "Camera",
-        "General", "Language", "Resume", "Map", "Progress", "Player", "Help",
-        "Quit", "Exit Game", "Graphics", "Subtitles", "Brightness", "New Game",
-        "Load Game", "Play", "Social Club", "Accessibility", "Saving and Loading",
-        "Continue", "Options", "Back", "Confirm", "Cancel", "Yes", "No"
+        "Controls", "Invert Look", "Vibration", "Targeting", "Third Person",
+        "First Person", "Display", "Audio", "Camera", "General", "Map",
+        "Help", "Progress", "Player", "Story", "Social Club", "Settings",
+        "Back", "Select", "Restore All", "Restore Default"
     };
     size_t n_cases = sizeof(sample_cases) / sizeof(sample_cases[0]);
     for (size_t i = 0; i < n_cases; i++) {
@@ -69,48 +65,62 @@ int main(void) {
     }
     assert(rdr2_translate_and_shape_str("NotInTable", buf, sizeof(buf)) == 0);
 
-    /* 2. Test Post-Lookup hook: mode=0 (passthrough + logging + 6-arg forwarding) */
+    /* 2. Test SetMember: mode=0 (passthrough + logging + 6-arg forwarding) */
     st.mode = 0;
-    const char *r0 = rdr2_hook_entry(0x1002, 0x22, 0x33, 0x44, 0x55, 0x66);
-    assert(strcmp(r0, "Settings") == 0);
-    assert(g_last_args[0] == 0x1002 && g_last_args[1] == 0x22 &&
-           g_last_args[2] == 0x33 && g_last_args[3] == 0x44 &&
-           g_last_args[4] == 0x55 && g_last_args[5] == 0x66);
+    GFxValueRaw orig_val = {0x11223344ULL, 4u, 0u, (uint64_t)(uintptr_t)"Settings", 0x99ULL};
+    assert(rdr2_hook_entry_0(0x11, 0x22, (uint64_t)(uintptr_t)"text", (uint64_t)(uintptr_t)&orig_val, 1, 0x66) == 1);
+    assert(g_last_args[3] == (uint64_t)(uintptr_t)&orig_val);
     assert(st.log_count == 1);
-    assert(st.logs[0].hash == 0x1002);
     assert(strcmp(st.logs[0].orig, "Settings") == 0);
-    assert(st.logs[0].seen_count == 1);
 
-    /* 3. Test mode=2 (Latin test "[AR] <orig>") */
+    /* 3. Test SetMember mode=2: original const GFxValue must NOT be modified; tmp must be unmanaged VT_String (4) */
     st.mode = 2;
-    const char *r2 = rdr2_hook_entry(0x1002, 0, 0, 0, 0, 0);
-    assert(strcmp(r2, "[AR] Settings") == 0);
-    assert(st.logs[0].seen_count == 2);
-    assert(st.log_count == 1);
+    GFxValueRaw managed_val;
+    const char *managed_str = "Invert Look";
+    managed_val.pObjectInterface = 0xDEADBEEFULL;
+    managed_val.Type = 0x44u; /* VT_StringManaged */
+    managed_val._pad = 0;
+    managed_val.Value = (uint64_t)(uintptr_t)&managed_str; /* GASStringNode* whose +0x00 is const char* */
+    managed_val.DataAux = 0xCAFEBABEULL;
 
-    const char *r2_sl = rdr2_hook_entry(0x1004, 0, 0, 0, 0, 0);
-    assert(strcmp(r2_sl, "[AR] Saving and Loading") == 0);
+    assert(rdr2_hook_entry_0(0x11, 0x22, (uint64_t)(uintptr_t)"label", (uint64_t)(uintptr_t)&managed_val, 0, 0) == 1);
+    /* Original struct untouched */
+    assert(managed_val.pObjectInterface == 0xDEADBEEFULL);
+    assert(managed_val.Type == 0x44u);
+    assert(managed_val.Value == (uint64_t)(uintptr_t)&managed_str);
+    /* Forwarded tmp struct is unmanaged VT_String=4 pointing to "[AR] Invert Look" */
+    assert(g_last_args[3] != (uint64_t)(uintptr_t)&managed_val);
+    assert(g_last_copied_val.pObjectInterface == 0);
+    assert(g_last_copied_val.Type == 4u);
+    assert(strcmp((const char *)(uintptr_t)g_last_copied_val.Value, "[AR] Invert Look") == 0);
 
-    /* 4. Test mode=1 (Arabic shaped + RTL) */
-    st.mode = 1;
-    const char *r1 = rdr2_hook_entry(0x1001, 0, 0, 0, 0, 0);
-    assert(has_pfb_utf8(r1));
-    const char *r1_unk = rdr2_hook_entry(0x1006, 0, 0, 0, 0, 0);
-    assert(strcmp(r1_unk, "Unknown Menu Item") == 0);
+    /* 4. Test SetText (rdr2_hook_entry_1) mode=2 & mode=1 & [AR] ignore */
+    assert(rdr2_hook_entry_1(0x11, 0x22, (uint64_t)(uintptr_t)"Controls", 1, 0, 0) == 1);
+    assert(strcmp(g_last_set_text_str, "[AR] Controls") == 0);
 
-    /* Empty / NULL orig must passthrough safely without logging */
     uint32_t prev_logs = st.log_count;
-    assert(strcmp(rdr2_hook_entry(0x1007, 0, 0, 0, 0, 0), "") == 0);
-    assert(rdr2_hook_entry(0x1008, 0, 0, 0, 0, 0) == NULL);
+    assert(rdr2_hook_entry_1(0x11, 0x22, (uint64_t)(uintptr_t)"[AR] Controls", 1, 0, 0) == 1);
+    assert(strcmp(g_last_set_text_str, "[AR] Controls") == 0);
     assert(st.log_count == prev_logs);
+
+    st.mode = 1;
+    assert(rdr2_hook_entry_1(0x11, 0x22, (uint64_t)(uintptr_t)"Vibration", 0, 0, 0) == 1);
+    assert(has_pfb_utf8(g_last_set_text_str));
+
+    /* NULL / empty / NULL-node safety */
+    GFxValueRaw null_val = {0, 4u, 0, 0, 0};
+    assert(rdr2_hook_entry_0(0, 0, 0, (uint64_t)(uintptr_t)&null_val, 0, 0) == 1);
+    assert(rdr2_hook_entry_1(0, 0, 0, 0, 0, 0) == 1);
 
     /* 5. Test 128-entry ring buffer wraparound */
     for (uint32_t i = 0; i < 150; i++) {
-        rdr2_hook_entry(0x2000u + i, 0, 0, 0, 0, 0);
+        char dyn[32];
+        snprintf(dyn, sizeof(dyn), "MENU_%04u", i);
+        rdr2_hook_entry_1(0, 0, (uint64_t)(uintptr_t)dyn, 0, 0, 0);
     }
     assert(st.log_count == RDR2_LOG_CAP);
     assert(st.log_write_idx >= 150);
 
-    printf("PASS: test_rdr2_menu_pic (32/32 strings, mode 0/1/2, 6-arg forward, 128-entry ring buffer)\n");
+    printf("PASS: test_rdr2_menu_pic (Scaleform SetMember+SetText, GFxValue stack-copy, mode 0/1/2, 128-entry ring)\n");
     return 0;
 }

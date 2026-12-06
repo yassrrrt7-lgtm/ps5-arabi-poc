@@ -1,18 +1,17 @@
 /*
- * ARABI-SYNAPSE v3.5 — RDR2 (CUSA08519) Freestanding PIC Post-Lookup Hook
+ * ARABI-SYNAPSE v3.6 — RDR2 (CUSA08519) Freestanding PIC Scaleform Hook
  * Zero libc / zero malloc / zero GOT-PLT dependencies.
  *
- * Target functions (all share 6-byte prologue 55 48 89 E5 53 50):
- *   +0x00: 0x21b6b70 — CText::Get(uint32_t hash in rdi)         (165 E8 callers)
- *   +0x10: 0x21b1ca0 — CText::Get(const char* label in rdi)     (28 E8 callers)
- *   +0x18: 0x21b69c0 — CText::Get(const char* label in rdi)     (13 E8 callers)
- *   st->orig_get_text / _1 / _2 point to 18-byte Trampolines inside arena_rx.
+ * Target functions (both share 6-byte prologue 55 48 89 E5 41 57):
+ *   +0x00: 0x55cd7c0 — GFxValue::ObjectInterface::SetMember(this, pdata, name, val, isdobj)
+ *   +0x10: 0x55cf030 — GFxValue::ObjectInterface::SetText(this, pdata, putf8str, isHTML)
+ *   st->orig_get_text / _1 point to 18-byte Trampolines inside arena_rx.
  *
  * Flat PIC binary layout (when compiled with -DRDR2_PIC_FLAT):
  *   +0x00: jmp rdr2_hook_entry_0 (5 bytes) + 3 bytes NOP
  *   +0x08: uint64_t state_va     (patched by arabi_hub.c to arena_rw before copyin)
  *   +0x10: jmp rdr2_hook_entry_1 (5 bytes) + 3 bytes NOP
- *   +0x18: jmp rdr2_hook_entry_2 (5 bytes) + 3 bytes NOP
+ *   +0x18: jmp rdr2_hook_entry_2 (5 bytes) + 3 bytes NOP (unused/passthrough)
  *
  * Host test mode (default / -DRDR2_HOST_TEST):
  *   Uses rdr2_set_state(Rdr2HookState *st).
@@ -77,7 +76,10 @@ static const Rdr2MenuStrEntry RDR2_MENU_STR_TABLE[] = {
     {"Third Person",       "\xD9\x85\xD9\x86\xD8\xB8\xD9\x88\xD8\xB1 \xD8\xA7\xD9\x84\xD8\xB4\xD8\xAE\xD8\xB5 \xD8\xA7\xD9\x84\xD8\xAB\xD8\xA7\xD9\x84\xD8\xAB"}, /* منظور الشخص الثالث */
     {"HUD",                "\xD9\x88\xD8\xA7\xD8\xAC\xD9\x87\xD8\xA9 \xD8\xA7\xD9\x84\xD9\x84\xD8\xB9\xD8\xA8"}, /* واجهة اللعب */
     {"Radar",              "\xD8\xA7\xD9\x84\xD8\xB1\xD8\xA7\xD8\xAF\xD8\xA7\xD8\xB1"}, /* الرادار */
-    {"Notifications",      "\xD8\xA7\xD9\x84\xD8\xA5\xD8\xB4\xD8\xB9\xD8\xA7\xD8\xB1\xD8\xA7\xD8\xAA"} /* الإشعارات */
+    {"Notifications",      "\xD8\xA7\xD9\x84\xD8\xA5\xD8\xB4\xD8\xB9\xD8\xA7\xD8\xB1\xD8\xA7\xD8\xAA"}, /* الإشعارات */
+    {"Invert Look",        "\xD8\xB9\xD9\x83\xD8\xB3 \xD8\xA7\xD9\x84\xD9\x86\xD8\xB8\xD8\xB1"}, /* عكس النظر */
+    {"Vibration",          "\xD8\xA7\xD9\x84\xD8\xA7\xD9\x87\xD8\xAA\xD8\xB2\xD8\xA7\xD8\xB2"}, /* الاهتزاز */
+    {"Targeting",          "\xD8\xA7\xD9\x84\xD8\xAA\xD8\xB5\xD9\x88\xD9\x8A\xD8\xA8"} /* التصويب */
 };
 
 static size_t pic_strlen(const char *s) {
@@ -172,7 +174,19 @@ static const Rdr2MenuStrEntry *rdr2_match_orig(const char *orig) {
     return NULL;
 }
 
-typedef const char *(*rdr2_orig_fn_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+typedef struct {
+    uint64_t pObjectInterface; /* +0x00 */
+    uint32_t Type;             /* +0x08 (4 = VT_String, 0x44 = VT_StringManaged) */
+    uint32_t _pad;             /* +0x0C */
+    uint64_t Value;            /* +0x10 (const char* or GASStringNode*) */
+    uint64_t DataAux;          /* +0x18 */
+} GFxValueRaw;
+
+typedef uint64_t (*rdr2_gfx_fn_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+
+static int pic_has_ar_prefix(const char *s) {
+    return (s[0] == '[' && s[1] == 'A' && s[2] == 'R' && s[3] == ']' && s[4] == ' ');
+}
 
 static uint32_t pic_joaat(const char *s) {
     if (!s) return 0;
@@ -190,7 +204,7 @@ static uint32_t pic_joaat(const char *s) {
 }
 
 static const char *rdr2_post_lookup(Rdr2HookState *st, uint32_t hash, const char *orig) {
-    if (!orig || orig[0] == '\0') return orig;
+    if (!orig || orig[0] == '\0' || pic_has_ar_prefix(orig)) return orig;
 
     rdr2_log_record(st, hash, orig);
 
@@ -218,35 +232,67 @@ static const char *rdr2_post_lookup(Rdr2HookState *st, uint32_t hash, const char
     return dst;
 }
 
-const char *rdr2_hook_entry_0(uint64_t rdi, uint64_t rsi, uint64_t rdx,
-                              uint64_t rcx, uint64_t r8, uint64_t r9) {
+/* +0x00: 0x55cd7c0 — GFxValue::ObjectInterface::SetMember(this, pdata, name, val, isdobj) */
+uint64_t rdr2_hook_entry_0(uint64_t rdi, uint64_t rsi, uint64_t rdx,
+                           uint64_t rcx, uint64_t r8, uint64_t r9) {
     Rdr2HookState *st = rdr2_get_state();
-    if (!st || !st->orig_get_text) return NULL;
+    if (!st || !st->orig_get_text) return 0;
     __atomic_fetch_add(&st->call_count, 1, __ATOMIC_RELAXED);
-    const char *orig = ((rdr2_orig_fn_t)(uintptr_t)st->orig_get_text)(rdi, rsi, rdx, rcx, r8, r9);
-    return rdr2_post_lookup(st, (uint32_t)rdi, orig);
+
+    const GFxValueRaw *val = (const GFxValueRaw *)(uintptr_t)rcx;
+    if (val) {
+        uint32_t t = val->Type;
+        if ((t & 0x8Fu) == 4u && val->Value != 0) {
+            const char *orig = NULL;
+            if ((t & 0x40u) == 0u) {
+                orig = (const char *)(uintptr_t)val->Value;
+            } else {
+                const char *const *node = (const char *const *)(uintptr_t)val->Value;
+                orig = *node;
+            }
+            if (orig && orig[0] != '\0') {
+                const char *out = rdr2_post_lookup(st, pic_joaat(orig), orig);
+                if (out && out != orig) {
+                    /* Mandatory safety: never mutate const GFxValue* in-place; pass unmanaged VT_String copy */
+                    GFxValueRaw tmp = *val;
+                    tmp.pObjectInterface = 0;
+                    tmp.Type = 4u;
+                    tmp.Value = (uint64_t)(uintptr_t)out;
+                    return ((rdr2_gfx_fn_t)(uintptr_t)st->orig_get_text)(
+                        rdi, rsi, rdx, (uint64_t)(uintptr_t)&tmp, r8, r9);
+                }
+            }
+        }
+    }
+    return ((rdr2_gfx_fn_t)(uintptr_t)st->orig_get_text)(rdi, rsi, rdx, rcx, r8, r9);
 }
 
-const char *rdr2_hook_entry_1(uint64_t rdi, uint64_t rsi, uint64_t rdx,
-                              uint64_t rcx, uint64_t r8, uint64_t r9) {
+/* +0x10: 0x55cf030 — GFxValue::ObjectInterface::SetText(this, pdata, putf8str, isHTML) */
+uint64_t rdr2_hook_entry_1(uint64_t rdi, uint64_t rsi, uint64_t rdx,
+                           uint64_t rcx, uint64_t r8, uint64_t r9) {
     Rdr2HookState *st = rdr2_get_state();
-    if (!st || !st->orig_get_text_1) return NULL;
+    if (!st || !st->orig_get_text_1) return 0;
     __atomic_fetch_add(&st->call_count, 1, __ATOMIC_RELAXED);
-    const char *orig = ((rdr2_orig_fn_t)(uintptr_t)st->orig_get_text_1)(rdi, rsi, rdx, rcx, r8, r9);
-    return rdr2_post_lookup(st, pic_joaat((const char *)(uintptr_t)rdi), orig);
+
+    const char *orig = (const char *)(uintptr_t)rdx;
+    if (orig && orig[0] != '\0') {
+        const char *out = rdr2_post_lookup(st, pic_joaat(orig), orig);
+        if (out && out != orig) {
+            rdx = (uint64_t)(uintptr_t)out;
+        }
+    }
+    return ((rdr2_gfx_fn_t)(uintptr_t)st->orig_get_text_1)(rdi, rsi, rdx, rcx, r8, r9);
 }
 
-const char *rdr2_hook_entry_2(uint64_t rdi, uint64_t rsi, uint64_t rdx,
-                              uint64_t rcx, uint64_t r8, uint64_t r9) {
+uint64_t rdr2_hook_entry_2(uint64_t rdi, uint64_t rsi, uint64_t rdx,
+                           uint64_t rcx, uint64_t r8, uint64_t r9) {
     Rdr2HookState *st = rdr2_get_state();
-    if (!st || !st->orig_get_text_2) return NULL;
-    __atomic_fetch_add(&st->call_count, 1, __ATOMIC_RELAXED);
-    const char *orig = ((rdr2_orig_fn_t)(uintptr_t)st->orig_get_text_2)(rdi, rsi, rdx, rcx, r8, r9);
-    return rdr2_post_lookup(st, pic_joaat((const char *)(uintptr_t)rdi), orig);
+    if (!st || !st->orig_get_text_2) return 0;
+    return ((rdr2_gfx_fn_t)(uintptr_t)st->orig_get_text_2)(rdi, rsi, rdx, rcx, r8, r9);
 }
 
-const char *rdr2_hook_entry(uint64_t rdi, uint64_t rsi, uint64_t rdx,
-                            uint64_t rcx, uint64_t r8, uint64_t r9) {
+uint64_t rdr2_hook_entry(uint64_t rdi, uint64_t rsi, uint64_t rdx,
+                         uint64_t rcx, uint64_t r8, uint64_t r9) {
     return rdr2_hook_entry_0(rdi, rsi, rdx, rcx, r8, r9);
 }
 
