@@ -107,19 +107,20 @@ static inline Rdr2HookState *rdr2_get_state(void) { return g_host_rdr2_state; }
 #endif
 
 static void rdr2_log_record(Rdr2HookState *st, uint32_t hash, const char *orig) {
-    if (__sync_lock_test_and_set(&st->log_lock, 1) != 0) return;
+    if (__atomic_test_and_set(&st->log_lock, __ATOMIC_ACQUIRE)) return;
 
     uint32_t n = st->log_count;
     if (n > RDR2_LOG_CAP) n = RDR2_LOG_CAP;
     for (uint32_t i = 0; i < n; i++) {
         if (st->logs[i].hash == hash) {
-            st->logs[i].seen_count++;
-            __sync_lock_release(&st->log_lock);
+            __atomic_fetch_add(&st->logs[i].seen_count, 1, __ATOMIC_RELAXED);
+            __atomic_clear(&st->log_lock, __ATOMIC_RELEASE);
             return;
         }
     }
 
-    uint32_t idx = st->log_write_idx % RDR2_LOG_CAP;
+    uint32_t widx = __atomic_fetch_add(&st->log_write_idx, 1, __ATOMIC_RELAXED);
+    uint32_t idx = widx % RDR2_LOG_CAP;
     st->logs[idx].hash = hash;
     st->logs[idx].seen_count = 1;
     size_t k = 0;
@@ -128,10 +129,9 @@ static void rdr2_log_record(Rdr2HookState *st, uint32_t hash, const char *orig) 
         k++;
     }
     st->logs[idx].orig[k] = '\0';
-    st->log_write_idx++;
     if (st->log_count < RDR2_LOG_CAP) st->log_count++;
 
-    __sync_lock_release(&st->log_lock);
+    __atomic_clear(&st->log_lock, __ATOMIC_RELEASE);
 }
 
 static const Rdr2MenuStrEntry *rdr2_match_orig(const char *orig) {
@@ -151,7 +151,7 @@ const char *rdr2_hook_entry(uint64_t rdi, uint64_t rsi, uint64_t rdx,
     Rdr2HookState *st = rdr2_get_state();
     if (!st || !st->orig_get_text) return NULL;
 
-    __sync_fetch_and_add(&st->call_count, 1);
+    __atomic_fetch_add(&st->call_count, 1, __ATOMIC_RELAXED);
 
     const char *orig = ((rdr2_orig_fn_t)(uintptr_t)st->orig_get_text)(rdi, rsi, rdx, rcx, r8, r9);
     if (!orig || orig[0] == '\0') return orig;
@@ -164,9 +164,9 @@ const char *rdr2_hook_entry(uint64_t rdi, uint64_t rsi, uint64_t rdx,
     const Rdr2MenuStrEntry *m = rdr2_match_orig(orig);
     if (!m) return orig;
 
-    __sync_fetch_and_add(&st->hit_count, 1);
+    __atomic_fetch_add(&st->hit_count, 1, __ATOMIC_RELAXED);
 
-    uint32_t slot = __sync_fetch_and_add(&st->out_slot, 1) % RDR2_OUT_SLOTS;
+    uint32_t slot = __atomic_fetch_add(&st->out_slot, 1, __ATOMIC_RELAXED) % RDR2_OUT_SLOTS;
     char *dst = st->out_tls[slot];
 
     if (st->mode == 2) {

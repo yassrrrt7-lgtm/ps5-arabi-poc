@@ -88,12 +88,18 @@ static size_t synapse_build_bootstrapper(uint8_t *out, uint64_t state_va) {
     out[p++] = 0xD1; out[p++] = 0xEE;
     /* cmp esi, 0x01000000 (16 MB -> skip to 8 MB) */
     out[p++] = 0x81; out[p++] = 0xFE; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x01;
+    /* jne +2 */
+    out[p++] = 0x75; out[p++] = 0x02;
+    /* shr esi, 1 */
+    out[p++] = 0xD1; out[p++] = 0xEE;
+    /* cmp esi, 0x00200000 (2 MB -> skip to 1 MB) */
+    out[p++] = 0x81; out[p++] = 0xFE; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x20; out[p++] = 0x00;
     /* jne check_min (+2) */
     out[p++] = 0x75; out[p++] = 0x02;
     /* shr esi, 1 */
     out[p++] = 0xD1; out[p++] = 0xEE;
-    /* check_min: cmp esi, 0x00400000 (4 MB) */
-    out[p++] = 0x81; out[p++] = 0xFE; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x40; out[p++] = 0x00;
+    /* check_min: cmp esi, 0x00080000 (512 KB) */
+    out[p++] = 0x81; out[p++] = 0xFE; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x08; out[p++] = 0x00;
     /* jae retry_mmap */
     out[p++] = 0x73;
     {
@@ -137,7 +143,8 @@ static size_t g_mmap_fail_above = 0;
 
 static void *mock_mmap(void *addr, size_t len, int prot, int flags, int fd, long off) {
     assert(addr == NULL);
-    assert(len == 0x02000000ULL || len == 0x00800000ULL || len == 0x00400000ULL);
+    assert(len == 0x02000000ULL || len == 0x00800000ULL || len == 0x00400000ULL ||
+           len == 0x00100000ULL || len == 0x00080000ULL);
     assert(prot == (PROT_READ | PROT_WRITE));
     assert(flags == (MAP_PRIVATE | MAP_ANON));
     assert(fd == -1);
@@ -217,17 +224,41 @@ int main(void) {
     assert(st.arena_size == 0x00400000ULL);
     assert(g_mmap_calls == 3);
 
+    /* Test 1 MB fallback when 32/8/4 MB fail */
+    memset(&st, 0, sizeof(st));
+    st.mmap_addr = (uint64_t)(uintptr_t)&mock_mmap;
+    st.orig_func = (uint64_t)(uintptr_t)&mock_orig_fn;
+    g_mmap_calls = 0;
+    g_mmap_fail_above = 0x00100000ULL;
+    assert(entry(11, 22, 33, 44, 55, 66) == 0xCAFEBABE12345678ULL);
+    assert(st.state == 2);
+    assert(st.arena_base == 0x200000000ULL);
+    assert(st.arena_size == 0x00100000ULL);
+    assert(g_mmap_calls == 4);
+
+    /* Test 512 KB fallback when 32/8/4/1 MB fail */
+    memset(&st, 0, sizeof(st));
+    st.mmap_addr = (uint64_t)(uintptr_t)&mock_mmap;
+    st.orig_func = (uint64_t)(uintptr_t)&mock_orig_fn;
+    g_mmap_calls = 0;
+    g_mmap_fail_above = 0x00080000ULL;
+    assert(entry(11, 22, 33, 44, 55, 66) == 0xCAFEBABE12345678ULL);
+    assert(st.state == 2);
+    assert(st.arena_base == 0x200000000ULL);
+    assert(st.arena_size == 0x00080000ULL);
+    assert(g_mmap_calls == 5);
+
     /* Test all fail -> arena_base == -1, arena_size == 0 */
     memset(&st, 0, sizeof(st));
     st.mmap_addr = (uint64_t)(uintptr_t)&mock_mmap;
     st.orig_func = (uint64_t)(uintptr_t)&mock_orig_fn;
     g_mmap_calls = 0;
-    g_mmap_fail_above = 0x00200000ULL;
+    g_mmap_fail_above = 0x00040000ULL;
     assert(entry(11, 22, 33, 44, 55, 66) == 0xCAFEBABE12345678ULL);
     assert(st.state == 2);
     assert(st.arena_base == (uint64_t)-1);
     assert(st.arena_size == 0);
-    assert(g_mmap_calls == 3);
+    assert(g_mmap_calls == 5);
 
     munmap(code, 4096);
     printf("PASS: test_synapse_bootstrapper (len=%zu bytes, state=%llu, arena=0x%llx, size=%llu, calls=%llu)\n",
