@@ -815,6 +815,7 @@ static int afr_install_hooks(
 }
 
 static int detect_running_game(char *title_out, size_t tsz, char *app0_out, size_t asz);
+static void synapse_note_seen_pid(pid_t pid, uint64_t *elapsed_ms_out);
 
 static void afr_reset_state(void) {
     pthread_mutex_lock(&g_afr_lock);
@@ -902,6 +903,7 @@ static void *afr_watcher_thread(void *arg) {
         const char *use_tid = cur_tid[0] ? cur_tid : found_tid;
 
         if (pid > 0 && use_tid[0]) {
+            synapse_note_seen_pid(pid, NULL);
             if (pid != retry_pid) {
                 retry_pid = pid;
                 retry_exhausted = 0;
@@ -1286,26 +1288,64 @@ static int synapse_is_valid_user_arena(uint64_t base) {
     return 1;
 }
 
-static int synapse_is_proc_ready(pid_t pid) {
-    if (!synapse_is_pid_alive(pid)) return 0;
-    int mib_p[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
-    struct kinfo_proc ki;
-    size_t sz = sizeof(ki);
-    if (sysctl(mib_p, 4, &ki, &sz, NULL, 0) != 0 || sz == 0) return 0;
-    if (ki.ki_pid != pid) return 0;
-    if (ki.ki_stat == SZOMB || ki.ki_stat == SIDL) return 0;
-    if (ki.ki_flag & P_WEXIT) return 0;
+static uint64_t arabi_mono_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
 
-    struct timeval now;
-    if (gettimeofday(&now, NULL) == 0 && ki.ki_start.tv_sec > 0) {
-        if ((now.tv_sec - ki.ki_start.tv_sec) < 10) return 0;
+static pid_t g_seen_pid = -1;
+static uint64_t g_seen_mono_ms = 0;
+static pthread_mutex_t g_seen_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void synapse_note_seen_pid(pid_t pid, uint64_t *elapsed_ms_out) {
+    pthread_mutex_lock(&g_seen_lock);
+    if (pid <= 1) {
+        g_seen_pid = -1;
+        g_seen_mono_ms = 0;
+        if (elapsed_ms_out) *elapsed_ms_out = 0;
+        pthread_mutex_unlock(&g_seen_lock);
+        return;
     }
+    uint64_t now_ms = arabi_mono_ms();
+    if (pid != g_seen_pid || g_seen_mono_ms == 0) {
+        g_seen_pid = pid;
+        g_seen_mono_ms = now_ms;
+    }
+    uint64_t elapsed = (now_ms >= g_seen_mono_ms) ? (now_ms - g_seen_mono_ms) : 0;
+    if (elapsed_ms_out) *elapsed_ms_out = elapsed;
+    pthread_mutex_unlock(&g_seen_lock);
+}
+
+static int synapse_is_proc_ready(pid_t pid, char *reason_out, size_t reason_sz) {
+    if (!synapse_is_pid_alive(pid)) {
+        synapse_note_seen_pid(-1, NULL);
+        if (reason_out && reason_sz > 0) {
+            snprintf(reason_out, reason_sz, "process not alive (pid=%d, errno=%d)", (int)pid, errno);
+        }
+        return 0;
+    }
+
+    uint64_t elapsed_ms = 0;
+    synapse_note_seen_pid(pid, &elapsed_ms);
 
     int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
     size_t vmsz = 0;
-    if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) != 0 || vmsz == 0) return 0;
+    if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) != 0 || vmsz == 0) {
+        if (reason_out && reason_sz > 0) {
+            snprintf(reason_out, reason_sz, "game still booting (elapsed=%llus, vmmap=0)",
+                     (unsigned long long)(elapsed_ms / 1000ULL));
+        }
+        return 0;
+    }
     void *vmbuf = malloc(vmsz);
-    if (!vmbuf) return 0;
+    if (!vmbuf) {
+        if (reason_out && reason_sz > 0) {
+            snprintf(reason_out, reason_sz, "vmmap alloc failed (elapsed=%llus)",
+                     (unsigned long long)(elapsed_ms / 1000ULL));
+        }
+        return 0;
+    }
     int vm_cnt = 0;
     if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
         for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz;) {
@@ -1316,7 +1356,26 @@ static int synapse_is_proc_ready(pid_t pid) {
         }
     }
     free(vmbuf);
-    return (vm_cnt >= 15) ? 1 : 0;
+
+    if (elapsed_ms < 6000ULL) {
+        if (reason_out && reason_sz > 0) {
+            uint64_t rem_s = (6000ULL - elapsed_ms + 999ULL) / 1000ULL;
+            snprintf(reason_out, reason_sz, "game still booting (elapsed=%llus, remaining=%llus, vmmap=%d)",
+                     (unsigned long long)(elapsed_ms / 1000ULL),
+                     (unsigned long long)rem_s,
+                     vm_cnt);
+        }
+        return 0;
+    }
+    if (vm_cnt < 10) {
+        if (reason_out && reason_sz > 0) {
+            snprintf(reason_out, reason_sz, "game still booting (elapsed=%llus, vmmap=%d)",
+                     (unsigned long long)(elapsed_ms / 1000ULL),
+                     vm_cnt);
+        }
+        return 0;
+    }
+    return 1;
 }
 
 static int synapse_verify_rw_state_va(pid_t pid, uint64_t *state_va_io, uint64_t *state_slack_io) {
@@ -1999,6 +2058,10 @@ static void *bridge_thread_fn(void *arg) {
                 char cur_title[64] = "", cur_app0[MAX_PATH_LEN] = "";
                 if (!detect_running_game(cur_title, sizeof(cur_title), cur_app0, sizeof(cur_app0))) {
                     snprintf(cur_title, sizeof(cur_title), "IDLE");
+                    synapse_note_seen_pid(-1, NULL);
+                } else {
+                    pid_t spid = afr_find_game_pid(cur_title, NULL, 0);
+                    synapse_note_seen_pid(spid, NULL);
                 }
                 if (strcmp(cur_title, g_active_title) != 0) {
                     break;
@@ -3172,15 +3235,17 @@ static void *bridge_thread_fn(void *arg) {
                     send_all(sock, resp, strlen(resp));
                 }
             } else if (strcmp(cmd, "DUMP_EBOOT_MEM") == 0) {
-                char req_tid[64] = "", found_tid[16] = "";
+                char req_tid[64] = "", found_tid[16] = "", ready_err[192] = "";
                 json_get_str(line, "title_id", req_tid, sizeof(req_tid));
                 pid_t gpid = afr_find_game_pid(req_tid, found_tid, sizeof(found_tid));
                 if (gpid <= 0) {
                     const char *err = "{\"ok\":false,\"error\":\"no running game (PPSA/CUSA) found\"}\n";
                     send_all(sock, err, strlen(err));
-                } else if (!synapse_is_proc_ready(gpid)) {
-                    const char *err = "{\"ok\":false,\"error\":\"game still booting, retry\"}\n";
-                    send_all(sock, err, strlen(err));
+                } else if (!synapse_is_proc_ready(gpid, ready_err, sizeof(ready_err))) {
+                    char resp[256];
+                    snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}\n",
+                             ready_err[0] ? ready_err : "game still booting, retry");
+                    send_all(sock, resp, strlen(resp));
                 } else {
                     uint64_t mapbase = 0, first_vaddr = 0;
                     int from_file = 0;
@@ -3312,15 +3377,17 @@ static void *bridge_thread_fn(void *arg) {
                     }
                 }
             } else if (strcmp(cmd, "XRAY_PROBE") == 0) {
-                char req_tid[64] = "", found_tid[16] = "";
+                char req_tid[64] = "", found_tid[16] = "", ready_err[192] = "";
                 json_get_str(line, "title_id", req_tid, sizeof(req_tid));
                 pid_t gpid = afr_find_game_pid(req_tid, found_tid, sizeof(found_tid));
                 if (gpid <= 0 || !synapse_is_pid_alive(gpid)) {
                     const char *err = "{\"ok\":false,\"error\":\"no running game (PPSA/CUSA) found\"}\n";
                     send_all(sock, err, strlen(err));
-                } else if (!synapse_is_proc_ready(gpid)) {
-                    const char *err = "{\"ok\":false,\"error\":\"game still booting, retry\"}\n";
-                    send_all(sock, err, strlen(err));
+                } else if (!synapse_is_proc_ready(gpid, ready_err, sizeof(ready_err))) {
+                    char resp[256];
+                    snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}\n",
+                             ready_err[0] ? ready_err : "game still booting, retry");
+                    send_all(sock, resp, strlen(resp));
                 } else {
 
                     const char *key_libs[11] = {
@@ -3521,15 +3588,17 @@ static void *bridge_thread_fn(void *arg) {
                     free(sb.data);
                 }
             } else if (strcmp(cmd, "SYNAPSE_ARENA_TEST") == 0) {
-                char req_tid[64] = "", found_tid[16] = "";
+                char req_tid[64] = "", found_tid[16] = "", ready_err[192] = "";
                 json_get_str(line, "title_id", req_tid, sizeof(req_tid));
                 pid_t gpid = afr_find_game_pid(req_tid, found_tid, sizeof(found_tid));
                 if (gpid <= 0) {
                     const char *err = "{\"ok\":false,\"error\":\"no running game (PPSA/CUSA) found\"}\n";
                     send_all(sock, err, strlen(err));
-                } else if (!synapse_is_proc_ready(gpid)) {
-                    const char *err = "{\"ok\":false,\"error\":\"game still booting, retry\"}\n";
-                    send_all(sock, err, strlen(err));
+                } else if (!synapse_is_proc_ready(gpid, ready_err, sizeof(ready_err))) {
+                    char resp[256];
+                    snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}\n",
+                             ready_err[0] ? ready_err : "game still booting, retry");
+                    send_all(sock, resp, strlen(resp));
                 } else {
                     char wd_reason[128] = "";
                     if (synapse_is_disabled(found_tid, wd_reason, sizeof(wd_reason))) {
