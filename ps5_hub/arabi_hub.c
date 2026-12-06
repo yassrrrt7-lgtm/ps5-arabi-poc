@@ -2008,7 +2008,7 @@ static void synapse_scan_elf_slacks(
     }
 }
 
-static size_t synapse_build_bootstrapper(uint8_t *out, uint64_t state_va) {
+static size_t synapse_build_bootstrapper(uint8_t *out, uint64_t state_va, uint32_t init_sz) {
     uint32_t prot_rw = (uint32_t)(PROT_READ | PROT_WRITE);
     uint32_t map_flags = (uint32_t)(MAP_PRIVATE | MAP_ANON);
     size_t p = 0;
@@ -2048,8 +2048,8 @@ static size_t synapse_build_bootstrapper(uint8_t *out, uint64_t state_va) {
     out[p++] = 0x41; out[p++] = 0x53; /* push r11 */
     out[p++] = 0x48; out[p++] = 0x83; out[p++] = 0xEC; out[p++] = 0x08; /* sub rsp, 8 */
 
-    /* mov esi, 0x02000000 (32 MB -> 8 MB -> 4 MB -> 1 MB -> 512 KB fallback) */
-    out[p++] = 0xBE; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x02;
+    /* mov esi, init_sz (e.g. 4 MB -> 2 MB -> 1 MB -> 512 KB fallback) */
+    out[p++] = 0xBE; memcpy(out + p, &init_sz, 4); p += 4;
 
     size_t retry_off = p;
     /* mov dword ptr [rsp], esi */
@@ -2086,12 +2086,7 @@ static size_t synapse_build_bootstrapper(uint8_t *out, uint64_t state_va) {
     out[p++] = 0x75; out[p++] = 0x02;
     /* shr esi, 1 */
     out[p++] = 0xD1; out[p++] = 0xEE;
-    /* cmp esi, 0x00200000 (2 MB -> skip to 1 MB) */
-    out[p++] = 0x81; out[p++] = 0xFE; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x20; out[p++] = 0x00;
-    /* jne check_min (+2) */
-    out[p++] = 0x75; out[p++] = 0x02;
-    /* shr esi, 1 */
-    out[p++] = 0xD1; out[p++] = 0xEE;
+
     /* check_min: cmp esi, 0x00080000 (512 KB) */
     out[p++] = 0x81; out[p++] = 0xFE; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x08; out[p++] = 0x00;
     /* jae retry_mmap */
@@ -4032,7 +4027,8 @@ static void *bridge_thread_fn(void *arg) {
 
                                 uint8_t boot[192];
                                 memset(boot, 0xCC, sizeof(boot));
-                                size_t boot_len = synapse_build_bootstrapper(boot, state_va);
+                                uint32_t init_arena_sz = have_rx ? (4U * 1024U * 1024U) : (1U * 1024U * 1024U);
+                                size_t boot_len = synapse_build_bootstrapper(boot, state_va, init_arena_sz);
 
                                 if (!code_rx_ok ||
                                     mdbg_copyin(gpid, &st_init, (intptr_t)state_va, sizeof(st_init)) != 0 ||
@@ -4129,6 +4125,11 @@ static void *bridge_thread_fn(void *arg) {
                                                 }
                                                 /* Now allocate separate arena_rw (0x3) via second bootstrapper pass */
                                                 if (arena_rx_ok && synapse_is_pid_alive(gpid)) {
+                                                    boot_len = synapse_build_bootstrapper(boot, state_va, 4U * 1024U * 1024U);
+                                                    if (code_needs_rx) {
+                                                        kernel_set_vmem_protection(gpid, rodata_pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ | PROT_WRITE);
+                                                    }
+                                                    mdbg_copyin(gpid, boot, (intptr_t)code_va, boot_len);
                                                     SynapseState st_rw_init;
                                                     memset(&st_rw_init, 0, sizeof(st_rw_init));
                                                     st_rw_init.mmap_addr = mmap_addr;
@@ -4394,10 +4395,17 @@ static void *bridge_thread_fn(void *arg) {
                                                g_synapse_last_arena.arena_size >= SYNAPSE_ARENA_RX_SIZE + (uint64_t)orig_cap_sz) {
                                         int tail_prot = 0;
                                         uint64_t tail_va = arena_rx + SYNAPSE_ARENA_RX_SIZE;
-                                        if (synapse_query_arena_vmmap(gpid, tail_va, orig_cap_sz, &tail_prot) &&
-                                            (tail_prot & 3) == 3 && !(tail_prot & 4)) {
-                                            orig_cap_va = tail_va;
-                                            rw_fits = 1;
+                                        if (synapse_query_arena_vmmap(gpid, tail_va, orig_cap_sz, &tail_prot)) {
+                                            if ((tail_prot & 3) != 3 || (tail_prot & 4)) {
+                                                if (kernel_set_vmem_protection(gpid, (intptr_t)tail_va, orig_cap_sz, PROT_READ | PROT_WRITE) != 0) {
+                                                    kernel_mprotect(gpid, (intptr_t)tail_va, orig_cap_sz, PROT_READ | PROT_WRITE);
+                                                }
+                                                synapse_query_arena_vmmap(gpid, tail_va, orig_cap_sz, &tail_prot);
+                                            }
+                                            if ((tail_prot & 3) == 3 && !(tail_prot & 4)) {
+                                                orig_cap_va = tail_va;
+                                                rw_fits = 1;
+                                            }
                                         }
                                     }
                                     st_init->font_gfx_size = (uint32_t)FONT_LIB_EFIGS_AR_GFX_LEN;
