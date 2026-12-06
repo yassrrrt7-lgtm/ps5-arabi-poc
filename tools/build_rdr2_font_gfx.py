@@ -19,7 +19,26 @@ from fontTools.pens.basePen import BasePen
 from fontTools.ttLib import TTFont
 
 DEFAULT_FONT_PATH = os.path.join("assets", "fonts", "ArabiUniversal-GameMaster.ttf")
-DEFAULT_EXPORT_NAMES = ["$body", "$body1", "$title", "$Font5", "$util"]
+DEFAULT_EXPORT_NAMES = [
+    "$body",
+    "$body1",
+    "$body2",
+    "$title",
+    "$Font5",
+    "$Font5_limited",
+    "$util",
+    "$chalk",
+    "$catalog1",
+    "$catalog2",
+    "$catalog3",
+    "$catalog4",
+    "$wantedPostersGeneric",
+    "$SOCIAL_CLUB_COND_REG",
+    "$gamername",
+    "$FixedWidthNumbers",
+    "$handwritten",
+    "$RockstarTAG",
+]
 SWF_EM_SQUARE = 20480  # DefineFont3 uses 1024 * 20 twips
 
 
@@ -338,6 +357,9 @@ def build_font_gfx(
     body = bytearray()
     body += encode_rect(0, 1280 * 20, 0, 720 * 20)
     body += struct.pack("<HH", 30 << 8, 1)  # FrameRate 30.0, FrameCount 1
+    # Tag 1000 (ExporterInfo): required first tag for GFX files (Version 0x0300..0x0400)
+    exp_info = struct.pack("<HIHBB", 0x0300, 0, 0, 0, 0)
+    body += make_swf_tag(1000, exp_info)
     body += df3_tags                        # DefineFont3 x N
     body += make_swf_tag(56, exp_payload)   # ExportAssets
     body += struct.pack("<H", 1 << 6)       # ShowFrame (Tag 1, len 0)

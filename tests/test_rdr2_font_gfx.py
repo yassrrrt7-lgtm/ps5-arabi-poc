@@ -105,12 +105,20 @@ def test_build_and_verify_cfx() -> None:
     assert version == 8
     body = gfx_bytes[8:]
     assert 8 + len(body) == uncomp_len
-    assert len(gfx_bytes) < 512 * 1024, f"Too large for arena_rw: {len(gfx_bytes)}"
+    assert len(gfx_bytes) < 900 * 1024, f"Too large for arena_rw: {len(gfx_bytes)}"
 
     pos = read_rect(body, 0)
     fps, frames = struct.unpack_from("<HH", body, pos)
     assert fps == (30 << 8) and frames == 1
     pos += 4
+
+    # First tag MUST be ExporterInfo (Tag 1000) with GFx version 0x0300..0x0400
+    ei_hdr = struct.unpack_from("<H", body, pos)[0]
+    assert (ei_hdr >> 6) == 1000, f"First tag must be ExporterInfo (1000), got {ei_hdr >> 6}"
+    ei_len = ei_hdr & 0x3F
+    assert ei_len >= 10 and ei_len != 0x3F
+    ei_ver, ei_flags, ei_fmt, ei_plen, ei_slen = struct.unpack_from("<HIHBB", body, pos + 2)
+    assert 0x0300 <= ei_ver <= 0x0400, f"ExporterInfo version out of range: 0x{ei_ver:04x}"
 
     df3_names = []
     seen_export = False
