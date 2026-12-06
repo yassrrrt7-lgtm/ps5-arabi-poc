@@ -1253,6 +1253,32 @@ async def api_ps5_afr_hook(body: dict = None):
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@app.post("/api/ps5/dump_eboot")
+async def api_ps5_dump_eboot(body: dict = None):
+    try:
+        tid = (body or {}).get("title_id", "") if isinstance(body, dict) else ""
+        return await asyncio.to_thread(bridge.dump_eboot_mem, tid)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.post("/api/ps5/synapse_arena_test")
+async def api_ps5_synapse_arena_test(body: dict = None):
+    try:
+        tid = (body or {}).get("title_id", "") if isinstance(body, dict) else ""
+        return await asyncio.to_thread(bridge.synapse_arena_test, tid)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/ps5/xray_probe")
+async def api_ps5_xray_probe(title_id: str = ""):
+    try:
+        return await asyncio.to_thread(bridge.xray_probe, title_id)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.get("/api/ps5/pkg_stat")
 async def api_ps5_pkg_stat(title_id: str = ""):
     try:

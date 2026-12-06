@@ -5,6 +5,7 @@
  */
 #include <arpa/inet.h>
 #include <dirent.h>
+#include <elf.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <netdb.h>
@@ -15,6 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/proc.h>
 #include <sys/socket.h>
@@ -1240,6 +1242,299 @@ static int connect_with_timeout(int sock, const struct sockaddr *sa, socklen_t s
 
     fcntl(sock, F_SETFL, flags);
     return 0;
+}
+
+/* ==================== ARABI-SYNAPSE v3.5 Phase 1 Hardened Helpers ==================== */
+#define SYNAPSE_PAGE_SIZE 0x4000ULL
+#define SYNAPSE_ARENA_TOTAL (32ULL * 1024ULL * 1024ULL)
+#define SYNAPSE_ARENA_RX_SIZE (256ULL * 1024ULL)
+#define SYNAPSE_CODE_MIN_SLACK 160ULL
+#define SYNAPSE_STATE_MIN_SLACK 64ULL
+#define SYNAPSE_MAX_DISABLED 16
+
+typedef struct __attribute__((packed)) {
+    uint64_t state;      /* +0x00: 0=idle, 1=busy, 2=done */
+    uint64_t arena_base; /* +0x08: mmap result */
+    uint64_t mmap_addr;  /* +0x10: libkernel mmap address */
+    uint64_t orig_func;  /* +0x18: original GOT target */
+    uint64_t call_count; /* +0x20: diagnostic call counter */
+    uint64_t reserved[3];/* +0x28..0x3F (total 64 bytes) */
+} SynapseState;
+
+typedef struct {
+    char title_id[16];
+    char reason[128];
+    time_t disabled_at;
+} SynapseDisabledEntry;
+
+static pthread_mutex_t g_synapse_wd_lock = PTHREAD_MUTEX_INITIALIZER;
+static SynapseDisabledEntry g_synapse_disabled[SYNAPSE_MAX_DISABLED];
+static int g_synapse_disabled_cnt = 0;
+
+static int synapse_is_pid_alive(pid_t pid) {
+    if (pid <= 0) return 0;
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+    struct kinfo_proc ki;
+    size_t sz = sizeof(ki);
+    if (sysctl(mib, 4, &ki, &sz, NULL, 0) != 0 || sz == 0) return 0;
+    return (ki.ki_pid == pid) ? 1 : 0;
+}
+
+static void synapse_disable_title(const char *tid, const char *reason) {
+    if (!tid || !tid[0]) return;
+    pthread_mutex_lock(&g_synapse_wd_lock);
+    for (int i = 0; i < g_synapse_disabled_cnt; i++) {
+        if (strcmp(g_synapse_disabled[i].title_id, tid) == 0) {
+            snprintf(g_synapse_disabled[i].reason, sizeof(g_synapse_disabled[i].reason), "%s", reason);
+            g_synapse_disabled[i].disabled_at = time(NULL);
+            pthread_mutex_unlock(&g_synapse_wd_lock);
+            return;
+        }
+    }
+    if (g_synapse_disabled_cnt < SYNAPSE_MAX_DISABLED) {
+        snprintf(g_synapse_disabled[g_synapse_disabled_cnt].title_id, 16, "%s", tid);
+        snprintf(g_synapse_disabled[g_synapse_disabled_cnt].reason, 128, "%s", reason);
+        g_synapse_disabled[g_synapse_disabled_cnt].disabled_at = time(NULL);
+        g_synapse_disabled_cnt++;
+    }
+    pthread_mutex_unlock(&g_synapse_wd_lock);
+}
+
+static int synapse_is_disabled(const char *tid, char *reason_out, size_t rsz) {
+    if (!tid || !tid[0]) return 0;
+    pthread_mutex_lock(&g_synapse_wd_lock);
+    for (int i = 0; i < g_synapse_disabled_cnt; i++) {
+        if (strcmp(g_synapse_disabled[i].title_id, tid) == 0) {
+            if (reason_out && rsz > 0) {
+                snprintf(reason_out, rsz, "%s", g_synapse_disabled[i].reason);
+            }
+            pthread_mutex_unlock(&g_synapse_wd_lock);
+            return 1;
+        }
+    }
+    pthread_mutex_unlock(&g_synapse_wd_lock);
+    return 0;
+}
+
+typedef struct {
+    pid_t pid;
+    char title_id[16];
+} SynapseWatchdogArg;
+
+static void *synapse_watchdog_thread(void *arg) {
+    SynapseWatchdogArg *wa = (SynapseWatchdogArg *)arg;
+    pid_t pid = wa->pid;
+    char tid[16];
+    snprintf(tid, sizeof(tid), "%s", wa->title_id);
+    free(wa);
+    for (int i = 0; i < 40; i++) {
+        usleep(250000);
+        if (!synapse_is_pid_alive(pid)) {
+            synapse_disable_title(tid, "10s Watchdog: game pid exited after SYNAPSE_ARENA_TEST");
+            break;
+        }
+    }
+    return NULL;
+}
+
+static int synapse_find_eboot_base(pid_t game_pid, uint64_t *mapbase_out, Elf64_Ehdr *ehdr_out, char *err_out, size_t err_sz) {
+    uint32_t h_eboot = 0;
+    uint64_t mb = 0;
+    if (kernel_dynlib_handle(game_pid, "eboot.bin", &h_eboot) == 0 && h_eboot != 0) {
+        intptr_t p = kernel_dynlib_mapbase_addr(game_pid, h_eboot);
+        if (p > 0) mb = (uint64_t)p;
+    }
+    if (mb == 0) {
+        int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, game_pid};
+        size_t vmsz = 0;
+        if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) == 0 && vmsz > 0) {
+            void *vmbuf = malloc(vmsz);
+            if (vmbuf) {
+                if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
+                    for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz;) {
+                        struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+                        if (kve->kve_structsize <= 0) break;
+                        vp += kve->kve_structsize;
+                        if (strstr(kve->kve_path, "eboot.bin") != NULL ||
+                            (kve->kve_start > 0 && kve->kve_start < 0x100000000ULL && (kve->kve_protection & KVME_PROT_READ))) {
+                            Elf64_Ehdr probe;
+                            if (mdbg_copyout(game_pid, (intptr_t)kve->kve_start, &probe, sizeof(probe)) == 0 &&
+                                probe.e_ident[EI_MAG0] == ELFMAG0 && probe.e_ident[EI_MAG1] == ELFMAG1 &&
+                                probe.e_ident[EI_MAG2] == ELFMAG2 && probe.e_ident[EI_MAG3] == ELFMAG3) {
+                                mb = kve->kve_start;
+                                break;
+                            }
+                        }
+                    }
+                }
+                free(vmbuf);
+            }
+        }
+    }
+    if (mb == 0) {
+        snprintf(err_out, err_sz, "eboot.bin mapbase not found");
+        return -1;
+    }
+    Elf64_Ehdr eh;
+    if (mdbg_copyout(game_pid, (intptr_t)mb, &eh, sizeof(eh)) != 0) {
+        snprintf(err_out, err_sz, "mdbg_copyout eboot ELF header failed (errno=%d)", errno);
+        return -1;
+    }
+    if (eh.e_ident[EI_MAG0] != ELFMAG0 || eh.e_ident[EI_MAG1] != ELFMAG1 ||
+        eh.e_ident[EI_MAG2] != ELFMAG2 || eh.e_ident[EI_MAG3] != ELFMAG3) {
+        snprintf(err_out, err_sz, "invalid ELF magic at mapbase 0x%llx", (unsigned long long)mb);
+        return -1;
+    }
+    if (eh.e_phnum == 0 || eh.e_phnum > 64) {
+        snprintf(err_out, err_sz, "invalid e_phnum=%u", (unsigned)eh.e_phnum);
+        return -1;
+    }
+    *mapbase_out = mb;
+    if (ehdr_out) *ehdr_out = eh;
+    return 0;
+}
+
+static void synapse_scan_elf_slacks(
+    pid_t game_pid, uint64_t mod_base,
+    uint64_t *code_va_out, int *code_needs_rx_out, uint64_t *code_slack_out,
+    uint64_t *state_va_out, uint64_t *state_slack_out
+) {
+    Elf64_Ehdr eh;
+    if (mdbg_copyout(game_pid, (intptr_t)mod_base, &eh, sizeof(eh)) != 0) return;
+    if (eh.e_ident[EI_MAG0] != ELFMAG0 || eh.e_ident[EI_MAG1] != ELFMAG1 ||
+        eh.e_ident[EI_MAG2] != ELFMAG2 || eh.e_ident[EI_MAG3] != ELFMAG3) return;
+    if (eh.e_phnum == 0 || eh.e_phnum > 64) return;
+
+    Elf64_Phdr phdrs[64];
+    if (mdbg_copyout(game_pid, (intptr_t)(mod_base + eh.e_phoff), phdrs,
+                     (size_t)eh.e_phnum * sizeof(Elf64_Phdr)) != 0) return;
+
+    /* Pass 1: .text tail (already RX, zero mprotect) + RW mathematical page-alignment slack after (p_vaddr + p_memsz) */
+    for (int i = 0; i < eh.e_phnum; i++) {
+        if (phdrs[i].p_type != PT_LOAD || phdrs[i].p_memsz == 0) continue;
+        uint64_t seg_va = (eh.e_type == ET_EXEC) ? phdrs[i].p_vaddr : (mod_base + phdrs[i].p_vaddr);
+        uint64_t end_mem = (seg_va + phdrs[i].p_memsz + 15ULL) & ~15ULL;
+        uint64_t end_fil = (seg_va + phdrs[i].p_filesz + 15ULL) & ~15ULL;
+        uint64_t start_align = (end_mem > end_fil) ? end_mem : end_fil;
+        uint64_t page_end = (seg_va + phdrs[i].p_memsz + (SYNAPSE_PAGE_SIZE - 1ULL)) & ~(SYNAPSE_PAGE_SIZE - 1ULL);
+        uint64_t slack = (page_end > start_align) ? (page_end - start_align) : 0;
+
+        if (*code_va_out == 0 && (phdrs[i].p_flags & PF_X) && !(phdrs[i].p_flags & PF_W)) {
+            if (slack >= SYNAPSE_CODE_MIN_SLACK) {
+                *code_va_out = start_align;
+                *code_needs_rx_out = 0;
+                *code_slack_out = slack;
+            }
+        }
+        if (*state_va_out == 0 && (phdrs[i].p_flags & PF_R) && (phdrs[i].p_flags & PF_W)) {
+            /* Strictly mathematical page-alignment slack after (p_vaddr + p_memsz) up to 0x4000, never inside live .bss */
+            uint64_t rw_slack = (page_end > end_mem) ? (page_end - end_mem) : 0;
+            if (rw_slack >= SYNAPSE_STATE_MIN_SLACK) {
+                *state_va_out = end_mem;
+                *state_slack_out = rw_slack;
+            }
+        }
+    }
+
+    /* Pass 2: if .text lacked >= 160B slack, check .rodata tail (PROT_READ only, last page promoted to RX=5) */
+    if (*code_va_out == 0) {
+        for (int i = 0; i < eh.e_phnum; i++) {
+            if (phdrs[i].p_type != PT_LOAD || phdrs[i].p_memsz == 0) continue;
+            if ((phdrs[i].p_flags & PF_R) && !(phdrs[i].p_flags & PF_W) && !(phdrs[i].p_flags & PF_X)) {
+                uint64_t seg_va = (eh.e_type == ET_EXEC) ? phdrs[i].p_vaddr : (mod_base + phdrs[i].p_vaddr);
+                uint64_t end_mem = (seg_va + phdrs[i].p_memsz + 15ULL) & ~15ULL;
+                uint64_t page_end = (seg_va + phdrs[i].p_memsz + (SYNAPSE_PAGE_SIZE - 1ULL)) & ~(SYNAPSE_PAGE_SIZE - 1ULL);
+                uint64_t slack = (page_end > end_mem) ? (page_end - end_mem) : 0;
+                if (slack >= SYNAPSE_CODE_MIN_SLACK) {
+                    *code_va_out = end_mem;
+                    *code_needs_rx_out = 1;
+                    *code_slack_out = slack;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+static size_t synapse_build_bootstrapper(uint8_t *out, uint64_t state_va) {
+    uint32_t prot_rw = (uint32_t)(PROT_READ | PROT_WRITE);
+    uint32_t map_flags = (uint32_t)(MAP_PRIVATE | MAP_ANON);
+    size_t p = 0;
+
+    /* movabs r11, state_va */
+    out[p++] = 0x49; out[p++] = 0xBB;
+    memcpy(out + p, &state_va, 8); p += 8;
+    /* lock inc qword ptr [r11 + 0x20] */
+    out[p++] = 0xF0; out[p++] = 0x49; out[p++] = 0xFF; out[p++] = 0x43; out[p++] = 0x20;
+    /* cmp qword ptr [r11], 0 */
+    out[p++] = 0x49; out[p++] = 0x83; out[p++] = 0x3B; out[p++] = 0x00;
+    /* jne fast_exit (+17) */
+    out[p++] = 0x75; out[p++] = 0x11;
+    /* push rax */
+    out[p++] = 0x50;
+    /* xor eax, eax */
+    out[p++] = 0x31; out[p++] = 0xC0;
+    /* mov r10d, 1 */
+    out[p++] = 0x41; out[p++] = 0xBA;
+    out[p++] = 0x01; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x00;
+    /* lock cmpxchg qword ptr [r11], r10 */
+    out[p++] = 0xF0; out[p++] = 0x4D; out[p++] = 0x0F; out[p++] = 0xB1; out[p++] = 0x13;
+    /* je winner (+5) */
+    out[p++] = 0x74; out[p++] = 0x05;
+    /* pop rax */
+    out[p++] = 0x58;
+    /* fast_exit: jmp qword ptr [r11 + 0x18] */
+    out[p++] = 0x41; out[p++] = 0xFF; out[p++] = 0x63; out[p++] = 0x18;
+
+    /* winner: (RSP is 16-byte aligned from push rax) */
+    out[p++] = 0x57; /* push rdi */
+    out[p++] = 0x56; /* push rsi */
+    out[p++] = 0x52; /* push rdx */
+    out[p++] = 0x51; /* push rcx */
+    out[p++] = 0x41; out[p++] = 0x50; /* push r8 */
+    out[p++] = 0x41; out[p++] = 0x51; /* push r9 */
+    out[p++] = 0x41; out[p++] = 0x53; /* push r11 */
+    out[p++] = 0x48; out[p++] = 0x83; out[p++] = 0xEC; out[p++] = 0x08; /* sub rsp, 8 */
+
+    /* xor edi, edi */
+    out[p++] = 0x31; out[p++] = 0xFF;
+    /* mov esi, 0x02000000 (32 MB) */
+    out[p++] = 0xBE; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x02;
+    /* mov edx, PROT_READ|PROT_WRITE */
+    out[p++] = 0xBA; memcpy(out + p, &prot_rw, 4); p += 4;
+    /* mov ecx, MAP_PRIVATE|MAP_ANON */
+    out[p++] = 0xB9; memcpy(out + p, &map_flags, 4); p += 4;
+    /* mov r8, -1 */
+    out[p++] = 0x49; out[p++] = 0xC7; out[p++] = 0xC0;
+    out[p++] = 0xFF; out[p++] = 0xFF; out[p++] = 0xFF; out[p++] = 0xFF;
+    /* xor r9d, r9d */
+    out[p++] = 0x45; out[p++] = 0x31; out[p++] = 0xC9;
+    /* mov rax, [r11 + 0x10] */
+    out[p++] = 0x49; out[p++] = 0x8B; out[p++] = 0x43; out[p++] = 0x10;
+    /* call rax */
+    out[p++] = 0xFF; out[p++] = 0xD0;
+    /* mov r11, [rsp + 8] */
+    out[p++] = 0x4C; out[p++] = 0x8B; out[p++] = 0x5C; out[p++] = 0x24; out[p++] = 0x08;
+    /* mov [r11 + 0x08], rax */
+    out[p++] = 0x49; out[p++] = 0x89; out[p++] = 0x43; out[p++] = 0x08;
+    /* mov qword ptr [r11], 2 */
+    out[p++] = 0x49; out[p++] = 0xC7; out[p++] = 0x03;
+    out[p++] = 0x02; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x00;
+
+    /* add rsp, 8 */
+    out[p++] = 0x48; out[p++] = 0x83; out[p++] = 0xC4; out[p++] = 0x08;
+    out[p++] = 0x41; out[p++] = 0x5B; /* pop r11 */
+    out[p++] = 0x41; out[p++] = 0x59; /* pop r9 */
+    out[p++] = 0x41; out[p++] = 0x58; /* pop r8 */
+    out[p++] = 0x59; /* pop rcx */
+    out[p++] = 0x5A; /* pop rdx */
+    out[p++] = 0x5E; /* pop rsi */
+    out[p++] = 0x5F; /* pop rdi */
+    out[p++] = 0x58; /* pop rax */
+    /* jmp qword ptr [r11 + 0x18] */
+    out[p++] = 0x41; out[p++] = 0xFF; out[p++] = 0x63; out[p++] = 0x18;
+
+    return p;
 }
 
 static void *bridge_thread_fn(void *arg) {
@@ -2505,6 +2800,588 @@ static void *bridge_thread_fn(void *arg) {
                         snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}\n", err[0] ? err : "afr_install_hooks failed");
                     }
                     send_all(sock, resp, strlen(resp));
+                }
+            } else if (strcmp(cmd, "DUMP_EBOOT_MEM") == 0) {
+                char req_tid[64] = "", found_tid[16] = "";
+                json_get_str(line, "title_id", req_tid, sizeof(req_tid));
+                pid_t gpid = afr_find_game_pid(req_tid, found_tid, sizeof(found_tid));
+                if (gpid <= 0) {
+                    const char *err = "{\"ok\":false,\"error\":\"no running game (PPSA/CUSA) found\"}\n";
+                    send_all(sock, err, strlen(err));
+                } else {
+                    uint64_t mapbase = 0;
+                    Elf64_Ehdr ehdr;
+                    char err_msg[128] = "";
+                    if (synapse_find_eboot_base(gpid, &mapbase, &ehdr, err_msg, sizeof(err_msg)) != 0) {
+                        char resp[256];
+                        snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}\n", err_msg);
+                        send_all(sock, resp, strlen(resp));
+                    } else {
+                        Elf64_Phdr phdrs[64];
+                        size_t ph_bytes = (size_t)ehdr.e_phnum * sizeof(Elf64_Phdr);
+                        if (mdbg_copyout(gpid, (intptr_t)(mapbase + ehdr.e_phoff), phdrs, ph_bytes) != 0) {
+                            const char *err = "{\"ok\":false,\"error\":\"mdbg_copyout phdrs failed\"}\n";
+                            send_all(sock, err, strlen(err));
+                        } else {
+                            int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, gpid};
+                            size_t vmsz = 0;
+                            void *vmbuf = NULL;
+                            if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) == 0 && vmsz > 0) {
+                                vmbuf = malloc(vmsz);
+                                if (vmbuf && sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) != 0) {
+                                    free(vmbuf);
+                                    vmbuf = NULL;
+                                }
+                            }
+
+                            char init_hdr[512];
+                            size_t hdr_blob_len = sizeof(Elf64_Ehdr) + ph_bytes;
+                            snprintf(init_hdr, sizeof(init_hdr),
+                                     "{\"ok\":true,\"phase\":\"init\",\"title_id\":\"%s\",\"pid\":%d,"
+                                     "\"mapbase\":\"0x%llx\",\"e_type\":%u,\"e_phoff\":%llu,"
+                                     "\"e_phentsize\":%u,\"e_phnum\":%u,\"bin_len\":%zu}\n",
+                                     found_tid, (int)gpid, (unsigned long long)mapbase,
+                                     (unsigned)ehdr.e_type, (unsigned long long)ehdr.e_phoff,
+                                     (unsigned)ehdr.e_phentsize, (unsigned)ehdr.e_phnum, hdr_blob_len);
+                            int stream_err = 0;
+                            if (send_all(sock, init_hdr, strlen(init_hdr)) != 0 ||
+                                send_all(sock, &ehdr, sizeof(Elf64_Ehdr)) != 0 ||
+                                send_all(sock, phdrs, ph_bytes) != 0) {
+                                stream_err = 1;
+                            }
+
+                            uint64_t total_streamed = 0;
+                            for (int i = 0; !stream_err && i < (int)ehdr.e_phnum; i++) {
+                                uint64_t seg_va = (ehdr.e_type == ET_EXEC)
+                                    ? phdrs[i].p_vaddr
+                                    : (mapbase + phdrs[i].p_vaddr);
+                                int vm_prot = -1;
+                                uint64_t vm_start = 0, vm_end = 0;
+                                if (vmbuf) {
+                                    for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz;) {
+                                        struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+                                        if (kve->kve_structsize <= 0) break;
+                                        vp += kve->kve_structsize;
+                                        if (seg_va >= kve->kve_start && seg_va < kve->kve_end) {
+                                            vm_prot = kve->kve_protection;
+                                            vm_start = kve->kve_start;
+                                            vm_end = kve->kve_end;
+                                            break;
+                                        }
+                                    }
+                                }
+
+                                int readable = 1;
+                                int seg_errno = 0;
+                                uint64_t bytes_read = 0;
+                                if (phdrs[i].p_type == PT_LOAD && phdrs[i].p_filesz > 0) {
+                                    uint64_t fsz = phdrs[i].p_filesz;
+                                    for (uint64_t off = 0; off < fsz; off += CHUNK_BUF_SIZE) {
+                                        size_t to_rd = CHUNK_BUF_SIZE;
+                                        if (off + to_rd > fsz) to_rd = (size_t)(fsz - off);
+                                        errno = 0;
+                                        if (mdbg_copyout(gpid, (intptr_t)(seg_va + off), io_buf, to_rd) != 0) {
+                                            seg_errno = errno ? errno : EFAULT;
+                                            readable = 0;
+                                            break;
+                                        }
+                                        char chdr[160];
+                                        snprintf(chdr, sizeof(chdr),
+                                                 "{\"phase\":\"chunk\",\"seg\":%d,\"offset\":%llu,\"bin_len\":%zu}\n",
+                                                 i, (unsigned long long)off, to_rd);
+                                        if (send_all(sock, chdr, strlen(chdr)) != 0 ||
+                                            send_all(sock, io_buf, to_rd) != 0) {
+                                            stream_err = 1;
+                                            break;
+                                        }
+                                        bytes_read += to_rd;
+                                        total_streamed += to_rd;
+                                        last_rx = time(NULL);
+                                    }
+                                } else {
+                                    readable = (vm_prot >= 0 && (vm_prot & KVME_PROT_READ)) ? 1 : 0;
+                                }
+
+                                if (stream_err) break;
+                                char sd[512];
+                                snprintf(sd, sizeof(sd),
+                                         "{\"phase\":\"seg_done\",\"seg\":%d,\"p_type\":%u,\"p_flags\":%u,"
+                                         "\"p_offset\":%llu,\"p_vaddr\":\"0x%llx\",\"seg_va\":\"0x%llx\","
+                                         "\"p_filesz\":%llu,\"p_memsz\":%llu,\"p_align\":%llu,"
+                                         "\"vm_prot\":%d,\"vm_start\":\"0x%llx\",\"vm_end\":\"0x%llx\","
+                                         "\"readable\":%s,\"errno\":%d,\"bytes_read\":%llu}\n",
+                                         i, (unsigned)phdrs[i].p_type, (unsigned)phdrs[i].p_flags,
+                                         (unsigned long long)phdrs[i].p_offset,
+                                         (unsigned long long)phdrs[i].p_vaddr,
+                                         (unsigned long long)seg_va,
+                                         (unsigned long long)phdrs[i].p_filesz,
+                                         (unsigned long long)phdrs[i].p_memsz,
+                                         (unsigned long long)phdrs[i].p_align,
+                                         vm_prot, (unsigned long long)vm_start, (unsigned long long)vm_end,
+                                         readable ? "true" : "false", seg_errno,
+                                         (unsigned long long)bytes_read);
+                                if (send_all(sock, sd, strlen(sd)) != 0) {
+                                    stream_err = 1;
+                                    break;
+                                }
+                            }
+                            if (vmbuf) free(vmbuf);
+                            if (stream_err) break;
+                            char done_line[128];
+                            snprintf(done_line, sizeof(done_line),
+                                     "{\"phase\":\"done\",\"ok\":true,\"total_bytes\":%llu}\n",
+                                     (unsigned long long)total_streamed);
+                            if (send_all(sock, done_line, strlen(done_line)) != 0) break;
+                            last_rx = time(NULL);
+                        }
+                    }
+                }
+            } else if (strcmp(cmd, "XRAY_PROBE") == 0) {
+                char req_tid[64] = "", found_tid[16] = "";
+                json_get_str(line, "title_id", req_tid, sizeof(req_tid));
+                pid_t gpid = afr_find_game_pid(req_tid, found_tid, sizeof(found_tid));
+                if (gpid <= 0) {
+                    const char *err = "{\"ok\":false,\"error\":\"no running game (PPSA/CUSA) found\"}\n";
+                    send_all(sock, err, strlen(err));
+                } else {
+                    const char *key_libs[11] = {
+                        "libkernel.sprx", "libc.prx", "libSceLibcInternal.sprx",
+                        "libSceFios2.sprx", "libSceAmpr.sprx", "libSceZlib.sprx",
+                        "libSceFont.sprx", "libSceFontFt.sprx", "Il2CppUserAssemblies.prx",
+                        "libkernel_web.sprx", "libkernel_sys.sprx"
+                    };
+                    uint32_t lib_handles[11] = {0};
+                    uint64_t lib_bases[11] = {0};
+                    for (int li = 0; li < 11; li++) {
+                        if (kernel_dynlib_handle(gpid, key_libs[li], &lib_handles[li]) == 0 && lib_handles[li] != 0) {
+                            intptr_t mb = kernel_dynlib_mapbase_addr(gpid, lib_handles[li]);
+                            if (mb > 0) lib_bases[li] = (uint64_t)mb;
+                        }
+                    }
+                    uint32_t hk = lib_handles[0] ? lib_handles[0] : (lib_handles[9] ? lib_handles[9] : lib_handles[10]);
+                    uint32_t hc = lib_handles[1] ? lib_handles[1] : lib_handles[2];
+
+                    typedef struct {
+                        const char *name;
+                        uint64_t addr;
+                        int got_count;
+                    } XraySym;
+                    XraySym syms[16] = {
+                        {"open", 0, 0}, {"_open", 0, 0}, {"sceKernelOpen", 0, 0},
+                        {"pread", 0, 0}, {"preadv", 0, 0}, {"sceKernelPread", 0, 0},
+                        {"stat", 0, 0}, {"sceKernelStat", 0, 0}, {"fopen", 0, 0},
+                        {"sceFiosFHOpenSync", 0, 0}, {"sceFiosFHReadSync", 0, 0}, {"sceFiosFHGetSize", 0, 0},
+                        {"sceFontOpenFontMemory", 0, 0}, {"sceFontOpenFontFile", 0, 0},
+                        {"sceZlibInflate", 0, 0}, {"libSceAmpr", 0, 0}
+                    };
+                    if (hk) {
+                        const char *kn[8] = {"open", "_open", "sceKernelOpen", "pread", "preadv", "sceKernelPread", "stat", "sceKernelStat"};
+                        for (int i = 0; i < 8; i++) {
+                            intptr_t p = kernel_dynlib_dlsym(gpid, hk, kn[i]);
+                            if (p > 0) syms[i].addr = (uint64_t)p;
+                        }
+                    }
+                    if (hc) {
+                        intptr_t p = kernel_dynlib_dlsym(gpid, hc, "fopen");
+                        if (p > 0) syms[8].addr = (uint64_t)p;
+                        if (syms[6].addr == 0) {
+                            intptr_t ps = kernel_dynlib_dlsym(gpid, hc, "stat");
+                            if (ps > 0) syms[6].addr = (uint64_t)ps;
+                        }
+                    }
+                    if (lib_handles[3]) {
+                        const char *fn[3] = {"sceFiosFHOpenSync", "sceFiosFHReadSync", "sceFiosFHGetSize"};
+                        for (int i = 0; i < 3; i++) {
+                            intptr_t p = kernel_dynlib_dlsym(gpid, lib_handles[3], fn[i]);
+                            if (p > 0) syms[9 + i].addr = (uint64_t)p;
+                        }
+                    }
+                    if (lib_handles[6]) {
+                        intptr_t p1 = kernel_dynlib_dlsym(gpid, lib_handles[6], "sceFontOpenFontMemory");
+                        intptr_t p2 = kernel_dynlib_dlsym(gpid, lib_handles[6], "sceFontOpenFontFile");
+                        if (p1 > 0) syms[12].addr = (uint64_t)p1;
+                        if (p2 > 0) syms[13].addr = (uint64_t)p2;
+                    }
+                    if (lib_handles[5]) {
+                        intptr_t pz = kernel_dynlib_dlsym(gpid, lib_handles[5], "sceZlibInflate");
+                        if (pz > 0) syms[14].addr = (uint64_t)pz;
+                    }
+                    uint64_t ampr_addrs[4] = {0};
+                    int ampr_cnt = 0;
+                    if (lib_handles[4]) {
+                        const char *an[4] = {
+                            "sceAmprAprCommandBufferSubmit", "sceAmprAprWait",
+                            "sceAmprAprGetStatus", "sceAmprGnmSubmitCommandBuffers"
+                        };
+                        for (int i = 0; i < 4; i++) {
+                            intptr_t pa = kernel_dynlib_dlsym(gpid, lib_handles[4], an[i]);
+                            if (pa > 0) ampr_addrs[ampr_cnt++] = (uint64_t)pa;
+                        }
+                        if (ampr_cnt > 0) syms[15].addr = ampr_addrs[0];
+                    }
+
+                    char extra_prx[32][128];
+                    int extra_prx_cnt = 0;
+                    int has_scaleform = 0;
+                    int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, gpid};
+                    size_t vmsz = 0;
+                    if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) == 0 && vmsz > 0) {
+                        void *vmbuf = malloc(vmsz);
+                        if (vmbuf) {
+                            if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
+                                for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz;) {
+                                    struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+                                    if (kve->kve_structsize <= 0) break;
+                                    vp += kve->kve_structsize;
+                                    if (kve->kve_path[0]) {
+                                        if (strstr(kve->kve_path, "Scaleform") || strstr(kve->kve_path, "scaleform"))
+                                            has_scaleform = 1;
+                                        if ((strstr(kve->kve_path, ".prx") || strstr(kve->kve_path, ".sprx")) &&
+                                            extra_prx_cnt < 32) {
+                                            int dup = 0;
+                                            for (int ei = 0; ei < extra_prx_cnt; ei++) {
+                                                if (strcmp(extra_prx[ei], kve->kve_path) == 0) { dup = 1; break; }
+                                            }
+                                            if (!dup) snprintf(extra_prx[extra_prx_cnt++], 128, "%s", kve->kve_path);
+                                        }
+                                    }
+                                    int prot = kve->kve_protection;
+                                    if (!((prot & KVME_PROT_READ) && !(prot & KVME_PROT_EXEC))) continue;
+                                    uint64_t seg_sz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
+                                    if (seg_sz == 0 || seg_sz > 16ULL * 1024 * 1024) continue;
+                                    for (uint64_t off = 0; off < seg_sz; off += CHUNK_BUF_SIZE) {
+                                        size_t to_rd = CHUNK_BUF_SIZE;
+                                        if (off + to_rd > seg_sz) to_rd = (size_t)(seg_sz - off);
+                                        if (mdbg_copyout(gpid, (intptr_t)(kve->kve_start + off), io_buf, to_rd) != 0) break;
+                                        for (size_t b = 0; b + 8 <= to_rd; b += 8) {
+                                            uint64_t val = 0;
+                                            memcpy(&val, io_buf + b, 8);
+                                            if (val < 0x10000ULL) continue;
+                                            for (int si = 0; si < 15; si++) {
+                                                if (syms[si].addr && val == syms[si].addr) syms[si].got_count++;
+                                            }
+                                            for (int ai = 0; ai < ampr_cnt; ai++) {
+                                                if (val == ampr_addrs[ai]) { syms[15].got_count++; break; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            free(vmbuf);
+                        }
+                    }
+
+                    const char *engine = "Unknown";
+                    const char *strategy = "Dump eboot.bin (Gate 1) + inspect GOT I/O & custom engine parsers";
+                    if (lib_handles[8] != 0) {
+                        engine = "Unity IL2CPP";
+                        strategy = "Il2CppUserAssemblies.prx detected: use Addressables/TextMeshPro + Gate 2 Clean-Arena runtime text/font hook";
+                    } else if (has_scaleform) {
+                        engine = "Scaleform";
+                        strategy = "Scaleform GFx detected: target SWF/GFx glyph & DrawText hooks via Clean-Arena";
+                    } else if (g_active_app0[0]) {
+                        char chk[MAX_PATH_LEN];
+                        snprintf(chk, sizeof(chk), "%s/Engine", g_active_app0);
+                        struct stat st;
+                        if (stat(chk, &st) == 0) {
+                            engine = "Unreal";
+                            strategy = "Unreal Engine detected: use .locres UTF-16LE + pakchunk99-ps5_p.pak or FIOS2/IoStore Clean-Arena hook";
+                        } else {
+                            DIR *ad = opendir(g_active_app0);
+                            if (ad) {
+                                struct dirent *ent;
+                                while ((ent = readdir(ad)) != NULL) {
+                                    if (strstr(ent->d_name, ".ipk")) { engine = "UbiArt"; strategy = "UbiArt (.ipk) detected: hook FIOS2/open + live UTF-8/shaper"; break; }
+                                    if (strstr(ent->d_name, ".rpf")) { engine = "RAGE"; strategy = "RAGE (.rpf) detected: use GXT2/YLDB memory scan or Clean-Arena text hook"; break; }
+                                    if (strstr(ent->d_name, "re_chunk")) { engine = "RE Engine"; strategy = "RE Engine detected: target .msg/.pak + Font/Zlib Clean-Arena"; break; }
+                                    if (strstr(ent->d_name, ".pck")) { engine = "Godot"; strategy = "Godot (.pck) detected: use PCK/PO translation + live RTL shaping"; break; }
+                                }
+                                closedir(ad);
+                            }
+                        }
+                    }
+
+                    StrBuf sb = {0};
+                    sb_append(&sb, "{\"ok\":true,\"title_id\":");
+                    sb_append_json_escaped(&sb, found_tid);
+                    char num[128];
+                    snprintf(num, sizeof(num), ",\"pid\":%d,\"engine\":", (int)gpid);
+                    sb_append(&sb, num);
+                    sb_append_json_escaped(&sb, engine);
+                    sb_append(&sb, ",\"recommended_strategy\":");
+                    sb_append_json_escaped(&sb, strategy);
+                    sb_append(&sb, ",\"libraries\":[");
+                    for (int li = 0; li < 11; li++) {
+                        if (li > 0) sb_append(&sb, ",");
+                        sb_append(&sb, "{\"name\":");
+                        sb_append_json_escaped(&sb, key_libs[li]);
+                        snprintf(num, sizeof(num), ",\"loaded\":%s,\"handle\":%u,\"mapbase\":\"0x%llx\"}",
+                                 lib_handles[li] ? "true" : "false", lib_handles[li],
+                                 (unsigned long long)lib_bases[li]);
+                        sb_append(&sb, num);
+                    }
+                    sb_append(&sb, "],\"module_paths\":[");
+                    for (int ei = 0; ei < extra_prx_cnt; ei++) {
+                        if (ei > 0) sb_append(&sb, ",");
+                        sb_append_json_escaped(&sb, extra_prx[ei]);
+                    }
+                    sb_append(&sb, "],\"got_counts\":{");
+                    for (int si = 0; si < 16; si++) {
+                        if (si > 0) sb_append(&sb, ",");
+                        sb_append_json_escaped(&sb, syms[si].name);
+                        snprintf(num, sizeof(num), ":%d", syms[si].got_count);
+                        sb_append(&sb, num);
+                    }
+                    sb_append(&sb, "}}");
+                    char hdr[96];
+                    snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"bin_len\":%zu}\n", sb.len);
+                    send_all(sock, hdr, strlen(hdr));
+                    if (sb.len > 0) send_all(sock, sb.data, sb.len);
+                    free(sb.data);
+                }
+            } else if (strcmp(cmd, "SYNAPSE_ARENA_TEST") == 0) {
+                char req_tid[64] = "", found_tid[16] = "";
+                json_get_str(line, "title_id", req_tid, sizeof(req_tid));
+                pid_t gpid = afr_find_game_pid(req_tid, found_tid, sizeof(found_tid));
+                if (gpid <= 0) {
+                    const char *err = "{\"ok\":false,\"error\":\"no running game (PPSA/CUSA) found\"}\n";
+                    send_all(sock, err, strlen(err));
+                } else {
+                    char wd_reason[128] = "";
+                    if (synapse_is_disabled(found_tid, wd_reason, sizeof(wd_reason))) {
+                        char resp[256];
+                        snprintf(resp, sizeof(resp),
+                                 "{\"ok\":false,\"disabled\":true,\"title_id\":\"%s\",\"error\":\"%s\"}\n",
+                                 found_tid, wd_reason);
+                        send_all(sock, resp, strlen(resp));
+                    } else {
+                        uint64_t mapbase = 0;
+                        Elf64_Ehdr ehdr;
+                        char err_msg[128] = "";
+                        if (synapse_find_eboot_base(gpid, &mapbase, &ehdr, err_msg, sizeof(err_msg)) != 0) {
+                            char resp[256];
+                            snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"%s\"}\n", err_msg);
+                            send_all(sock, resp, strlen(resp));
+                        } else {
+                            uint64_t code_va = 0, code_slack = 0, state_va = 0, state_slack = 0;
+                            int code_needs_rx = 0;
+                            synapse_scan_elf_slacks(gpid, mapbase, &code_va, &code_needs_rx, &code_slack, &state_va, &state_slack);
+
+                            if (code_va == 0 || state_va == 0) {
+                                int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, gpid};
+                                size_t vmsz = 0;
+                                if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) == 0 && vmsz > 0) {
+                                    void *vmbuf = malloc(vmsz);
+                                    if (vmbuf) {
+                                        if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
+                                            for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz && (code_va == 0 || state_va == 0);) {
+                                                struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+                                                if (kve->kve_structsize <= 0) break;
+                                                vp += kve->kve_structsize;
+                                                if ((kve->kve_start & (SYNAPSE_PAGE_SIZE - 1ULL)) != 0) continue;
+                                                if (!(kve->kve_protection & KVME_PROT_READ)) continue;
+                                                synapse_scan_elf_slacks(gpid, kve->kve_start, &code_va, &code_needs_rx, &code_slack, &state_va, &state_slack);
+                                            }
+                                        }
+                                        free(vmbuf);
+                                    }
+                                }
+                            }
+
+                            uint32_t hk = 0;
+                            const char *lk_cands[3] = {"libkernel.sprx", "libkernel_web.sprx", "libkernel_sys.sprx"};
+                            for (int li = 0; li < 3; li++) {
+                                if (kernel_dynlib_handle(gpid, lk_cands[li], &hk) == 0 && hk != 0) break;
+                            }
+                            uint64_t mmap_addr = 0;
+                            if (hk) {
+                                intptr_t pm = kernel_dynlib_dlsym(gpid, hk, "mmap");
+                                if (pm > 0) mmap_addr = (uint64_t)pm;
+                            }
+
+                            const char *hot_names[5] = {
+                                "sceKernelUsleep", "clock_gettime", "sceKernelGetProcessTime", "open", "sceKernelOpen"
+                            };
+                            uint64_t hot_addrs[5] = {0};
+                            if (hk) {
+                                for (int hi = 0; hi < 5; hi++) {
+                                    intptr_t p = kernel_dynlib_dlsym(gpid, hk, hot_names[hi]);
+                                    if (p > 0) hot_addrs[hi] = (uint64_t)p;
+                                }
+                            }
+                            uint64_t got_slot_va = 0, orig_func_va = 0;
+                            const char *got_sym = "";
+                            int best_prio = 99;
+                            int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, gpid};
+                            size_t vmsz = 0;
+                            if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) == 0 && vmsz > 0) {
+                                void *vmbuf = malloc(vmsz);
+                                if (vmbuf) {
+                                    if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
+                                        for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz && best_prio > 0;) {
+                                            struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+                                            if (kve->kve_structsize <= 0) break;
+                                            vp += kve->kve_structsize;
+                                            int prot = kve->kve_protection;
+                                            if (!((prot & KVME_PROT_READ) && !(prot & KVME_PROT_EXEC))) continue;
+                                            uint64_t seg_sz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
+                                            if (seg_sz == 0 || seg_sz > 16ULL * 1024 * 1024) continue;
+                                            for (uint64_t off = 0; off < seg_sz && best_prio > 0; off += CHUNK_BUF_SIZE) {
+                                                size_t to_rd = CHUNK_BUF_SIZE;
+                                                if (off + to_rd > seg_sz) to_rd = (size_t)(seg_sz - off);
+                                                if (mdbg_copyout(gpid, (intptr_t)(kve->kve_start + off), io_buf, to_rd) != 0) break;
+                                                for (size_t b = 0; b + 8 <= to_rd; b += 8) {
+                                                    uint64_t val = 0;
+                                                    memcpy(&val, io_buf + b, 8);
+                                                    for (int hi = 0; hi < 5 && hi < best_prio; hi++) {
+                                                        if (hot_addrs[hi] && val == hot_addrs[hi]) {
+                                                            best_prio = hi;
+                                                            got_slot_va = kve->kve_start + off + b;
+                                                            orig_func_va = val;
+                                                            got_sym = hot_names[hi];
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    free(vmbuf);
+                                }
+                            }
+
+                            if (code_va == 0 || state_va == 0 || mmap_addr == 0 || got_slot_va == 0) {
+                                char resp[384];
+                                snprintf(resp, sizeof(resp),
+                                         "{\"ok\":false,\"error\":\"missing prerequisite\",\"code_va\":\"0x%llx\","
+                                         "\"state_va\":\"0x%llx\",\"mmap_addr\":\"0x%llx\",\"got_slot_va\":\"0x%llx\"}\n",
+                                         (unsigned long long)code_va, (unsigned long long)state_va,
+                                         (unsigned long long)mmap_addr, (unsigned long long)got_slot_va);
+                                send_all(sock, resp, strlen(resp));
+                            } else {
+                                int code_rx_ok = 1;
+                                if (code_needs_rx) {
+                                    intptr_t pg = (intptr_t)(code_va & ~(SYNAPSE_PAGE_SIZE - 1ULL));
+                                    if (kernel_set_vmem_protection(gpid, pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ | PROT_EXEC) != 0 &&
+                                        kernel_mprotect(gpid, pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ | PROT_EXEC) != 0) {
+                                        code_rx_ok = 0;
+                                    }
+                                }
+
+                                SynapseState st_init;
+                                memset(&st_init, 0, sizeof(st_init));
+                                st_init.mmap_addr = mmap_addr;
+                                st_init.orig_func = orig_func_va;
+
+                                uint8_t boot[160];
+                                memset(boot, 0xCC, sizeof(boot));
+                                size_t boot_len = synapse_build_bootstrapper(boot, state_va);
+
+                                if (!code_rx_ok ||
+                                    mdbg_copyin(gpid, &st_init, (intptr_t)state_va, sizeof(st_init)) != 0 ||
+                                    mdbg_copyin(gpid, boot, (intptr_t)code_va, boot_len) != 0) {
+                                    const char *err = "{\"ok\":false,\"error\":\"failed writing split RX/RW bootstrapper\"}\n";
+                                    send_all(sock, err, strlen(err));
+                                } else {
+                                    SynapseWatchdogArg *wa = (SynapseWatchdogArg *)malloc(sizeof(SynapseWatchdogArg));
+                                    if (wa) {
+                                        wa->pid = gpid;
+                                        snprintf(wa->title_id, sizeof(wa->title_id), "%s", found_tid);
+                                        pthread_t wth;
+                                        if (pthread_create(&wth, NULL, synapse_watchdog_thread, wa) == 0) {
+                                            pthread_detach(wth);
+                                        } else {
+                                            free(wa);
+                                        }
+                                    }
+
+                                    if (mdbg_copyin(gpid, &code_va, (intptr_t)got_slot_va, 8) != 0) {
+                                        const char *err = "{\"ok\":false,\"error\":\"mdbg_copyin GOT hook failed\"}\n";
+                                        send_all(sock, err, strlen(err));
+                                    } else {
+                                        SynapseState st_cur;
+                                        memset(&st_cur, 0, sizeof(st_cur));
+                                        int pid_alive = 1;
+                                        int waited_ms = 0;
+                                        for (int iter = 0; iter < 300; iter++) {
+                                            usleep(10000);
+                                            waited_ms += 10;
+                                            if (!synapse_is_pid_alive(gpid)) {
+                                                pid_alive = 0;
+                                                synapse_disable_title(found_tid, "Game process exited during SYNAPSE_ARENA_TEST poll");
+                                                break;
+                                            }
+                                            if (mdbg_copyout(gpid, (intptr_t)state_va, &st_cur, sizeof(st_cur)) == 0 &&
+                                                st_cur.state == 2) {
+                                                break;
+                                            }
+                                        }
+
+                                        int got_restored = 0;
+                                        if (pid_alive && mdbg_copyin(gpid, &orig_func_va, (intptr_t)got_slot_va, 8) == 0) {
+                                            uint64_t check_got = 0;
+                                            if (mdbg_copyout(gpid, (intptr_t)got_slot_va, &check_got, 8) == 0 &&
+                                                check_got == orig_func_va) {
+                                                got_restored = 1;
+                                            }
+                                        }
+
+                                        int arena_rx_ok = 0;
+                                        int jit_fallback_checked = 0;
+                                        int probe_verified = 0;
+                                        if (pid_alive && st_cur.state == 2 &&
+                                            st_cur.arena_base != 0 && st_cur.arena_base != (uint64_t)-1) {
+                                            if (kernel_set_vmem_protection(gpid, (intptr_t)st_cur.arena_base,
+                                                                           (size_t)SYNAPSE_ARENA_RX_SIZE, PROT_READ | PROT_EXEC) == 0 ||
+                                                kernel_mprotect(gpid, (intptr_t)st_cur.arena_base,
+                                                                (size_t)SYNAPSE_ARENA_RX_SIZE, PROT_READ | PROT_EXEC) == 0) {
+                                                arena_rx_ok = 1;
+                                            } else if (hk) {
+                                                intptr_t p_jit = kernel_dynlib_dlsym(gpid, hk, "sceKernelJitCreateSharedMemory");
+                                                if (p_jit > 0) jit_fallback_checked = 1;
+                                            }
+
+                                            const uint8_t probe_fn[6] = {0xB8, 0x35, 0x4E, 0x59, 0x53, 0xC3}; /* mov eax, 'SYN5'; ret */
+                                            uint8_t probe_rd[6] = {0};
+                                            if (mdbg_copyin(gpid, probe_fn, (intptr_t)st_cur.arena_base, sizeof(probe_fn)) == 0 &&
+                                                mdbg_copyout(gpid, (intptr_t)st_cur.arena_base, probe_rd, sizeof(probe_rd)) == 0 &&
+                                                memcmp(probe_fn, probe_rd, sizeof(probe_fn)) == 0) {
+                                                probe_verified = 1;
+                                            }
+                                            pid_alive = synapse_is_pid_alive(gpid);
+                                        }
+
+                                        int all_ok = (pid_alive && st_cur.state == 2 &&
+                                                      st_cur.arena_base != 0 && st_cur.arena_base != (uint64_t)-1 &&
+                                                      got_restored && arena_rx_ok && probe_verified);
+                                        char resp[768];
+                                        snprintf(resp, sizeof(resp),
+                                                 "{\"ok\":%s,\"title_id\":\"%s\",\"pid\":%d,\"pid_alive\":%s,"
+                                                 "\"code_va\":\"0x%llx\",\"code_slack\":%llu,\"code_from_rodata\":%s,"
+                                                 "\"state_va\":\"0x%llx\",\"state_slack\":%llu,"
+                                                 "\"got_sym\":\"%s\",\"got_slot_va\":\"0x%llx\",\"got_restored\":%s,"
+                                                 "\"state\":%llu,\"call_count\":%llu,\"waited_ms\":%d,"
+                                                 "\"arena_base\":\"0x%llx\",\"arena_rx_256k\":%s,"
+                                                 "\"jit_fallback_checked\":%s,\"probe_verified\":%s}\n",
+                                                 all_ok ? "true" : "false", found_tid, (int)gpid,
+                                                 pid_alive ? "true" : "false",
+                                                 (unsigned long long)code_va, (unsigned long long)code_slack,
+                                                 code_needs_rx ? "true" : "false",
+                                                 (unsigned long long)state_va, (unsigned long long)state_slack,
+                                                 got_sym, (unsigned long long)got_slot_va,
+                                                 got_restored ? "true" : "false",
+                                                 (unsigned long long)st_cur.state,
+                                                 (unsigned long long)st_cur.call_count, waited_ms,
+                                                 (unsigned long long)st_cur.arena_base,
+                                                 arena_rx_ok ? "true" : "false",
+                                                 jit_fallback_checked ? "true" : "false",
+                                                 probe_verified ? "true" : "false");
+                                        send_all(sock, resp, strlen(resp));
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

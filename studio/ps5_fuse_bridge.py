@@ -722,6 +722,148 @@ class PS5ReverseBridge:
             raise RuntimeError(resp.get("error", "فشل AFR_HOOK"))
         return resp
 
+    def dump_eboot_mem(self, title_id: str = "") -> dict:
+        """Gate 1: Stream decrypted eboot.bin PT_LOAD segments from PS5 memory into workspace/<TITLE_ID>_synapse/."""
+        with self._lock:
+            if not self._sock or not self.connected:
+                raise ConnectionError("PS5 غير متصل بالجسر حالياً")
+            self._streaming_active = True
+            old_to = None
+            try:
+                old_to = self._sock.gettimeout()
+                self._sock.settimeout(60.0)
+                req = (json.dumps({"cmd": "DUMP_EBOOT_MEM", "title_id": (title_id or "").strip()}, ensure_ascii=False) + "\n").encode("utf-8")
+                self._sock.sendall(req)
+
+                init_line = self._read_line(self._sock)
+                init_resp = json.loads(init_line)
+                if not init_resp.get("ok"):
+                    raise RuntimeError(init_resp.get("error", "فشل DUMP_EBOOT_MEM"))
+
+                bin_len = int(init_resp.get("bin_len", 0))
+                hdr_blob = recv_exact(self._sock, bin_len) if bin_len > 0 else b""
+                ehdr_sz = 64
+                ph_sz = 56
+                ehdr_bytes = hdr_blob[:ehdr_sz]
+                phdrs_bytes = hdr_blob[ehdr_sz:]
+                e_phoff = int(init_resp.get("e_phoff", 64))
+                e_phnum = int(init_resp.get("e_phnum", 0))
+
+                seg_offsets: Dict[int, int] = {}
+                for i in range(e_phnum):
+                    off = i * ph_sz
+                    if off + ph_sz <= len(phdrs_bytes):
+                        _, _, p_offset, _, _, _, _, _ = struct.unpack("<IIQQQQQQ", phdrs_bytes[off:off + ph_sz])
+                        seg_offsets[i] = p_offset
+
+                tid = str(init_resp.get("title_id") or title_id or "UNKNOWN").strip() or "UNKNOWN"
+                repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+                out_dir = os.path.join(repo_root, "workspace", f"{tid}_synapse")
+                os.makedirs(out_dir, exist_ok=True)
+                eboot_path = os.path.join(out_dir, "eboot_dump.elf")
+                seg_json_path = os.path.join(out_dir, "segments.json")
+
+                segments = []
+                total_bytes = 0
+                with open(eboot_path, "wb") as ef:
+                    ef.seek(0)
+                    ef.write(ehdr_bytes)
+                    ef.seek(e_phoff)
+                    ef.write(phdrs_bytes)
+
+                    while True:
+                        msg_line = self._read_line(self._sock)
+                        msg = json.loads(msg_line)
+                        phase = msg.get("phase")
+                        if phase == "chunk":
+                            clen = int(msg.get("bin_len", 0))
+                            chunk = recv_exact(self._sock, clen) if clen > 0 else b""
+                            seg_idx = int(msg.get("seg", 0))
+                            seg_off = int(msg.get("offset", 0))
+                            file_off = seg_offsets.get(seg_idx, 0) + seg_off
+                            ef.seek(file_off)
+                            ef.write(chunk)
+                        elif phase == "seg_done":
+                            segments.append(msg)
+                        elif phase == "done":
+                            total_bytes = int(msg.get("total_bytes", 0))
+                            break
+                        else:
+                            raise RuntimeError(msg.get("error", f"unexpected phase: {phase}"))
+
+                seg_report = {
+                    "title_id": tid,
+                    "pid": init_resp.get("pid"),
+                    "mapbase": init_resp.get("mapbase"),
+                    "e_type": init_resp.get("e_type"),
+                    "e_phnum": e_phnum,
+                    "total_bytes": total_bytes,
+                    "segments": segments,
+                }
+                with open(seg_json_path, "w", encoding="utf-8") as sf:
+                    json.dump(seg_report, sf, ensure_ascii=False, indent=2)
+
+                readelf_ok = False
+                readelf_out = ""
+                if shutil.which("readelf"):
+                    try:
+                        proc = subprocess.run(
+                            ["readelf", "-h", "-l", eboot_path],
+                            capture_output=True, text=True, timeout=10, check=False
+                        )
+                        readelf_ok = (proc.returncode == 0)
+                        readelf_out = (proc.stdout or proc.stderr or "")[:4096]
+                    except Exception as re_err:
+                        readelf_out = str(re_err)
+
+                self.last_seen = time.time()
+                return {
+                    "ok": True,
+                    "title_id": tid,
+                    "pid": init_resp.get("pid"),
+                    "mapbase": init_resp.get("mapbase"),
+                    "eboot_dump": eboot_path,
+                    "segments_json": seg_json_path,
+                    "total_bytes": total_bytes,
+                    "segments_count": len(segments),
+                    "segments": segments,
+                    "readelf_ok": readelf_ok,
+                    "readelf_output": readelf_out,
+                }
+            except RuntimeError:
+                raise
+            except Exception as e:
+                self.connected = False
+                try:
+                    self._sock.close()
+                except Exception:
+                    pass
+                self._sock = None
+                raise ConnectionError(f"انقطع الاتصال أثناء DUMP_EBOOT_MEM: {e}")
+            finally:
+                self._streaming_active = False
+                if old_to is not None and self._sock is not None:
+                    try:
+                        self._sock.settimeout(old_to)
+                    except Exception:
+                        pass
+
+    def xray_probe(self, title_id: str = "") -> dict:
+        """Layer 0: Read-only X-RAY Auto-Engine Fingerprinter + GOT/library inventory."""
+        resp, raw = self._rpc({"cmd": "XRAY_PROBE", "title_id": (title_id or "").strip()}, timeout=60.0)
+        if not resp.get("ok"):
+            raise RuntimeError(resp.get("error", "فشل XRAY_PROBE"))
+        if raw:
+            return json.loads(raw.decode("utf-8", errors="replace"))
+        return resp
+
+    def synapse_arena_test(self, title_id: str = "") -> dict:
+        """Gate 2 Hardened: Split RX/RW Clean-Arena 32MB allocation & verification test."""
+        resp, _ = self._rpc({"cmd": "SYNAPSE_ARENA_TEST", "title_id": (title_id or "").strip()}, timeout=30.0)
+        if not resp.get("ok") and resp.get("disabled"):
+            raise RuntimeError(resp.get("error", "TITLE_ID disabled by 10s Crash Watchdog"))
+        return resp
+
     @staticmethod
     def _cleanup_mount(mount_point: str = MOUNT_POINT):
         for cmd in (["fusermount", "-uz", mount_point], ["fusermount3", "-uz", mount_point], ["umount", "-l", mount_point]):
