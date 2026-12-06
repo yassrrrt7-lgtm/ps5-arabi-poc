@@ -1559,11 +1559,33 @@ static void synapse_disable_title(const char *tid, const char *reason) {
     pthread_mutex_unlock(&g_synapse_wd_lock);
 }
 
+static void synapse_clear_disabled(const char *tid) {
+    pthread_mutex_lock(&g_synapse_wd_lock);
+    if (!tid || !tid[0]) {
+        g_synapse_disabled_cnt = 0;
+    } else {
+        for (int i = 0; i < g_synapse_disabled_cnt; ) {
+            if (strcmp(g_synapse_disabled[i].title_id, tid) == 0) {
+                g_synapse_disabled[i] = g_synapse_disabled[--g_synapse_disabled_cnt];
+            } else {
+                i++;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_synapse_wd_lock);
+}
+
 static int synapse_is_disabled(const char *tid, char *reason_out, size_t rsz) {
     if (!tid || !tid[0]) return 0;
+    time_t now = time(NULL);
     pthread_mutex_lock(&g_synapse_wd_lock);
     for (int i = 0; i < g_synapse_disabled_cnt; i++) {
         if (strcmp(g_synapse_disabled[i].title_id, tid) == 0) {
+            if (now - g_synapse_disabled[i].disabled_at >= 15) {
+                g_synapse_disabled[i] = g_synapse_disabled[--g_synapse_disabled_cnt];
+                pthread_mutex_unlock(&g_synapse_wd_lock);
+                return 0;
+            }
             if (reason_out && rsz > 0) {
                 snprintf(reason_out, rsz, "%s", g_synapse_disabled[i].reason);
             }
@@ -3824,6 +3846,12 @@ static void *bridge_thread_fn(void *arg) {
                     if (sb.len > 0) send_all(sock, sb.data, sb.len);
                     free(sb.data);
                 }
+            } else if (strcmp(cmd, "SYNAPSE_WATCHDOG_CLEAR") == 0) {
+                char req_tid[64] = "";
+                json_get_str(line, "title_id", req_tid, sizeof(req_tid));
+                synapse_clear_disabled(req_tid);
+                const char *ok_resp = "{\"ok\":true,\"cleared\":true}\n";
+                send_all(sock, ok_resp, strlen(ok_resp));
             } else if (strcmp(cmd, "SYNAPSE_ARENA_TEST") == 0) {
                 char req_tid[64] = "", found_tid[16] = "", ready_err[192] = "";
                 json_get_str(line, "title_id", req_tid, sizeof(req_tid));
