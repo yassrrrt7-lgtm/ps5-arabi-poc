@@ -4383,19 +4383,31 @@ static void *bridge_thread_fn(void *arg) {
                                     st_init->orig_get_text_2 = arena_tramps[2];
                                     st_init->mode = req_mode;
                                     st_init->font_hits = 0;
-                                    uint64_t orig_cap_va = (font_buf_va + (uint64_t)FONT_LIB_EFIGS_AR_GFX_LEN + 15ULL) & ~15ULL;
                                     uint32_t orig_cap_sz = 2U * 1024U * 1024U;
+                                    uint64_t orig_cap_va = 0;
+                                    int rw_fits = 0;
+                                    if (g_synapse_last_arena.pid == gpid && g_synapse_last_arena.arena_rw == arena_rw &&
+                                        g_synapse_last_arena.arena_rw_size >= ((font_buf_va - arena_rw) + (uint64_t)orig_cap_sz)) {
+                                        orig_cap_va = font_buf_va;
+                                        rw_fits = 1;
+                                    } else if (g_synapse_last_arena.pid == gpid && g_synapse_last_arena.arena_base == arena_rx &&
+                                               g_synapse_last_arena.arena_size >= SYNAPSE_ARENA_RX_SIZE + (uint64_t)orig_cap_sz) {
+                                        int tail_prot = 0;
+                                        uint64_t tail_va = arena_rx + SYNAPSE_ARENA_RX_SIZE;
+                                        if (synapse_query_arena_vmmap(gpid, tail_va, orig_cap_sz, &tail_prot) &&
+                                            (tail_prot & 3) == 3 && !(tail_prot & 4)) {
+                                            orig_cap_va = tail_va;
+                                            rw_fits = 1;
+                                        }
+                                    }
                                     st_init->font_gfx_size = (uint32_t)FONT_LIB_EFIGS_AR_GFX_LEN;
                                     st_init->font_gfx_va = font_buf_va;
                                     st_init->capture_mode = 1;
                                     st_init->orig_font_buf_cap = orig_cap_sz;
                                     st_init->orig_font_buf_va = orig_cap_va;
                                     memcpy(st_init->mem_gfile.path, "font_lib_efigs.gfx", 19);
-                                    int rw_fits = !(g_synapse_last_arena.pid == gpid && g_synapse_last_arena.arena_rw == arena_rw &&
-                                                    g_synapse_last_arena.arena_rw_size != 0 &&
-                                                    (orig_cap_va - arena_rw) + (uint64_t)orig_cap_sz > g_synapse_last_arena.arena_rw_size);
-                                    if (rw_fits && mdbg_copyin(gpid, st_init, (intptr_t)arena_rw, sizeof(Rdr2HookState)) == 0 &&
-                                        mdbg_copyin(gpid, FONT_LIB_EFIGS_AR_GFX, (intptr_t)font_buf_va, FONT_LIB_EFIGS_AR_GFX_LEN) == 0) {
+                                    /* In capture_mode=1, skip copying FONT_LIB_EFIGS_AR_GFX to arena_rw */
+                                    if (rw_fits && mdbg_copyin(gpid, st_init, (intptr_t)arena_rw, sizeof(Rdr2HookState)) == 0) {
                                         rw_ok = 1;
                                     }
 

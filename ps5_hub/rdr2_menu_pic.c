@@ -428,7 +428,15 @@ static void pic_capture_orig_font(Rdr2HookState *st, const char *purl) {
     if (addr < 0x10000ULL || sz > st->orig_font_buf_cap) return;
     const uint8_t *src = (const uint8_t *)(uintptr_t)addr;
     uint8_t *dst = (uint8_t *)(uintptr_t)st->orig_font_buf_va;
-    for (uint32_t i = 0; i < sz; i++) dst[i] = src[i];
+    uint32_t i = 0;
+    if ((((uintptr_t)src | (uintptr_t)dst) & 7ULL) == 0) {
+        const uint64_t *s64 = (const uint64_t *)src;
+        uint64_t *d64 = (uint64_t *)dst;
+        uint32_t n64 = sz >> 3;
+        for (uint32_t j = 0; j < n64; j++) d64[j] = s64[j];
+        i = n64 << 3;
+    }
+    for (; i < sz; i++) dst[i] = src[i];
     st->orig_font_addr = addr;
     st->orig_font_size = sz;
     __atomic_store_n(&st->orig_font_captured, 1, __ATOMIC_RELEASE);
