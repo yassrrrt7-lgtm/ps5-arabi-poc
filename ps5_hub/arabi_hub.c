@@ -4382,11 +4382,11 @@ static void *bridge_thread_fn(void *arg) {
                         for (uint32_t i = 0; i < cnt; i++) {
                             st_rd->logs[i].orig[RDR2_LOG_STR_MAX - 1] = '\0';
                             char ebuf[96];
-                            snprintf(ebuf, sizeof(ebuf), "%s{\"hash\":\"0x%08x\",\"seen\":%u,\"orig\":\"",
+                            snprintf(ebuf, sizeof(ebuf), "%s{\"hash\":\"0x%08x\",\"seen\":%u,\"orig\":",
                                      (i > 0) ? "," : "", st_rd->logs[i].hash, st_rd->logs[i].seen_count);
                             sb_append(&sb, ebuf);
                             sb_append_json_escaped(&sb, st_rd->logs[i].orig);
-                            sb_append(&sb, "\"}");
+                            sb_append(&sb, "}");
                         }
                         sb_append(&sb, "]}\n");
                         if (sb.data) {
