@@ -119,7 +119,8 @@ def main():
         tid = str(ps5.get("title_id") or "").strip()
 
         if connected and tid and (tid.startswith("PPSA") or tid.startswith("CUSA")) and tid not in tested:
-            print(f"\n[*] Detected new game {tid}! Waiting for XRAY_PROBE (ok=true, pid>0, up to 20s)...", flush=True)
+            print(f"\n[*] Detected new game {tid}! Waiting 12s for process boot/dynlib init before XRAY_PROBE...", flush=True)
+            time.sleep(12.0)
             xray_res = {}
             ready = False
             for attempt in range(10):

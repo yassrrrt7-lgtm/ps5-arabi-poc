@@ -239,6 +239,8 @@ static pid_t afr_find_game_pid(const char *req_tid, char *tid_out, size_t tid_sz
                     if (ki->ki_structsize <= 0) break;
                     ptr += ki->ki_structsize;
                     if (ki->ki_pid <= 1 || ki->ki_pid == getpid()) continue;
+                    if (ki->ki_stat == SZOMB || ki->ki_stat == SIDL) continue;
+                    if (ki->ki_flag & P_WEXIT) continue;
                     afr_app_info_t ainfo;
                     memset(&ainfo, 0, sizeof(ainfo));
                     if (sceKernelGetAppInfo(ki->ki_pid, &ainfo) == 0) {
@@ -1272,12 +1274,108 @@ static SynapseDisabledEntry g_synapse_disabled[SYNAPSE_MAX_DISABLED];
 static int g_synapse_disabled_cnt = 0;
 
 static int synapse_is_pid_alive(pid_t pid) {
-    if (pid <= 0) return 0;
-    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
+    if (pid <= 1) return 0;
+    if (kill(pid, 0) == 0) return 1;
+    return (errno == EPERM) ? 1 : 0;
+}
+
+static int synapse_is_valid_user_arena(uint64_t base) {
+    if (base == 0 || base == (uint64_t)-1) return 0;
+    if ((base & (SYNAPSE_PAGE_SIZE - 1ULL)) != 0) return 0;
+    if (base < 0x10000ULL || base >= 0x800000000000ULL) return 0;
+    return 1;
+}
+
+static int synapse_is_proc_ready(pid_t pid) {
+    if (!synapse_is_pid_alive(pid)) return 0;
+    int mib_p[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, pid};
     struct kinfo_proc ki;
     size_t sz = sizeof(ki);
-    if (sysctl(mib, 4, &ki, &sz, NULL, 0) != 0 || sz == 0) return 0;
-    return (ki.ki_pid == pid) ? 1 : 0;
+    if (sysctl(mib_p, 4, &ki, &sz, NULL, 0) != 0 || sz == 0) return 0;
+    if (ki.ki_pid != pid) return 0;
+    if (ki.ki_stat == SZOMB || ki.ki_stat == SIDL) return 0;
+    if (ki.ki_flag & P_WEXIT) return 0;
+
+    struct timeval now;
+    if (gettimeofday(&now, NULL) == 0 && ki.ki_start.tv_sec > 0) {
+        if ((now.tv_sec - ki.ki_start.tv_sec) < 10) return 0;
+    }
+
+    int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
+    size_t vmsz = 0;
+    if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) != 0 || vmsz == 0) return 0;
+    void *vmbuf = malloc(vmsz);
+    if (!vmbuf) return 0;
+    int vm_cnt = 0;
+    if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
+        for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz;) {
+            struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+            if (kve->kve_structsize <= 0) break;
+            vp += kve->kve_structsize;
+            vm_cnt++;
+        }
+    }
+    free(vmbuf);
+    return (vm_cnt >= 15) ? 1 : 0;
+}
+
+static int synapse_verify_rw_state_va(pid_t pid, uint64_t *state_va_io, uint64_t *state_slack_io) {
+    int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
+    size_t vmsz = 0;
+    if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) != 0 || vmsz == 0) return 0;
+    void *vmbuf = malloc(vmsz);
+    if (!vmbuf) return 0;
+    int ok = 0;
+    if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
+        uint64_t cand = *state_va_io;
+        if (cand != 0) {
+            for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz;) {
+                struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+                if (kve->kve_structsize <= 0) break;
+                vp += kve->kve_structsize;
+                if (kve->kve_protection == (KVME_PROT_READ | KVME_PROT_WRITE) &&
+                    cand >= kve->kve_start && cand + 64ULL <= kve->kve_end) {
+                    ok = 1;
+                    break;
+                }
+            }
+        }
+        if (!ok) {
+            /* Fallback: find a prot==3 (RW) segment whose last 64 bytes are zeroed */
+            for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz;) {
+                struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+                if (kve->kve_structsize <= 0) break;
+                vp += kve->kve_structsize;
+                if (kve->kve_protection != (KVME_PROT_READ | KVME_PROT_WRITE)) continue;
+                if (kve->kve_end <= kve->kve_start || (kve->kve_end - kve->kve_start) < 4096ULL) continue;
+                uint64_t tail_va = (kve->kve_end - 64ULL) & ~15ULL;
+                uint8_t zchk[64];
+                if (mdbg_copyout(pid, (intptr_t)tail_va, zchk, sizeof(zchk)) == 0) {
+                    int all_zero = 1;
+                    for (size_t zi = 0; zi < sizeof(zchk); zi++) {
+                        if (zchk[zi] != 0) { all_zero = 0; break; }
+                    }
+                    if (all_zero) {
+                        *state_va_io = tail_va;
+                        *state_slack_io = kve->kve_end - tail_va;
+                        ok = 1;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    free(vmbuf);
+    if (!ok) return 0;
+
+    /* Final round-trip mdbg_copyin/mdbg_copyout verification before touching GOT */
+    uint8_t probe_z[64];
+    uint8_t probe_rd[64];
+    memset(probe_z, 0, sizeof(probe_z));
+    memset(probe_rd, 0xAA, sizeof(probe_rd));
+    if (mdbg_copyin(pid, probe_z, (intptr_t)(*state_va_io), sizeof(probe_z)) != 0) return 0;
+    if (mdbg_copyout(pid, (intptr_t)(*state_va_io), probe_rd, sizeof(probe_rd)) != 0) return 0;
+    return (memcmp(probe_z, probe_rd, sizeof(probe_z)) == 0) ? 1 : 0;
 }
 
 static void synapse_disable_title(const char *tid, const char *reason) {
@@ -2509,6 +2607,7 @@ static void *bridge_thread_fn(void *arg) {
                                         continue;
                                     ro_rw_segs_scanned++;
                                     for (uint64_t off = 0; off < seg_sz; off += CHUNK_BUF_SIZE) {
+                                        if (!synapse_is_pid_alive(game_pid)) break;
                                         size_t to_rd = CHUNK_BUF_SIZE;
                                         if (off + to_rd > seg_sz) to_rd = (size_t)(seg_sz - off);
                                         if (mdbg_copyout(game_pid, (intptr_t)(kve->kve_start + off), io_buf, to_rd) != 0)
@@ -3079,6 +3178,9 @@ static void *bridge_thread_fn(void *arg) {
                 if (gpid <= 0) {
                     const char *err = "{\"ok\":false,\"error\":\"no running game (PPSA/CUSA) found\"}\n";
                     send_all(sock, err, strlen(err));
+                } else if (!synapse_is_proc_ready(gpid)) {
+                    const char *err = "{\"ok\":false,\"error\":\"game still booting, retry\"}\n";
+                    send_all(sock, err, strlen(err));
                 } else {
                     uint64_t mapbase = 0, first_vaddr = 0;
                     int from_file = 0;
@@ -3213,10 +3315,14 @@ static void *bridge_thread_fn(void *arg) {
                 char req_tid[64] = "", found_tid[16] = "";
                 json_get_str(line, "title_id", req_tid, sizeof(req_tid));
                 pid_t gpid = afr_find_game_pid(req_tid, found_tid, sizeof(found_tid));
-                if (gpid <= 0) {
+                if (gpid <= 0 || !synapse_is_pid_alive(gpid)) {
                     const char *err = "{\"ok\":false,\"error\":\"no running game (PPSA/CUSA) found\"}\n";
                     send_all(sock, err, strlen(err));
+                } else if (!synapse_is_proc_ready(gpid)) {
+                    const char *err = "{\"ok\":false,\"error\":\"game still booting, retry\"}\n";
+                    send_all(sock, err, strlen(err));
                 } else {
+
                     const char *key_libs[11] = {
                         "libkernel.sprx", "libc.prx", "libSceLibcInternal.sprx",
                         "libSceFios2.sprx", "libSceAmpr.sprx", "libSceZlib.sprx",
@@ -3226,6 +3332,7 @@ static void *bridge_thread_fn(void *arg) {
                     uint32_t lib_handles[11] = {0};
                     uint64_t lib_bases[11] = {0};
                     for (int li = 0; li < 11; li++) {
+                        if (!synapse_is_pid_alive(gpid)) break;
                         if (kernel_dynlib_handle(gpid, key_libs[li], &lib_handles[li]) == 0 && lib_handles[li] != 0) {
                             intptr_t mb = kernel_dynlib_mapbase_addr(gpid, lib_handles[li]);
                             if (mb > 0) lib_bases[li] = (uint64_t)mb;
@@ -3323,6 +3430,7 @@ static void *bridge_thread_fn(void *arg) {
                                     uint64_t seg_sz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
                                     if (seg_sz == 0 || seg_sz > 16ULL * 1024 * 1024) continue;
                                     for (uint64_t off = 0; off < seg_sz; off += CHUNK_BUF_SIZE) {
+                                        if (!synapse_is_pid_alive(gpid)) break;
                                         size_t to_rd = CHUNK_BUF_SIZE;
                                         if (off + to_rd > seg_sz) to_rd = (size_t)(seg_sz - off);
                                         if (mdbg_copyout(gpid, (intptr_t)(kve->kve_start + off), io_buf, to_rd) != 0) break;
@@ -3418,6 +3526,9 @@ static void *bridge_thread_fn(void *arg) {
                 pid_t gpid = afr_find_game_pid(req_tid, found_tid, sizeof(found_tid));
                 if (gpid <= 0) {
                     const char *err = "{\"ok\":false,\"error\":\"no running game (PPSA/CUSA) found\"}\n";
+                    send_all(sock, err, strlen(err));
+                } else if (!synapse_is_proc_ready(gpid)) {
+                    const char *err = "{\"ok\":false,\"error\":\"game still booting, retry\"}\n";
                     send_all(sock, err, strlen(err));
                 } else {
                     char wd_reason[128] = "";
@@ -3535,11 +3646,19 @@ static void *bridge_thread_fn(void *arg) {
                                          (unsigned long long)mmap_addr, (unsigned long long)got_slot_va);
                                 send_all(sock, resp, strlen(resp));
                             } else {
+                                int state_rw_ok = synapse_verify_rw_state_va(gpid, &state_va, &state_slack);
+                                if (!state_rw_ok) {
+                                    char resp[384];
+                                    snprintf(resp, sizeof(resp),
+                                             "{\"ok\":false,\"error\":\"state_va outside RW vm_map\",\"state_va\":\"0x%llx\"}\n",
+                                             (unsigned long long)state_va);
+                                    send_all(sock, resp, strlen(resp));
+                                } else {
                                 int code_rx_ok = 1;
+                                intptr_t rodata_pg = (intptr_t)(code_va & ~(SYNAPSE_PAGE_SIZE - 1ULL));
                                 if (code_needs_rx) {
-                                    intptr_t pg = (intptr_t)(code_va & ~(SYNAPSE_PAGE_SIZE - 1ULL));
-                                    if (kernel_set_vmem_protection(gpid, pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ | PROT_EXEC) != 0 &&
-                                        kernel_mprotect(gpid, pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ | PROT_EXEC) != 0) {
+                                    if (kernel_set_vmem_protection(gpid, rodata_pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ | PROT_EXEC) != 0 &&
+                                        kernel_mprotect(gpid, rodata_pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ | PROT_EXEC) != 0) {
                                         code_rx_ok = 0;
                                     }
                                 }
@@ -3556,6 +3675,11 @@ static void *bridge_thread_fn(void *arg) {
                                 if (!code_rx_ok ||
                                     mdbg_copyin(gpid, &st_init, (intptr_t)state_va, sizeof(st_init)) != 0 ||
                                     mdbg_copyin(gpid, boot, (intptr_t)code_va, boot_len) != 0) {
+                                    if (code_needs_rx && code_rx_ok && synapse_is_pid_alive(gpid)) {
+                                        if (kernel_set_vmem_protection(gpid, rodata_pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ) != 0) {
+                                            kernel_mprotect(gpid, rodata_pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ);
+                                        }
+                                    }
                                     const char *err = "{\"ok\":false,\"error\":\"failed writing split RX/RW bootstrapper\"}\n";
                                     send_all(sock, err, strlen(err));
                                 } else {
@@ -3572,6 +3696,11 @@ static void *bridge_thread_fn(void *arg) {
                                     }
 
                                     if (mdbg_copyin(gpid, &code_va, (intptr_t)got_slot_va, 8) != 0) {
+                                        if (code_needs_rx && code_rx_ok && synapse_is_pid_alive(gpid)) {
+                                            if (kernel_set_vmem_protection(gpid, rodata_pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ) != 0) {
+                                                kernel_mprotect(gpid, rodata_pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ);
+                                            }
+                                        }
                                         const char *err = "{\"ok\":false,\"error\":\"mdbg_copyin GOT hook failed\"}\n";
                                         send_all(sock, err, strlen(err));
                                     } else {
@@ -3593,8 +3722,11 @@ static void *bridge_thread_fn(void *arg) {
                                             }
                                         }
 
+                                        /* Mandatory 100% GOT restoration on any path (success, timeout, or error) */
                                         int got_restored = 0;
-                                        if (pid_alive && mdbg_copyin(gpid, &orig_func_va, (intptr_t)got_slot_va, 8) == 0) {
+                                        pid_alive = synapse_is_pid_alive(gpid);
+                                        if (pid_alive && got_slot_va != 0 && orig_func_va != 0 &&
+                                            mdbg_copyin(gpid, &orig_func_va, (intptr_t)got_slot_va, 8) == 0) {
                                             uint64_t check_got = 0;
                                             if (mdbg_copyout(gpid, (intptr_t)got_slot_va, &check_got, 8) == 0 &&
                                                 check_got == orig_func_va) {
@@ -3602,24 +3734,33 @@ static void *bridge_thread_fn(void *arg) {
                                             }
                                         }
 
+                                        /* Always restore .rodata page permission back to PROT_READ if promoted */
+                                        if (code_needs_rx && code_rx_ok && synapse_is_pid_alive(gpid)) {
+                                            if (kernel_set_vmem_protection(gpid, rodata_pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ) != 0) {
+                                                kernel_mprotect(gpid, rodata_pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ);
+                                            }
+                                        }
+
                                         int arena_rx_ok = 0;
                                         int jit_fallback_checked = 0;
                                         int probe_verified = 0;
+                                        pid_alive = synapse_is_pid_alive(gpid);
                                         if (pid_alive && st_cur.state == 2 &&
-                                            st_cur.arena_base != 0 && st_cur.arena_base != (uint64_t)-1) {
+                                            synapse_is_valid_user_arena(st_cur.arena_base)) {
                                             if (kernel_set_vmem_protection(gpid, (intptr_t)st_cur.arena_base,
                                                                            (size_t)SYNAPSE_ARENA_RX_SIZE, PROT_READ | PROT_EXEC) == 0 ||
                                                 kernel_mprotect(gpid, (intptr_t)st_cur.arena_base,
                                                                 (size_t)SYNAPSE_ARENA_RX_SIZE, PROT_READ | PROT_EXEC) == 0) {
                                                 arena_rx_ok = 1;
-                                            } else if (hk) {
+                                            } else if (hk && synapse_is_pid_alive(gpid)) {
                                                 intptr_t p_jit = kernel_dynlib_dlsym(gpid, hk, "sceKernelJitCreateSharedMemory");
                                                 if (p_jit > 0) jit_fallback_checked = 1;
                                             }
 
                                             const uint8_t probe_fn[6] = {0xB8, 0x35, 0x4E, 0x59, 0x53, 0xC3}; /* mov eax, 'SYN5'; ret */
                                             uint8_t probe_rd[6] = {0};
-                                            if (mdbg_copyin(gpid, probe_fn, (intptr_t)st_cur.arena_base, sizeof(probe_fn)) == 0 &&
+                                            if (synapse_is_pid_alive(gpid) &&
+                                                mdbg_copyin(gpid, probe_fn, (intptr_t)st_cur.arena_base, sizeof(probe_fn)) == 0 &&
                                                 mdbg_copyout(gpid, (intptr_t)st_cur.arena_base, probe_rd, sizeof(probe_rd)) == 0 &&
                                                 memcmp(probe_fn, probe_rd, sizeof(probe_fn)) == 0) {
                                                 probe_verified = 1;
@@ -3628,18 +3769,28 @@ static void *bridge_thread_fn(void *arg) {
                                         }
 
                                         int all_ok = (pid_alive && st_cur.state == 2 &&
-                                                      st_cur.arena_base != 0 && st_cur.arena_base != (uint64_t)-1 &&
+                                                      synapse_is_valid_user_arena(st_cur.arena_base) &&
                                                       got_restored && arena_rx_ok && probe_verified);
-                                        char resp[768];
+                                        const char *arena_err = "";
+                                        if (!all_ok) {
+                                            if (!pid_alive) arena_err = "game process exited during GOT hook poll";
+                                            else if (st_cur.state != 2) arena_err = "bootstrapper timeout (state != 2)";
+                                            else if (!synapse_is_valid_user_arena(st_cur.arena_base)) arena_err = "invalid arena_base from mmap";
+                                            else if (!got_restored) arena_err = "failed restoring original GOT slot";
+                                            else if (!arena_rx_ok) arena_err = "failed setting RX on arena_base";
+                                            else if (!probe_verified) arena_err = "arena probe write/read verification failed";
+                                            else arena_err = "synapse arena test failed";
+                                        }
+                                        char resp[896];
                                         snprintf(resp, sizeof(resp),
-                                                 "{\"ok\":%s,\"title_id\":\"%s\",\"pid\":%d,\"pid_alive\":%s,"
+                                                 "{\"ok\":%s,\"error\":\"%s\",\"title_id\":\"%s\",\"pid\":%d,\"pid_alive\":%s,"
                                                  "\"code_va\":\"0x%llx\",\"code_slack\":%llu,\"code_from_rodata\":%s,"
                                                  "\"state_va\":\"0x%llx\",\"state_slack\":%llu,"
                                                  "\"got_sym\":\"%s\",\"got_slot_va\":\"0x%llx\",\"got_restored\":%s,"
                                                  "\"state\":%llu,\"call_count\":%llu,\"waited_ms\":%d,"
                                                  "\"arena_base\":\"0x%llx\",\"arena_rx_256k\":%s,"
                                                  "\"jit_fallback_checked\":%s,\"probe_verified\":%s}\n",
-                                                 all_ok ? "true" : "false", found_tid, (int)gpid,
+                                                 all_ok ? "true" : "false", arena_err, found_tid, (int)gpid,
                                                  pid_alive ? "true" : "false",
                                                  (unsigned long long)code_va, (unsigned long long)code_slack,
                                                  code_needs_rx ? "true" : "false",
@@ -3654,6 +3805,7 @@ static void *bridge_thread_fn(void *arg) {
                                                  probe_verified ? "true" : "false");
                                         send_all(sock, resp, strlen(resp));
                                     }
+                                }
                                 }
                             }
                         }

@@ -804,11 +804,30 @@ class PS5ReverseBridge:
                         ef.seek(0)
                         ef.write(ehdr_bytes)
                         ef.seek(64)
+                        load_ranges = []
                         for i, ph in enumerate(parsed_phdrs):
                             if ph[0] == 1:  # PT_LOAD
                                 ph[5] = seg_bytes_read.get(i, 0)  # p_filesz = actual bytes dumped
                                 if ph[5] == 0:
                                     ph[2] = 0
+                                else:
+                                    load_ranges.append((ph[3], ph[2], ph[5]))  # (p_vaddr, p_offset, p_filesz)
+                        for i, ph in enumerate(parsed_phdrs):
+                            if ph[0] != 1:
+                                mapped = False
+                                p_vaddr = ph[3]
+                                if p_vaddr != 0:
+                                    for lvaddr, lfoff, lfsz in load_ranges:
+                                        if lvaddr <= p_vaddr < lvaddr + lfsz:
+                                            ph[2] = lfoff + (p_vaddr - lvaddr)
+                                            max_sz = (lvaddr + lfsz) - p_vaddr
+                                            if ph[5] > max_sz:
+                                                ph[5] = max_sz
+                                            mapped = True
+                                            break
+                                if not mapped:
+                                    ph[2] = 0
+                                    ph[5] = 0
                             ef.write(struct.pack("<IIQQQQQQ", *ph))
 
                 seg_report = {
