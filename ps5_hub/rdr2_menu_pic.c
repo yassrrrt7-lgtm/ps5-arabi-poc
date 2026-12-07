@@ -153,6 +153,10 @@ void _start(void) {
         "nop\n\t"
         "nop\n\t"
         "nop\n\t"
+        "jmp rdr2_hook_entry_4\n\t"
+        "nop\n\t"
+        "nop\n\t"
+        "nop\n\t"
     );
 }
 
@@ -1106,6 +1110,144 @@ uint64_t rdr2_hook_entry_3(uint64_t rdi, uint64_t rsi, uint64_t rdx,
     uint64_t orig_fn = rdr2_createmovie_inspect(rdi, rsi, rdx);
     if (!orig_fn) return 0;
     return ((rdr2_gfx_fn_t)(uintptr_t)orig_fn)(rdi, rsi, rdx, rcx, r8, r9);
+}
+#endif
+
+/* +0x28: 0x55b17f0 — GFxFileOpener::GetFileModifyTime(this, const char *built_url)
+ * Real vtable[3] of State_FileOpener (0x6b0d318), 16-byte aligned slot: 31 C0 C3 90...
+ * Calls original trampoline first to get orig_mtime; records built_url + orig_mtime for
+ * font/efigs/.gfx; captures memory:$ immediately or triggers one-shot cache break (orig_mtime + 1). */
+typedef int64_t (*rdr2_mtime_fn_t)(uint64_t, uint64_t);
+
+static void pic_fmt_mtime_log(char *dst, size_t cap, int64_t mtime, const char *purl) {
+    const char *pfx = "MT|";
+    size_t pos = 0;
+    for (size_t i = 0; pfx[i] && pos + 1 < cap; i++) dst[pos++] = pfx[i];
+    int64_t v = mtime;
+    if (v < 0) {
+        if (pos + 1 < cap) dst[pos++] = '-';
+        v = -v;
+    }
+    char tmp[24];
+    size_t n = 0;
+    uint64_t uv = (uint64_t)v;
+    do {
+        tmp[n++] = (char)('0' + (uv % 10ULL));
+        uv /= 10ULL;
+    } while (uv && n < sizeof(tmp));
+    while (n > 0 && pos + 1 < cap) dst[pos++] = tmp[--n];
+    if (pos + 1 < cap) dst[pos++] = '|';
+    for (size_t k = 0; purl && purl[k] && pos + 1 < cap; k++) dst[pos++] = purl[k];
+    dst[pos] = '\0';
+}
+
+int64_t rdr2_get_mtime_hook(uint64_t rdi, uint64_t rsi) {
+    Rdr2HookState *st = rdr2_get_state();
+    if (!st || !st->orig_get_mtime) return 0;
+
+    int64_t orig_mtime = ((rdr2_mtime_fn_t)(uintptr_t)st->orig_get_mtime)(rdi, rsi);
+    if (rsi < 0x10000ULL || rsi >= 0x800000000000ULL) return orig_mtime;
+
+    const char *purl = (const char *)(uintptr_t)rsi;
+    if (!purl[0]) return orig_mtime;
+
+    __atomic_fetch_add(&st->mtime_hits, 1, __ATOMIC_RELAXED);
+    pic_step(st, RDR2_STEP_MTIME);
+
+    int is_target = (pic_strstr_ci(purl, "font") ||
+                     pic_strstr_ci(purl, "efigs") ||
+                     pic_strstr_ci(purl, ".gfx"));
+    if (!is_target) return orig_mtime;
+
+    char log_line[RDR2_LOG_STR_MAX];
+    pic_fmt_mtime_log(log_line, sizeof(log_line), orig_mtime, purl);
+    rdr2_log_record(st, pic_joaat(log_line), log_line);
+
+    size_t uk = 0;
+    while (uk + 1 < sizeof(st->last_open_url) && purl[uk]) {
+        st->last_open_url[uk] = purl[uk];
+        uk++;
+    }
+    st->last_open_url[uk] = '\0';
+
+    uint64_t addr = 0;
+    uint32_t sz = 0;
+    if (pic_parse_mem_url(purl, &addr, &sz) &&
+        addr >= 0x10000ULL && addr < 0x800000000000ULL &&
+        sz >= 16U && sz <= 2500000U) {
+        int is_named_font = (pic_strstr_ci(purl, "font") || pic_strstr_ci(purl, "efigs"));
+        int in_range = (sz >= 500000U && sz <= 2500000U);
+        if (is_named_font || in_range) {
+            int prev_captured = (__atomic_load_n(&st->orig_font_captured, __ATOMIC_ACQUIRE) != 0);
+            int prev_named = (st->_pad_font != 0);
+            int should_capture = 0;
+            if (st->mode == ARABI_MODE_PURE_CAPTURE || st->capture_mode) {
+                if (!prev_captured) should_capture = 1;
+                else if (is_named_font) should_capture = (!prev_named || sz > st->orig_font_size);
+                else should_capture = (!prev_named && sz > st->orig_font_size);
+            }
+            if (should_capture && pic_copy_font_buf(st, addr, sz, 16U)) {
+                st->_pad_font = is_named_font ? 1U : 0U;
+                __atomic_fetch_add(&st->font_create_ok, 1, __ATOMIC_RELAXED);
+                pic_step(st, RDR2_STEP_ORIG_OK);
+            }
+        }
+        return orig_mtime;
+    }
+
+    if ((st->mode == ARABI_MODE_PURE_CAPTURE || st->capture_mode) &&
+        pic_strstr_ci(purl, "font_lib_efigs") &&
+        __atomic_load_n(&st->orig_font_captured, __ATOMIC_ACQUIRE) == 0 &&
+        __atomic_exchange_n(&st->mtime_cache_broken, 1U, __ATOMIC_ACQ_REL) == 0U) {
+        return orig_mtime + 1;
+    }
+
+    return orig_mtime;
+}
+
+#ifdef RDR2_PIC_FLAT
+__attribute__((naked))
+void rdr2_hook_entry_4(void) {
+    __asm__ volatile(
+        "push %rdi\n\t"
+        "push %rsi\n\t"
+        "push %rdx\n\t"
+        "push %rcx\n\t"
+        "push %r8\n\t"
+        "push %r9\n\t"
+        "sub $136, %rsp\n\t"
+        "movdqu %xmm0, 0(%rsp)\n\t"
+        "movdqu %xmm1, 16(%rsp)\n\t"
+        "movdqu %xmm2, 32(%rsp)\n\t"
+        "movdqu %xmm3, 48(%rsp)\n\t"
+        "movdqu %xmm4, 64(%rsp)\n\t"
+        "movdqu %xmm5, 80(%rsp)\n\t"
+        "movdqu %xmm6, 96(%rsp)\n\t"
+        "movdqu %xmm7, 112(%rsp)\n\t"
+        "call rdr2_get_mtime_hook\n\t"
+        "movdqu 0(%rsp), %xmm0\n\t"
+        "movdqu 16(%rsp), %xmm1\n\t"
+        "movdqu 32(%rsp), %xmm2\n\t"
+        "movdqu 48(%rsp), %xmm3\n\t"
+        "movdqu 64(%rsp), %xmm4\n\t"
+        "movdqu 80(%rsp), %xmm5\n\t"
+        "movdqu 96(%rsp), %xmm6\n\t"
+        "movdqu 112(%rsp), %xmm7\n\t"
+        "add $136, %rsp\n\t"
+        "pop %r9\n\t"
+        "pop %r8\n\t"
+        "pop %rcx\n\t"
+        "pop %rdx\n\t"
+        "pop %rsi\n\t"
+        "pop %rdi\n\t"
+        "ret\n\t"
+    );
+}
+#else
+int64_t rdr2_hook_entry_4(uint64_t rdi, uint64_t rsi, uint64_t rdx,
+                          uint64_t rcx, uint64_t r8, uint64_t r9) {
+    (void)rdx; (void)rcx; (void)r8; (void)r9;
+    return rdr2_get_mtime_hook(rdi, rsi);
 }
 #endif
 

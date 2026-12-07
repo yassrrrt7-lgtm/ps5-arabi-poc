@@ -123,6 +123,9 @@ typedef struct {
     uint32_t top_mem_sz[5];
     uint32_t _pad_top_mem;
     uint64_t orig_create_movie; /* arena_rx trampoline -> 0x54d7bb0 + 6 (CreateMovie_LoadState) */
+    uint64_t orig_get_mtime;    /* arena_rx trampoline -> 0x55b17f0 + 6 (GFxFileOpener::GetFileModifyTime) */
+    uint32_t mtime_cache_broken;/* one-shot guard: 1 once orig_mtime + 1 returned for font_lib_efigs */
+    uint32_t _pad_mtime;
 } Rdr2HookState;
 
 #define RDR2_STEP_HOOK_ENTER   (1u << 0)  /* hook entry_2 reached for font_lib_efigs */

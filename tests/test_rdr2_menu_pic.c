@@ -61,6 +61,12 @@ static const char *mock_orig_ctext_get(uint64_t rdi, uint64_t rsi, uint64_t rdx,
     return "Back";
 }
 
+static int64_t g_mock_mtime_ret = 0;
+static int64_t mock_orig_get_mtime(uint64_t rdi, uint64_t rsi) {
+    (void)rdi; (void)rsi;
+    return g_mock_mtime_ret;
+}
+
 int main(void) {
     Rdr2HookState st;
     memset(&st, 0, sizeof(st));
@@ -432,6 +438,44 @@ int main(void) {
         assert(memcmp(big_cap_buf, cfx_font_buf, 1487443U) == 0);
         assert(st3.log_count == 1 && strstr(st3.logs[0].orig, "1487443") != NULL);
         assert(strstr(st3.last_open_url, "str:00005(329248).gfx") != NULL);
+
+        rdr2_set_state(&st);
+    }
+
+    /* 5g. Direct GFxFileOpener::GetFileModifyTime (0x55b17f0 -> rdr2_hook_entry_4) in Mode 0:
+     * logs built_url + orig_mtime, performs one-shot cache break (orig_mtime + 1) for non-memory font_lib_efigs,
+     * and immediately captures memory:$ font_lib_efigs when resolved. */
+    {
+        Rdr2HookState st4;
+        memset(&st4, 0, sizeof(st4));
+        st4.mode = ARABI_MODE_PURE_CAPTURE;
+        st4.capture_mode = 1;
+        st4.arena_rw_base = (uint64_t)(uintptr_t)big_cap_buf;
+        st4.arena_rw_size = 2000000;
+        st4.orig_font_buf_va = (uint64_t)(uintptr_t)big_cap_buf;
+        st4.orig_font_buf_cap = 2000000;
+        st4.orig_get_mtime = (uint64_t)(uintptr_t)mock_orig_get_mtime;
+        rdr2_set_state(&st4);
+
+        g_mock_mtime_ret = 0;
+        /* 1st non-memory font_lib_efigs.gfx -> one-shot cache break: returns orig_mtime + 1 (1) */
+        assert(rdr2_hook_entry_4(0x1234, (uint64_t)(uintptr_t)"font_lib_efigs.gfx", 0, 0, 0, 0) == 1);
+        assert(st4.mtime_cache_broken == 1);
+        assert(st4.orig_font_captured == 0);
+        assert(st4.log_count == 1 && strcmp(st4.logs[0].orig, "MT|0|font_lib_efigs.gfx") == 0);
+
+        /* 2nd non-memory font_lib_efigs.gfx -> one-shot guard prevents repeat: returns orig_mtime (0) */
+        assert(rdr2_hook_entry_4(0x1234, (uint64_t)(uintptr_t)"font_lib_efigs.gfx", 0, 0, 0, 0) == 0);
+
+        /* memory:$ font_lib_efigs -> captured immediately and returns orig_mtime (0) */
+        memset(big_cap_buf, 0, 2000000);
+        cfx_font_buf[0] = 'C'; cfx_font_buf[1] = 'F'; cfx_font_buf[2] = 'X'; cfx_font_buf[3] = 0x0A;
+        char mem_u[128];
+        snprintf(mem_u, sizeof(mem_u), "memory:$%llx,1487443,0:font_lib_efigs.gfx",
+                 (unsigned long long)(uintptr_t)cfx_font_buf);
+        assert(rdr2_hook_entry_4(0x1234, (uint64_t)(uintptr_t)mem_u, 0, 0, 0, 0) == 0);
+        assert(st4.orig_font_captured == 1 && st4.orig_font_size == 1487443U);
+        assert(memcmp(big_cap_buf, cfx_font_buf, 1487443U) == 0);
 
         rdr2_set_state(&st);
     }
