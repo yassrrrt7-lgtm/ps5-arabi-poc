@@ -868,7 +868,8 @@ uint64_t rdr2_mem_open_inspect(uint64_t rdi, uint64_t rsi, uint64_t rdx) {
             addr >= 0x10000ULL && addr < 0x800000000000ULL &&
             sz >= 16U && sz <= 2500000U) {
             const uint8_t *hdr = (const uint8_t *)(uintptr_t)addr;
-            int is_gfx_magic = ((hdr[0] == 'G' || hdr[0] == 'C') && hdr[1] == 'F' && hdr[2] == 'X');
+            int is_gfx_magic = (((hdr[0] == 'G' || hdr[0] == 'C') && hdr[1] == 'F' && hdr[2] == 'X') ||
+                                ((hdr[0] == 'F' || hdr[0] == 'C') && hdr[1] == 'W' && hdr[2] == 'S'));
             int is_gfx_ext = pic_ends_with_ci(purl, ".gfx");
             if (is_gfx_magic || is_gfx_ext) {
                 __atomic_fetch_add(&st->font_hits, 1, __ATOMIC_RELAXED);
@@ -894,13 +895,13 @@ uint64_t rdr2_mem_open_inspect(uint64_t rdi, uint64_t rsi, uint64_t rdx) {
                 int prev_captured = (__atomic_load_n(&st->orig_font_captured, __ATOMIC_ACQUIRE) != 0);
                 int prev_named = (st->_pad_font != 0);
                 int should_capture = 0;
-                if ((st->mode == ARABI_MODE_PURE_CAPTURE || st->capture_mode) && is_gfx_magic) {
+                if (st->mode == ARABI_MODE_PURE_CAPTURE || st->capture_mode) {
                     if (!prev_captured) {
-                        should_capture = (is_named_font || sz > 500000U);
+                        should_capture = (is_named_font || sz >= 500000U);
                     } else if (is_named_font) {
                         should_capture = (!prev_named || sz > st->orig_font_size);
                     } else {
-                        should_capture = (!prev_named && sz > 500000U && sz > st->orig_font_size);
+                        should_capture = (!prev_named && sz >= 500000U && sz > st->orig_font_size);
                     }
                 }
 
@@ -915,6 +916,18 @@ uint64_t rdr2_mem_open_inspect(uint64_t rdi, uint64_t rsi, uint64_t rdx) {
                 }
                 if (captured_now || !__atomic_load_n(&st->orig_font_captured, __ATOMIC_ACQUIRE)) {
                     pic_fmt_open_log(st->last_open_url, sizeof(st->last_open_url), hdr, sz, purl);
+                }
+            } else {
+                /* Safety net: record top 5 largest non-GFX memory:$ calls in logs[] */
+                size_t min_i = 0;
+                for (size_t i = 1; i < 5U; i++) {
+                    if (st->top_mem_sz[i] < st->top_mem_sz[min_i]) min_i = i;
+                }
+                if (sz > st->top_mem_sz[min_i]) {
+                    st->top_mem_sz[min_i] = sz;
+                    char top_line[RDR2_LOG_STR_MAX];
+                    pic_fmt_open_log(top_line, sizeof(top_line), hdr, sz, purl);
+                    rdr2_log_record(st, pic_joaat(top_line), top_line);
                 }
             }
         }

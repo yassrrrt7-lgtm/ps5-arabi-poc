@@ -2304,7 +2304,7 @@ static const char *autohook_state_name(int st) {
 static int autohook_next_cmd(char *out, size_t out_sz) {
     uint64_t now = arabi_mono_ms();
     if (now < g_ah_next_ms) return 0;
-    g_ah_next_ms = now + 100;
+    g_ah_next_ms = now + 25;
     pid_t pid = afr_find_game_pid("CUSA08519", NULL, 0);
     if (pid <= 0) { g_ah_pid = -1; g_ah_tries = 0; g_ah_hook_pending = 0; g_ah_state = 0; if (g_ah_done_pid > 0) g_ah_done_pid = -1; return 0; }
     if (pid == g_ah_done_pid) return 0;
@@ -2344,7 +2344,7 @@ static int autohook_next_cmd(char *out, size_t out_sz) {
     if (g_ah_tries >= 20) { g_ah_done_pid = pid; g_ah_state = 7; return 0; }
     g_ah_tries++;
     g_ah_state = 4;
-    g_ah_next_ms = now + 100;
+    g_ah_next_ms = now + 25;
     snprintf(out, out_sz, "{\"cmd\":\"SYNAPSE_ARENA_TEST\",\"title_id\":\"CUSA08519\"}");
     return 1;
 }
@@ -2362,7 +2362,7 @@ static void autohook_consume(int sink_rd) {
         g_ah_hook_pending = 0;
         if (strstr(buf, "\"ok\":true")) { g_ah_done_pid = g_ah_pid; g_ah_state = 6; }
         else if (++g_ah_tries >= 20) { g_ah_done_pid = g_ah_pid; g_ah_state = 7; }
-        else { g_ah_state = 4; g_ah_next_ms = arabi_mono_ms() + 100; }
+        else { g_ah_state = 4; g_ah_next_ms = arabi_mono_ms() + 25; }
     }
 }
 
@@ -2458,13 +2458,14 @@ static void *bridge_thread_fn(void *arg) {
             pfd.fd = sock;
             pfd.events = POLLIN;
             pfd.revents = 0;
-            int prc = poll(&pfd, 1, 100);
+            int prc = poll(&pfd, 1, 25);
             if (prc < 0) {
                 if (errno == EINTR) continue;
                 break;
             }
             if (prc == 0) {
-                if (arabi_mono_ms() - last_idle_ms < 2000) continue;
+                uint64_t idle_int_ms = (strcmp(g_active_title, "IDLE") == 0) ? 50ULL : 2000ULL;
+                if (arabi_mono_ms() - last_idle_ms < idle_int_ms) continue;
                 last_idle_ms = arabi_mono_ms();
                 /* Periodic check while idle: detect game launch/exit/switch within 2s */
                 char cur_title[64] = "", cur_app0[MAX_PATH_LEN] = "";
