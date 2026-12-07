@@ -149,6 +149,10 @@ void _start(void) {
         "nop\n\t"
         "nop\n\t"
         "nop\n\t"
+        "jmp rdr2_hook_entry_3\n\t"
+        "nop\n\t"
+        "nop\n\t"
+        "nop\n\t"
     );
 }
 
@@ -982,6 +986,124 @@ void rdr2_hook_entry_2(void) {
 uint64_t rdr2_hook_entry_2(uint64_t rdi, uint64_t rsi, uint64_t rdx,
                            uint64_t rcx, uint64_t r8, uint64_t r9) {
     uint64_t orig_fn = rdr2_mem_open_inspect(rdi, rsi, rdx);
+    if (!orig_fn) return 0;
+    return ((rdr2_gfx_fn_t)(uintptr_t)orig_fn)(rdi, rsi, rdx, rcx, r8, r9);
+}
+#endif
+
+/* +0x20: 0x54d7bb0 — GFxLoaderImpl::CreateMovie_LoadState(this, const GFxURLBuilder::LocationInfo& loc, ...)
+ * Pure read-only capture hook in Mode 0 (NO fake_opener, NO state_bag modification).
+ * Disassembly proven (0x54d7bb0+0x2090): rsi = LocationInfo*, GString pData at *(rsi + 0x08),
+ * DataDesc* = pData & ~3ULL, const char* at desc + 0x0C. */
+uint64_t rdr2_createmovie_inspect(uint64_t rdi, uint64_t rsi, uint64_t rdx) {
+    (void)rdi;
+    (void)rdx;
+    Rdr2HookState *st = rdr2_get_state();
+    if (!st || !st->orig_create_movie) return 0;
+
+    if (rsi >= 0x10000ULL && rsi < 0x800000000000ULL) {
+        uint64_t raw_p = *(const uint64_t *)(uintptr_t)(rsi + 8ULL);
+        uint64_t desc = raw_p & ~3ULL;
+        if (desc >= 0x10000ULL && desc < 0x800000000000ULL) {
+            const char *purl = (const char *)(uintptr_t)(desc + 0x0C);
+            if (purl[0]) {
+                uint64_t addr = 0;
+                uint32_t sz = 0;
+                if (pic_parse_mem_url(purl, &addr, &sz) &&
+                    addr >= 0x10000ULL && addr < 0x800000000000ULL && sz >= 16U) {
+                    const uint8_t *hdr = (const uint8_t *)(uintptr_t)addr;
+                    char log_line[RDR2_LOG_STR_MAX];
+                    pic_fmt_open_log(log_line, sizeof(log_line), hdr, sz, purl);
+                    rdr2_log_record(st, pic_joaat(log_line), log_line);
+
+                    __atomic_fetch_add(&st->font_hits, 1, __ATOMIC_RELAXED);
+                    size_t k = 0;
+                    while (k + 1 < sizeof(st->last_gfx_url) && purl[k]) {
+                        st->last_gfx_url[k] = purl[k];
+                        k++;
+                    }
+                    st->last_gfx_url[k] = '\0';
+
+                    if (st->mode == ARABI_MODE_PURE_CAPTURE || st->capture_mode) {
+                        char exp_name[32];
+                        (void)pic_extract_exporter_name(hdr, sz, exp_name, sizeof(exp_name));
+                        int is_named_font = (pic_strstr_ci(exp_name, "font") ||
+                                             pic_strstr_ci(exp_name, "efigs") ||
+                                             pic_strstr_ci(purl, "font") ||
+                                             pic_strstr_ci(purl, "efigs"));
+                        int prev_captured = (__atomic_load_n(&st->orig_font_captured, __ATOMIC_ACQUIRE) != 0);
+                        int prev_named = (st->_pad_font != 0);
+                        int in_range = (sz >= 500000U && sz <= 2500000U);
+                        int should_capture = 0;
+                        if (!prev_captured) {
+                            should_capture = (in_range || (is_named_font && sz <= 2500000U));
+                        } else if (is_named_font && sz <= 2500000U) {
+                            should_capture = (!prev_named || sz > st->orig_font_size);
+                        } else if (in_range) {
+                            should_capture = (!prev_named && sz > st->orig_font_size);
+                        }
+                        if (should_capture && pic_copy_font_buf(st, addr, sz, 16U)) {
+                            st->_pad_font = is_named_font ? 1U : 0U;
+                            __atomic_fetch_add(&st->font_create_ok, 1, __ATOMIC_RELAXED);
+                            pic_step(st, RDR2_STEP_ORIG_OK);
+                            pic_fmt_open_log(st->last_open_url, sizeof(st->last_open_url), hdr, sz, purl);
+                        }
+                    }
+                } else {
+                    rdr2_log_record(st, pic_joaat(purl), purl);
+                }
+            }
+        }
+    }
+    return st->orig_create_movie;
+}
+
+#ifdef RDR2_PIC_FLAT
+__attribute__((naked))
+void rdr2_hook_entry_3(void) {
+    __asm__ volatile(
+        "push %rdi\n\t"
+        "push %rsi\n\t"
+        "push %rdx\n\t"
+        "push %rcx\n\t"
+        "push %r8\n\t"
+        "push %r9\n\t"
+        "sub $136, %rsp\n\t"
+        "movdqu %xmm0, 0(%rsp)\n\t"
+        "movdqu %xmm1, 16(%rsp)\n\t"
+        "movdqu %xmm2, 32(%rsp)\n\t"
+        "movdqu %xmm3, 48(%rsp)\n\t"
+        "movdqu %xmm4, 64(%rsp)\n\t"
+        "movdqu %xmm5, 80(%rsp)\n\t"
+        "movdqu %xmm6, 96(%rsp)\n\t"
+        "movdqu %xmm7, 112(%rsp)\n\t"
+        "call rdr2_createmovie_inspect\n\t"
+        "movdqu 0(%rsp), %xmm0\n\t"
+        "movdqu 16(%rsp), %xmm1\n\t"
+        "movdqu 32(%rsp), %xmm2\n\t"
+        "movdqu 48(%rsp), %xmm3\n\t"
+        "movdqu 64(%rsp), %xmm4\n\t"
+        "movdqu 80(%rsp), %xmm5\n\t"
+        "movdqu 96(%rsp), %xmm6\n\t"
+        "movdqu 112(%rsp), %xmm7\n\t"
+        "add $136, %rsp\n\t"
+        "pop %r9\n\t"
+        "pop %r8\n\t"
+        "pop %rcx\n\t"
+        "pop %rdx\n\t"
+        "pop %rsi\n\t"
+        "pop %rdi\n\t"
+        "test %rax, %rax\n\t"
+        "jz 1f\n\t"
+        "jmp *%rax\n\t"
+        "1:\n\t"
+        "ret\n\t"
+    );
+}
+#else
+uint64_t rdr2_hook_entry_3(uint64_t rdi, uint64_t rsi, uint64_t rdx,
+                           uint64_t rcx, uint64_t r8, uint64_t r9) {
+    uint64_t orig_fn = rdr2_createmovie_inspect(rdi, rsi, rdx);
     if (!orig_fn) return 0;
     return ((rdr2_gfx_fn_t)(uintptr_t)orig_fn)(rdi, rsi, rdx, rcx, r8, r9);
 }

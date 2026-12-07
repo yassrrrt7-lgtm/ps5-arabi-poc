@@ -121,6 +121,8 @@ typedef struct {
     volatile uint64_t last_hook_arg;
     ArabiBreadcrumb breadcrumb_ring[ARABI_BREADCRUMB_CAP];
     uint32_t top_mem_sz[5];
+    uint32_t _pad_top_mem;
+    uint64_t orig_create_movie; /* arena_rx trampoline -> 0x54d7bb0 + 6 (CreateMovie_LoadState) */
 } Rdr2HookState;
 
 #define RDR2_STEP_HOOK_ENTER   (1u << 0)  /* hook entry_2 reached for font_lib_efigs */

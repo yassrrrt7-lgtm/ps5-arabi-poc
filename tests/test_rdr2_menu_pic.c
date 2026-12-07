@@ -399,6 +399,43 @@ int main(void) {
         rdr2_set_state(&st);
     }
 
+    /* 5f. Pure read-only CreateMovie_LoadState (0x54d7bb0 -> rdr2_hook_entry_3) with real LocationInfo/GString/DataDesc:
+     * *(rsi + 0x08) -> (pData & ~3ULL) + 0x0C -> URL; state_bag untouched; captures 1,487,443 bytes */
+    {
+        Rdr2HookState st3;
+        memset(&st3, 0, sizeof(st3));
+        st3.mode = ARABI_MODE_PURE_CAPTURE;
+        st3.capture_mode = 1;
+        st3.arena_rw_base = (uint64_t)(uintptr_t)big_cap_buf;
+        st3.arena_rw_size = 2000000;
+        st3.orig_font_buf_va = (uint64_t)(uintptr_t)big_cap_buf;
+        st3.orig_font_buf_cap = 2000000;
+        st3.orig_create_movie = (uint64_t)(uintptr_t)mock_orig_create_movie;
+        rdr2_set_state(&st3);
+
+        cfx_font_buf[0] = 'C'; cfx_font_buf[1] = 'F'; cfx_font_buf[2] = 'X'; cfx_font_buf[3] = 0x0A;
+        for (size_t i = 4; i < 1487443U; i++) cfx_font_buf[i] = (uint8_t)(i & 0xFF);
+        uint8_t desc_buf[256];
+        memset(desc_buf, 0, sizeof(desc_buf));
+        snprintf((char *)(desc_buf + 0x0C), sizeof(desc_buf) - 0x0C,
+                 "memory:$%llx,1487443,0:str:00005(329248).gfx",
+                 (unsigned long long)(uintptr_t)cfx_font_buf);
+        struct { uint64_t use_flag; uint64_t gstr_pdata; } loc_info = {
+            1ULL, ((uint64_t)(uintptr_t)desc_buf) | 1ULL
+        };
+        struct { uint64_t f0, f1, state_bag; } mock_ldr_ro = {0x1111, 0x2222, 0xDEADBEEF};
+        memset(big_cap_buf, 0, 2000000);
+        g_mock_create_ret = 0xBEEF;
+        assert(rdr2_hook_entry_3((uint64_t)(uintptr_t)&mock_ldr_ro, (uint64_t)(uintptr_t)&loc_info, 0, 0, 0, 0) == 0xBEEF);
+        assert(mock_ldr_ro.state_bag == 0xDEADBEEF); /* untouched! */
+        assert(st3.orig_font_captured == 1 && st3.orig_font_size == 1487443U);
+        assert(memcmp(big_cap_buf, cfx_font_buf, 1487443U) == 0);
+        assert(st3.log_count == 1 && strstr(st3.logs[0].orig, "1487443") != NULL);
+        assert(strstr(st3.last_open_url, "str:00005(329248).gfx") != NULL);
+
+        rdr2_set_state(&st);
+    }
+
     free(cfx_font_buf);
     free(big_cap_buf);
 
