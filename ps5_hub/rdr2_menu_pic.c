@@ -157,6 +157,10 @@ void _start(void) {
         "nop\n\t"
         "nop\n\t"
         "nop\n\t"
+        "jmp rdr2_hook_entry_5\n\t"
+        "nop\n\t"
+        "nop\n\t"
+        "nop\n\t"
     );
 }
 
@@ -1541,6 +1545,122 @@ uint64_t rdr2_hook_entry_4(uint64_t rdi, uint64_t rsi, uint64_t rdx,
 uint64_t rdr2_hook_entry(uint64_t rdi, uint64_t rsi, uint64_t rdx,
                          uint64_t rcx, uint64_t r8, uint64_t r9) {
     return rdr2_hook_entry_0(rdi, rsi, rdx, rcx, r8, r9);
+}
+
+/* ===== Universal Decompression Gate v1 (OodleLZ_Decompress 14-arg hook, 100% read-only) ===== */
+typedef int64_t (*rdr2_oodle_fn_t)(
+    uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+    uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8,
+    uint64_t a9, uint64_t a10, uint64_t a11, uint64_t a12,
+    uint64_t a13, uint64_t a14);
+
+static void pic_append_hex_pad(char *dst, size_t cap, size_t *pos, uint64_t v, int width) {
+    static const char hex[] = "0123456789abcdef";
+    for (int sh = (width - 1) * 4; sh >= 0 && *pos + 1 < cap; sh -= 4) {
+        dst[(*pos)++] = hex[(v >> sh) & 0xFULL];
+    }
+}
+
+static void pic_append_u64_dec(char *dst, size_t cap, size_t *pos, uint64_t v) {
+    char tmp[24];
+    size_t n = 0;
+    do {
+        tmp[n++] = (char)('0' + (v % 10ULL));
+        v /= 10ULL;
+    } while (v && n < sizeof(tmp));
+    while (n > 0 && *pos + 1 < cap) dst[(*pos)++] = tmp[--n];
+}
+
+static int pic_gate_match_magic(const uint8_t *p, uint32_t *magic_be_out) {
+    uint32_t m = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                 ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
+    /* Fonts: GFX\x08 / CFX\x08 (incl. GFX/CFX v6..20), FWS, CWS, TTF (00010000), OTTO, ttcf */
+    if (m == 0x47465808U || m == 0x43465808U ||
+        ((p[0] == 'G' || p[0] == 'C') && p[1] == 'F' && p[2] == 'X' && p[3] >= 6U && p[3] <= 20U) ||
+        (p[0] == 'F' && p[1] == 'W' && p[2] == 'S') ||
+        (p[0] == 'C' && p[1] == 'W' && p[2] == 'S') ||
+        m == 0x00010000U || m == 0x4F54544FU || m == 0x74746366U) {
+        *magic_be_out = m;
+        return 1;
+    }
+    /* Text / Resources: 2TXG (GXT2), 0E147475 (.locres), GMSG (RE), RSC8 / RSC7 */
+    if (m == 0x32545847U || m == 0x0E147475U || m == 0x474D5347U ||
+        m == 0x52534338U || m == 0x52534337U) {
+        *magic_be_out = m;
+        return 1;
+    }
+    return 0;
+}
+
+static uint64_t pic_gate_fnv1a_64(const uint8_t *dst, uint64_t ret_sz) {
+    uint64_t h = 14695981039346656037ULL;
+    uint64_t sample = (ret_sz < 256ULL) ? ret_sz : 256ULL;
+    for (uint64_t i = 0; i < sample; i++) {
+        h ^= (uint64_t)dst[i];
+        h *= 1099511628211ULL;
+    }
+    for (int b = 0; b < 8; b++) {
+        h ^= (ret_sz >> (b * 8)) & 0xFFULL;
+        h *= 1099511628211ULL;
+    }
+    return h;
+}
+
+static void pic_gate_log_record(Rdr2HookState *st, uint32_t magic_be, uint64_t ret_sz,
+                                uint64_t dst_sz, uint64_t h64) {
+    char msg[RDR2_LOG_STR_MAX];
+    size_t pos = 0;
+    pic_append_str(msg, sizeof(msg), &pos, "GATE|magic=");
+    pic_append_hex_pad(msg, sizeof(msg), &pos, (uint64_t)magic_be, 8);
+    pic_append_str(msg, sizeof(msg), &pos, "|sz=");
+    pic_append_u64_dec(msg, sizeof(msg), &pos, ret_sz);
+    pic_append_str(msg, sizeof(msg), &pos, "|dst=");
+    pic_append_u64_dec(msg, sizeof(msg), &pos, dst_sz);
+    pic_append_str(msg, sizeof(msg), &pos, "|h=");
+    pic_append_hex_pad(msg, sizeof(msg), &pos, h64, 16);
+    msg[pos] = '\0';
+
+    uint32_t widx = __sync_fetch_and_add(&st->log_write_idx, 1U);
+    uint32_t idx = widx % RDR2_LOG_CAP;
+    st->logs[idx].hash = (uint32_t)(h64 ^ (h64 >> 32));
+    st->logs[idx].seen_count = 1U;
+    size_t k = 0;
+    while (k + 1 < RDR2_LOG_STR_MAX && msg[k]) {
+        st->logs[idx].orig[k] = msg[k];
+        k++;
+    }
+    st->logs[idx].orig[k] = '\0';
+
+    uint32_t target_cnt = (widx + 1U <= RDR2_LOG_CAP) ? (widx + 1U) : RDR2_LOG_CAP;
+    for (;;) {
+        uint32_t cur = __atomic_load_n(&st->log_count, __ATOMIC_RELAXED);
+        if (cur >= target_cnt) break;
+        if (__sync_bool_compare_and_swap(&st->log_count, cur, target_cnt)) break;
+    }
+}
+
+int64_t rdr2_hook_entry_5(
+    uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
+    uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8,
+    uint64_t a9, uint64_t a10, uint64_t a11, uint64_t a12,
+    uint64_t a13, uint64_t a14) {
+    Rdr2HookState *st = rdr2_get_state();
+    if (!st || !st->orig_oodle_decompress) return 0;
+
+    (void)__sync_fetch_and_add(&st->oodle_hits, 1U);
+    int64_t ret = ((rdr2_oodle_fn_t)(uintptr_t)st->orig_oodle_decompress)(
+        a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
+
+    if (ret >= 4 && pic_va_ok(a3)) {
+        const uint8_t *dst = (const uint8_t *)(uintptr_t)a3;
+        uint32_t magic_be = 0;
+        if (pic_gate_match_magic(dst, &magic_be)) {
+            (void)__sync_fetch_and_add(&st->gate_hits, 1U);
+            uint64_t h64 = pic_gate_fnv1a_64(dst, (uint64_t)ret);
+            pic_gate_log_record(st, magic_be, (uint64_t)ret, a4, h64);
+        }
+    }
+    return ret;
 }
 
 /* Kept for compatibility with unit tests */
