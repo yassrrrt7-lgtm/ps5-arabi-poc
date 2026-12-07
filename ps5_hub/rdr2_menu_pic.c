@@ -1601,9 +1601,19 @@ static int pic_gate_match_magic(const uint8_t *p, uint32_t *magic_be_out) {
         *magic_be_out = m;
         return 1;
     }
-    /* Text / Resources: 2TXG (GXT2), 0E147475 (.locres), GMSG (RE), RSC8 / RSC7 */
-    if (m == 0x32545847U || m == 0x0E147475U || m == 0x474D5347U ||
+    /* Text / Resources: 2TXG (GXT2 LE), GXT2 (BE), 0E147475 (.locres), GMSG (RE), RSC8 / RSC7 */
+    if (m == 0x32545847U || m == 0x47585432U || m == 0x0E147475U || m == 0x474D5347U ||
         m == 0x52534338U || m == 0x52534337U) {
+        *magic_be_out = m;
+        return 1;
+    }
+    return 0;
+}
+
+static int pic_gate_match_text_magic(const uint8_t *p, uint32_t *magic_be_out) {
+    uint32_t m = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+                 ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
+    if (m == 0x32545847U || m == 0x47585432U || m == 0x0E147475U || m == 0x474D5347U) {
         *magic_be_out = m;
         return 1;
     }
@@ -1624,9 +1634,10 @@ static uint64_t pic_gate_fnv1a_64(const uint8_t *dst, uint64_t ret_sz) {
     return h;
 }
 
-static void pic_ring_append_lockfree(Rdr2HookState *st, uint32_t hash32, const char *msg) {
-    uint32_t widx = __sync_fetch_and_add(&st->log_write_idx, 1U);
-    uint32_t idx = widx % RDR2_LOG_CAP;
+#define RDR2_TEXT_LOG_SLOTS 8U
+#define RDR2_MAIN_LOG_CAP   (RDR2_LOG_CAP - RDR2_TEXT_LOG_SLOTS)
+
+static void pic_ring_write_slot(Rdr2HookState *st, uint32_t idx, uint32_t hash32, const char *msg) {
     st->logs[idx].hash = hash32;
     st->logs[idx].seen_count = 1U;
     size_t k = 0;
@@ -1635,8 +1646,14 @@ static void pic_ring_append_lockfree(Rdr2HookState *st, uint32_t hash32, const c
         k++;
     }
     st->logs[idx].orig[k] = '\0';
+}
 
-    uint32_t target_cnt = (widx + 1U <= RDR2_LOG_CAP) ? (widx + 1U) : RDR2_LOG_CAP;
+static void pic_ring_append_lockfree(Rdr2HookState *st, uint32_t hash32, const char *msg) {
+    uint32_t widx = __sync_fetch_and_add(&st->log_write_idx, 1U);
+    uint32_t idx = widx % RDR2_MAIN_LOG_CAP;
+    pic_ring_write_slot(st, idx, hash32, msg);
+
+    uint32_t target_cnt = (widx + 1U <= RDR2_MAIN_LOG_CAP) ? (widx + 1U) : RDR2_MAIN_LOG_CAP;
     for (;;) {
         uint32_t cur = __atomic_load_n(&st->log_count, __ATOMIC_RELAXED);
         if (cur >= target_cnt) break;
@@ -1644,8 +1661,14 @@ static void pic_ring_append_lockfree(Rdr2HookState *st, uint32_t hash32, const c
     }
 }
 
+static void pic_ring_append_text_reserved(Rdr2HookState *st, uint32_t hash32, const char *msg) {
+    uint32_t t_no = __sync_fetch_and_add(&st->text_hits, 1U);
+    uint32_t idx = RDR2_MAIN_LOG_CAP + (t_no % RDR2_TEXT_LOG_SLOTS);
+    pic_ring_write_slot(st, idx, hash32, msg);
+}
+
 static void pic_gate_log_record(Rdr2HookState *st, const char *tag, uint32_t magic_be,
-                                uint64_t ret_sz, uint64_t dst_sz, int has_dst, uint64_t h64) {
+                                uint64_t ret_sz, uint64_t dst_sz, int has_dst, uint64_t h64, int is_text) {
     char msg[RDR2_LOG_STR_MAX];
     size_t pos = 0;
     pic_append_str(msg, sizeof(msg), &pos, tag);
@@ -1660,11 +1683,12 @@ static void pic_gate_log_record(Rdr2HookState *st, const char *tag, uint32_t mag
     pic_append_str(msg, sizeof(msg), &pos, "|h=");
     pic_append_hex_pad(msg, sizeof(msg), &pos, h64, 16);
     msg[pos] = '\0';
-    pic_ring_append_lockfree(st, (uint32_t)(h64 ^ (h64 >> 32)), msg);
+    if (is_text) pic_ring_append_text_reserved(st, (uint32_t)(h64 ^ (h64 >> 32)), msg);
+    else pic_ring_append_lockfree(st, (uint32_t)(h64 ^ (h64 >> 32)), msg);
 }
 
 static void pic_gate_log_dec(Rdr2HookState *st, uint32_t magic_be,
-                             uint64_t decoded_cnt, uint64_t bsz, uint64_t h64) {
+                             uint64_t decoded_cnt, uint64_t bsz, uint64_t h64, int is_text) {
     char msg[RDR2_LOG_STR_MAX];
     size_t pos = 0;
     pic_append_str(msg, sizeof(msg), &pos, "DEC|magic=");
@@ -1676,23 +1700,13 @@ static void pic_gate_log_dec(Rdr2HookState *st, uint32_t magic_be,
     pic_append_str(msg, sizeof(msg), &pos, "|h=");
     pic_append_hex_pad(msg, sizeof(msg), &pos, h64, 16);
     msg[pos] = '\0';
-    pic_ring_append_lockfree(st, (uint32_t)(h64 ^ (h64 >> 32)), msg);
+    if (is_text) pic_ring_append_text_reserved(st, (uint32_t)(h64 ^ (h64 >> 32)), msg);
+    else pic_ring_append_lockfree(st, (uint32_t)(h64 ^ (h64 >> 32)), msg);
 }
 
-static void pic_gate_log_raw(Rdr2HookState *st, uint32_t magic_be,
-                             uint64_t decoded_cnt, uint64_t bsz) {
-    char msg[RDR2_LOG_STR_MAX];
-    size_t pos = 0;
-    pic_append_str(msg, sizeof(msg), &pos, "RAW|magic=");
-    pic_append_hex_pad(msg, sizeof(msg), &pos, (uint64_t)magic_be, 8);
-    pic_append_str(msg, sizeof(msg), &pos, "|out=");
-    pic_append_u64_dec(msg, sizeof(msg), &pos, decoded_cnt);
-    pic_append_str(msg, sizeof(msg), &pos, "|bsz=");
-    pic_append_u64_dec(msg, sizeof(msg), &pos, bsz);
-    msg[pos] = '\0';
-    pic_ring_append_lockfree(st, magic_be ^ (uint32_t)decoded_cnt, msg);
-}
-
+/* NOTE: 0x49e9c30 uses a 0x40000 (256 KB) window and resets decBufPos=0 per window (either copying
+ * from r15+0x48 ring buffer or advancing r15+0x18); writing full 723,239-byte font into decBuf here
+ * would overflow the 256 KB / tail slice, so font swap stays disabled until hooked at 0x49e9c30 output. */
 int64_t rdr2_hook_entry_5(
     uint64_t decoder, uint64_t out_ptr, uint64_t decBuf, int64_t decBufPos,
     int64_t decBufferSize, int64_t decBufAvail, uint64_t compBuf, int64_t compAvail,
@@ -1713,18 +1727,11 @@ int64_t rdr2_hook_entry_5(
                 const uint8_t *ptr = (const uint8_t *)(uintptr_t)ptr_va;
                 uint64_t bsz = (decBufferSize > 0) ? (uint64_t)decBufferSize : 0ULL;
                 uint32_t magic_be = 0;
-                if (pic_gate_match_magic(ptr, &magic_be)) {
+                int is_text = pic_gate_match_text_magic(ptr, &magic_be);
+                if (is_text || pic_gate_match_magic(ptr, &magic_be)) {
                     (void)__sync_fetch_and_add(&st->gate_hits, 1U);
                     uint64_t h64 = pic_gate_fnv1a_64(ptr, (uint64_t)decoded_cnt);
-                    pic_gate_log_dec(st, magic_be, (uint64_t)decoded_cnt, bsz, h64);
-                }
-                if (__atomic_load_n(&st->oodle_raw_hits, __ATOMIC_RELAXED) < 8U) {
-                    uint32_t raw_no = __sync_fetch_and_add(&st->oodle_raw_hits, 1U);
-                    if (raw_no < 8U) {
-                        uint32_t raw_magic = ((uint32_t)ptr[0] << 24) | ((uint32_t)ptr[1] << 16) |
-                                             ((uint32_t)ptr[2] << 8)  | (uint32_t)ptr[3];
-                        pic_gate_log_raw(st, raw_magic, (uint64_t)decoded_cnt, bsz);
-                    }
+                    pic_gate_log_dec(st, magic_be, (uint64_t)decoded_cnt, bsz, h64, is_text);
                 }
             }
         }
@@ -1770,11 +1777,12 @@ int64_t rdr2_hook_entry_6(uint64_t rdi, uint64_t rsi) {
         if (tot_after >= 16ULL) {
             const uint8_t *dst = (const uint8_t *)(uintptr_t)out_before;
             uint32_t magic_be = 0;
-            if (pic_gate_match_magic(dst, &magic_be)) {
+            int is_text = pic_gate_match_text_magic(dst, &magic_be);
+            if (is_text || pic_gate_match_magic(dst, &magic_be)) {
                 (void)__sync_fetch_and_add(&st->zlib_gate_hits, 1U);
                 uint64_t chunk_out = tot_after - tot_before;
                 uint64_t h64 = pic_gate_fnv1a_64(dst, chunk_out);
-                pic_gate_log_record(st, "ZLIB", magic_be, chunk_out, 0ULL, 0, h64);
+                pic_gate_log_record(st, "ZLIB", magic_be, chunk_out, 0ULL, 0, h64, is_text);
             }
         }
     }

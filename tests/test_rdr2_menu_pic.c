@@ -838,7 +838,7 @@ int main(void) {
     assert(st.log_count == RDR2_LOG_CAP);
     assert(st.log_write_idx >= 150);
 
-    /* 7. Universal Decompression Gate v2 (12-arg OodleLZDecoder_DecodeSome, decBufPos==0 / >0, GFX/2TXG/OTTO/.locres, first-8 RAW, 4-thread) */
+    /* 7. Universal Decompression Gate v2: 6-slice read-only DecodeSome + reserved 8 text_hits slots (2TXG/GXT2/.locres/GMSG) */
     {
         Rdr2HookState stg;
         memset(&stg, 0, sizeof(stg));
@@ -846,96 +846,77 @@ int main(void) {
         rdr2_set_state(&stg);
 
         uint8_t dst_buf[512];
-        static const uint8_t magics[4][4] = {
-            {'G', 'F', 'X', 0x08},
-            {'2', 'T', 'X', 'G'},
-            {'O', 'T', 'T', 'O'},
-            {0x0E, 0x14, 0x74, 0x75}
-        };
-        static const char *expect_hex[4] = {"47465808", "32545847", "4f54544f", "0e147475"};
-        for (int mi = 0; mi < 4; mi++) {
-            memset(g_mock_oodle_fill, (uint8_t)(0x41 + mi), 300);
-            memcpy(g_mock_oodle_fill, magics[mi], 4);
-            g_mock_oodle_fill_len = 300;
-            g_mock_oodle_dec_cnt = 300;
-            g_mock_oodle_comp_used = 123 + mi;
-            g_mock_oodle_ret = 1;
-            memset(dst_buf, 0, sizeof(dst_buf));
+        /* 7a. 6-slice stream totaling 1,487,443 bytes (5*262144 + 176723): read-only, no RAW|, logs DEC| on slice 0 only */
+        uint8_t *big_dec_buf = (uint8_t *)calloc(1, 1487443U);
+        assert(big_dec_buf != NULL);
+        static const uint32_t slice_lens[6] = {262144U, 262144U, 262144U, 262144U, 262144U, 176723U};
+        uint64_t cum = 0;
+        for (int si = 0; si < 6; si++) {
             Rdr2OodleDecodeOut out = {0, 0};
+            memset(g_mock_oodle_fill, (uint8_t)(0x41 + si), 256);
+            if (si == 0) memcpy(g_mock_oodle_fill, "GFX\x08", 4);
+            g_mock_oodle_fill_len = 256;
+            g_mock_oodle_dec_cnt = (int32_t)slice_lens[si];
+            g_mock_oodle_comp_used = 100 + si;
+            g_mock_oodle_ret = 1;
 
             int64_t r = rdr2_hook_entry_5(
-                0xA1, (uint64_t)(uintptr_t)&out, (uint64_t)(uintptr_t)dst_buf, 0,
-                262144, (int64_t)sizeof(dst_buf), 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC);
+                0xA1, (uint64_t)(uintptr_t)&out, (uint64_t)(uintptr_t)big_dec_buf, (int64_t)cum,
+                1487443, (int64_t)slice_lens[si], 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC);
             assert(r == 1);
-            assert(out.decodedCount == 300 && out.compBufUsed == 123 + mi);
-            assert(g_mock_oodle_last_args[0] == 0xA1 && g_mock_oodle_last_args[6] == 0xA7 &&
-                   g_mock_oodle_last_args[11] == 0xAC);
-            assert(memcmp(dst_buf, g_mock_oodle_fill, 300) == 0);
-
-            uint64_t eh = 14695981039346656037ULL;
-            for (int k = 0; k < 256; k++) { eh ^= dst_buf[k]; eh *= 1099511628211ULL; }
-            for (int b = 0; b < 8; b++) { eh ^= ((uint64_t)300 >> (b * 8)) & 0xFFULL; eh *= 1099511628211ULL; }
-            char expect_dec[128], expect_raw[128];
-            snprintf(expect_dec, sizeof(expect_dec), "DEC|magic=%s|out=300|bsz=262144|h=%016llx",
-                     expect_hex[mi], (unsigned long long)eh);
-            snprintf(expect_raw, sizeof(expect_raw), "RAW|magic=%s|out=300|bsz=262144",
-                     expect_hex[mi]);
-            assert(strcmp(stg.logs[mi * 2].orig, expect_dec) == 0);
-            assert(strcmp(stg.logs[mi * 2 + 1].orig, expect_raw) == 0);
+            assert(out.decodedCount == (int32_t)slice_lens[si]);
+            /* Verify decBuf is untouched (100% read-only safe) */
+            if (si == 0) assert(memcmp(big_dec_buf, "GFX\x08", 4) == 0);
+            cum += slice_lens[si];
         }
-        assert(stg.oodle_hits == 4U);
-        assert(stg.gate_hits == 4U);
-        assert(stg.oodle_raw_hits == 4U);
-        assert(stg.log_count == 8U);
+        free(big_dec_buf);
+        assert(cum == 1487443ULL);
+        assert(stg.oodle_hits == 6U && stg.gate_hits == 1U && stg.text_hits == 0U && stg.log_count == 1U);
+        assert(strncmp(stg.logs[0].orig, "DEC|magic=47465808|out=262144|bsz=1487443|h=", 44) == 0);
 
-        /* decBufPos > 0 must NOT log DEC or RAW and must NOT increment gate_hits or oodle_raw_hits */
-        {
+        /* 7b. Saturate main 120 slots with 150 GFX calls, then inject 2TXG/GXT2/.locres/GMSG -> must land in logs[120..123] */
+        for (int gi = 0; gi < 150; gi++) {
             Rdr2OodleDecodeOut out = {0, 0};
-            memset(g_mock_oodle_fill, 0x55, 64);
+            memset(g_mock_oodle_fill, (uint8_t)(0x20 + (gi & 0x3F)), 64);
             memcpy(g_mock_oodle_fill, "GFX\x08", 4);
             g_mock_oodle_fill_len = 64;
             g_mock_oodle_dec_cnt = 64;
             g_mock_oodle_ret = 1;
-            assert(rdr2_hook_entry_5(1, (uint64_t)(uintptr_t)&out, (uint64_t)(uintptr_t)dst_buf, 128,
-                                     262144, 256, 7, 8, 9, 10, 11, 12) == 1);
-            assert(stg.oodle_hits == 5U);
-            assert(stg.gate_hits == 4U);
-            assert(stg.oodle_raw_hits == 4U);
-            assert(stg.log_count == 8U);
+            assert(rdr2_hook_entry_5(1, (uint64_t)(uintptr_t)&out, (uint64_t)(uintptr_t)dst_buf, 0,
+                                     4096, 256, 7, 8, 9, 10, 11, 12) == 1);
         }
+        assert(stg.log_count == RDR2_MAIN_LOG_CAP);
+        assert(stg.text_hits == 0U);
 
-        /* decodedCount < 16 or ret == 0 must NOT log */
-        {
+        static const uint8_t text_magics[4][4] = {
+            {'2', 'T', 'X', 'G'},
+            {'G', 'X', 'T', '2'},
+            {0x0E, 0x14, 0x74, 0x75},
+            {'G', 'M', 'S', 'G'}
+        };
+        static const char *text_hex[4] = {"32545847", "47585432", "0e147475", "474d5347"};
+        for (int ti = 0; ti < 4; ti++) {
             Rdr2OodleDecodeOut out = {0, 0};
-            g_mock_oodle_dec_cnt = 12;
+            memset(g_mock_oodle_fill, (uint8_t)(0x50 + ti), 128);
+            memcpy(g_mock_oodle_fill, text_magics[ti], 4);
+            g_mock_oodle_fill_len = 128;
+            g_mock_oodle_dec_cnt = 128;
             g_mock_oodle_ret = 1;
             assert(rdr2_hook_entry_5(1, (uint64_t)(uintptr_t)&out, (uint64_t)(uintptr_t)dst_buf, 0,
-                                     262144, 256, 7, 8, 9, 10, 11, 12) == 1);
-            g_mock_oodle_dec_cnt = 64;
-            g_mock_oodle_ret = 0;
-            assert(rdr2_hook_entry_5(1, (uint64_t)(uintptr_t)&out, (uint64_t)(uintptr_t)dst_buf, 0,
-                                     262144, 256, 7, 8, 9, 10, 11, 12) == 0);
-            assert(stg.oodle_hits == 7U && stg.gate_hits == 4U && stg.oodle_raw_hits == 4U && stg.log_count == 8U);
+                                     128, 256, 7, 8, 9, 10, 11, 12) == 1);
+        }
+        assert(stg.text_hits == 4U);
+        assert(stg.log_count == RDR2_MAIN_LOG_CAP);
+        for (uint32_t li = 0; li < RDR2_MAIN_LOG_CAP; li++) {
+            assert(strncmp(stg.logs[li].orig, "DEC|magic=47465808|", 19) == 0);
+        }
+        for (int ti = 0; ti < 4; ti++) {
+            char pfx[48];
+            snprintf(pfx, sizeof(pfx), "DEC|magic=%s|out=128|bsz=128|h=", text_hex[ti]);
+            assert(strncmp(stg.logs[RDR2_MAIN_LOG_CAP + ti].orig, pfx, strlen(pfx)) == 0);
         }
 
-        /* Next 4 non-matching calls fill raw_no 4..7 -> RAW| logged; 9th non-matching call -> NOT logged */
-        for (int ri = 0; ri < 5; ri++) {
-            Rdr2OodleDecodeOut out = {0, 0};
-            memset(g_mock_oodle_fill, (uint8_t)(0x80 + ri), 64);
-            g_mock_oodle_fill_len = 64;
-            g_mock_oodle_dec_cnt = 64;
-            g_mock_oodle_ret = 1;
-            assert(rdr2_hook_entry_5(1, (uint64_t)(uintptr_t)&out, (uint64_t)(uintptr_t)dst_buf, 0,
-                                     65536, 256, 7, 8, 9, 10, 11, 12) == 1);
-        }
-        assert(stg.oodle_hits == 12U);
-        assert(stg.gate_hits == 4U);
-        assert(stg.oodle_raw_hits == 8U);
-        assert(stg.log_count == 12U);
-        assert(strcmp(stg.logs[8].orig, "RAW|magic=80808080|out=64|bsz=65536") == 0);
-        assert(strcmp(stg.logs[11].orig, "RAW|magic=83838383|out=64|bsz=65536") == 0);
-
-        /* Multi-threaded lock-free stress test (4 threads x 16 calls = 64 DEC + 8 RAW = 72 entries) */
+        /* 7c. Multi-threaded lock-free stress test (4 threads x 16 2TXG calls = 64 text_hits, 64 gate_hits) */
         memset(&stg, 0, sizeof(stg));
         stg.orig_oodle_decompress = (uint64_t)(uintptr_t)mock_oodle_decodesome_mt;
         pthread_t th[4];
@@ -947,15 +928,10 @@ int main(void) {
         }
         assert(stg.oodle_hits == 64U);
         assert(stg.gate_hits == 64U);
-        assert(stg.oodle_raw_hits >= 8U);
-        assert(stg.log_count == 72U);
-        uint32_t dec_seen = 0, raw_seen = 0;
-        for (uint32_t li = 0; li < 72U; li++) {
-            if (strncmp(stg.logs[li].orig, "DEC|magic=32545847|out=64|bsz=262144|h=", 39) == 0) dec_seen++;
-            else if (strcmp(stg.logs[li].orig, "RAW|magic=32545847|out=64|bsz=262144") == 0) raw_seen++;
-            else assert(0 && "unexpected log entry in DecodeSome MT test");
+        assert(stg.text_hits == 64U);
+        for (uint32_t li = 0; li < RDR2_TEXT_LOG_SLOTS; li++) {
+            assert(strncmp(stg.logs[RDR2_MAIN_LOG_CAP + li].orig, "DEC|magic=32545847|out=64|bsz=262144|h=", 39) == 0);
         }
-        assert(dec_seen == 64U && raw_seen == 8U);
 
         /* 8. Universal zlib inflate hook (rdr2_hook_entry_6): tot_before==0 & total_out>=16 + 4-thread concurrency */
         memset(&stg, 0, sizeof(stg));

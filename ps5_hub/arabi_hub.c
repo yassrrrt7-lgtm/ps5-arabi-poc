@@ -5288,6 +5288,7 @@ static void *bridge_thread_fn(void *arg) {
                                     st_init->zlib_hits = 0U;
                                     st_init->zlib_gate_hits = 0U;
                                     st_init->oodle_raw_hits = 0U;
+                                    st_init->text_hits = 0U;
 
                                     if (synapse_mdbg_copyin_chunked(gpid, st_init, arena_rw, sizeof(Rdr2HookState)) == 0) {
                                         rw_ok = 1;
@@ -5866,7 +5867,7 @@ static void *bridge_thread_fn(void *arg) {
                         st_rd->last_open_url[sizeof(st_rd->last_open_url) - 1] = '\0';
                         snprintf(hdr, sizeof(hdr),
                                  "{\"ok\":true,\"auto_hooked_pid\":%d,\"auto_state\":\"%s\",\"auto_tries\":%d,"
-                                 "\"oodle_hits\":%u,\"gate_hits\":%u,\"oodle_va\":\"0x%llx\","
+                                 "\"oodle_hits\":%u,\"gate_hits\":%u,\"text_hits\":%u,\"oodle_va\":\"0x%llx\","
                                  "\"zlib_hits\":%u,\"zlib_gate_hits\":%u,\"zlib_va\":\"0x%llx\","
                                  "\"font_step_mask\":\"0x%04x\",\"font_attempts\":%u,\"open_any_hits\":%u,\"mtime_hits\":%u,"
                                  "\"release_hits\":%u,\"fwd_open_hits\":%u,\"font_armed\":%u,"
@@ -5877,7 +5878,7 @@ static void *bridge_thread_fn(void *arg) {
                                  "\"reload_done\":%s,\"ptr\":\"0x%llx\",\"flag_6e4690d\":%u,\"flag_6e3a0c0\":%u,"
                                  "\"hash_before\":\"0x%08x\",\"hash_after\":\"0x%08x\",\"last_open_url\":",
                                  (int)ah_pid, autohook_state_name(ah_state), g_ah_tries,
-                                 st_rd->oodle_hits, st_rd->gate_hits, (unsigned long long)g_rdr2_hook.orig_get_text_va[5],
+                                 st_rd->oodle_hits, st_rd->gate_hits, st_rd->text_hits, (unsigned long long)g_rdr2_hook.orig_get_text_va[5],
                                  st_rd->zlib_hits, st_rd->zlib_gate_hits, (unsigned long long)g_rdr2_hook.orig_get_text_va[6],
                                  (unsigned int)st_rd->font_step_mask, st_rd->font_attempts, st_rd->open_any_hits, st_rd->mtime_hits,
                                  st_rd->release_hits, st_rd->fwd_open_hits, st_rd->font_armed,
@@ -5896,7 +5897,8 @@ static void *bridge_thread_fn(void *arg) {
                         char hdr2[64];
                         snprintf(hdr2, sizeof(hdr2), ",\"log_count\":%u,\"entries\":[", cnt);
                         sb_append(&sb, hdr2);
-                        for (uint32_t i = 0; i < cnt; i++) {
+                        for (uint32_t i = 0; i < RDR2_LOG_CAP; i++) {
+                            if (i >= cnt && (i < RDR2_LOG_CAP - 8U || st_rd->logs[i].orig[0] == '\0')) continue;
                             st_rd->logs[i].orig[RDR2_LOG_STR_MAX - 1] = '\0';
                             char ebuf[96];
                             snprintf(ebuf, sizeof(ebuf), "%s{\"hash\":\"0x%08x\",\"seen\":%u,\"orig\":",

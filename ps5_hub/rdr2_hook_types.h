@@ -159,6 +159,7 @@ typedef struct {
     volatile uint32_t zlib_hits;
     volatile uint32_t zlib_gate_hits;
     volatile uint32_t oodle_raw_hits;
+    volatile uint32_t text_hits;
 } Rdr2HookState;
 
 #define RDR2_STEP_HOOK_ENTER   (1u << 0)  /* hook entry_2 reached for font_lib_efigs */
