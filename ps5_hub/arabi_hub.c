@@ -33,7 +33,6 @@
 #include "dashboard_html.h"
 #include "rdr2_hook_types.h"
 #include "rdr2_menu_pic_blob.h"
-#include "font_lib_efigs_ar_gfx.h"
 
 #define HTTP_PORT 8080
 #define MAX_PATH_LEN 1024
@@ -3664,8 +3663,11 @@ static void *bridge_thread_fn(void *arg) {
                 } else {
                     struct stat st;
                     int sent_ok = 0;
-                    if (stat(new_elf, &st) == 0 && st.st_size > 0) {
+                    if (stat(new_elf, &st) == 0 && st.st_size > 0 && st.st_size <= (off_t)(1024 * 1024)) {
                         written_size = (long long)st.st_size;
+                        /* Stop background kernel/mdbg loops before handing off to elfldr (9021) */
+                        g_afr_running = 0;
+                        usleep(100000);
                         int ldr = socket(AF_INET, SOCK_STREAM, 0);
                         if (ldr >= 0) {
                             struct sockaddr_in lsa;
@@ -5295,15 +5297,47 @@ static void *bridge_thread_fn(void *arg) {
                                     st_init->swap_total = 0ULL;
                                     st_init->swap_mode = 1U; /* Default: Identity Swap (isolation test) */
 
-                                    uint64_t ar_va = (arena_rw + sizeof(Rdr2HookState) + 4095ULL) & ~4095ULL;
-                                    uint64_t sh_va = (ar_va + (uint64_t)FONT_LIB_EFIGS_AR_GFX_LEN + 4095ULL) & ~4095ULL;
+                                    /* Verify full 2 MB shadow_buf in actual KERN_PROC_VMMAP (16KB PS5 page aligned) */
+                                    uint64_t sh_va = (arena_rw + sizeof(Rdr2HookState) + (SYNAPSE_PAGE_SIZE - 1ULL)) & ~(SYNAPSE_PAGE_SIZE - 1ULL);
                                     uint64_t sh_sz = 2ULL * 1024ULL * 1024ULL;
+                                    int sh_prot = 0;
                                     if (sh_va + sh_sz <= arena_rw + rw_total_sz &&
-                                        synapse_mdbg_copyin_chunked(gpid, FONT_LIB_EFIGS_AR_GFX, ar_va, FONT_LIB_EFIGS_AR_GFX_LEN) == 0) {
-                                        st_init->font_gfx_va = ar_va;
-                                        st_init->font_gfx_size = (uint32_t)FONT_LIB_EFIGS_AR_GFX_LEN;
+                                        synapse_query_arena_vmmap(gpid, sh_va, sh_sz, &sh_prot) &&
+                                        (sh_prot & 3) == 3 && !(sh_prot & 4)) {
                                         st_init->shadow_buf_va = sh_va;
                                         st_init->shadow_buf_size = (uint32_t)sh_sz;
+
+                                        /* Optional external font for swap_mode=2 loaded from PS5 disk (never embedded in ELF) */
+                                        char ext_paths[2][160];
+                                        snprintf(ext_paths[0], sizeof(ext_paths[0]), "/data/arabi/%s/font_lib_efigs_ar.gfx", found_tid);
+                                        snprintf(ext_paths[1], sizeof(ext_paths[1]), "/data/arabi/font_lib_efigs_ar.gfx");
+                                        uint64_t ar_va = (sh_va + sh_sz + (SYNAPSE_PAGE_SIZE - 1ULL)) & ~(SYNAPSE_PAGE_SIZE - 1ULL);
+                                        for (int epi = 0; epi < 2; epi++) {
+                                            struct stat fst;
+                                            if (stat(ext_paths[epi], &fst) == 0 && fst.st_size > 16 && fst.st_size <= 1487443) {
+                                                uint64_t fsz = (uint64_t)fst.st_size;
+                                                int ar_prot = 0;
+                                                if (ar_va + fsz <= arena_rw + rw_total_sz &&
+                                                    synapse_query_arena_vmmap(gpid, ar_va, fsz, &ar_prot) &&
+                                                    (ar_prot & 3) == 3 && !(ar_prot & 4)) {
+                                                    uint8_t *fbuf = (uint8_t *)malloc((size_t)fsz);
+                                                    if (fbuf) {
+                                                        int ffd = open(ext_paths[epi], O_RDONLY);
+                                                        if (ffd >= 0) {
+                                                            ssize_t fr = read(ffd, fbuf, (size_t)fsz);
+                                                            close(ffd);
+                                                            if (fr == (ssize_t)fsz &&
+                                                                synapse_mdbg_copyin_chunked(gpid, fbuf, ar_va, (size_t)fsz) == 0) {
+                                                                st_init->font_gfx_va = ar_va;
+                                                                st_init->font_gfx_size = (uint32_t)fsz;
+                                                            }
+                                                        }
+                                                        free(fbuf);
+                                                    }
+                                                }
+                                                break;
+                                            }
+                                        }
                                     }
 
                                     if (synapse_mdbg_copyin_chunked(gpid, st_init, arena_rw, sizeof(Rdr2HookState)) == 0) {
