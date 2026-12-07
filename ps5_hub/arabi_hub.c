@@ -4557,8 +4557,10 @@ static void *bridge_thread_fn(void *arg) {
                                 uint8_t *pic_buf = (uint8_t *)malloc(RDR2_MENU_PIC_BLOB_LEN);
                                 int rw_ok = 0, rx_ok = 0, tramp_ok = 0, patched_cnt = 0;
                                 int arena_prot = 0, rw_prot = 0;
+                                int dbg_rw_fits = 0, dbg_gfx_ok = 0, dbg_ar_prot = 0;
+                                uint64_t dbg_rw_sz = 0;
                                 if (st_init && pic_buf) {
-                                    uint64_t font_buf_va = (arena_rw + sizeof(Rdr2HookState) + 15ULL) & ~15ULL;
+                                    uint64_t font_buf_va = (arena_rw + sizeof(Rdr2HookState) + SYNAPSE_PAGE_SIZE - 1ULL) & ~(SYNAPSE_PAGE_SIZE - 1ULL);
                                     st_init->orig_get_text = arena_tramps[0];
                                     st_init->orig_get_text_1 = arena_tramps[1];
                                     st_init->orig_get_text_2 = arena_tramps[2];
@@ -4575,6 +4577,15 @@ static void *bridge_thread_fn(void *arg) {
                                     uint64_t rw_total_sz = (g_synapse_last_arena.pid == gpid && g_synapse_last_arena.arena_rw == arena_rw &&
                                                             g_synapse_last_arena.arena_rw_size > (font_buf_va - arena_rw))
                                                            ? g_synapse_last_arena.arena_rw_size : 0;
+                                    if (rw_total_sz == 0) {
+                                        static const uint64_t PROBE_SIZES[3] = {4ULL * 1024ULL * 1024ULL, 2ULL * 1024ULL * 1024ULL, 1ULL * 1024ULL * 1024ULL};
+                                        for (int psi = 0; psi < 3; psi++) {
+                                            if (synapse_query_arena_vmmap(gpid, arena_rw, PROBE_SIZES[psi], NULL)) {
+                                                rw_total_sz = PROBE_SIZES[psi];
+                                                break;
+                                            }
+                                        }
+                                    }
                                     uint32_t orig_cap_sz = 0;
                                     uint64_t orig_cap_va = 0;
                                     uint64_t ar_buf_va = font_buf_va;
@@ -4644,6 +4655,10 @@ static void *bridge_thread_fn(void *arg) {
                                             }
                                         }
                                     }
+                                    dbg_rw_fits = rw_fits;
+                                    dbg_gfx_ok = gfx_copy_ok;
+                                    dbg_ar_prot = ar_prot;
+                                    dbg_rw_sz = rw_total_sz;
                                     if (rw_fits && gfx_copy_ok && synapse_mdbg_copyin_chunked(gpid, st_init, arena_rw, sizeof(Rdr2HookState)) == 0) {
                                         rw_ok = 1;
                                     }
@@ -4744,16 +4759,18 @@ static void *bridge_thread_fn(void *arg) {
                                 free(pic_buf);
 
                                 int all_patched = (patched_cnt == ((req_mode == ARABI_MODE_PURE_CAPTURE) ? 3 : 3));
-                                char resp[640];
+                                char resp[768];
                                 snprintf(resp, sizeof(resp),
                                          "{\"ok\":%s,\"title_id\":\"%s\",\"pid\":%d,\"arena_rx\":\"0x%llx\",\"arena_rw\":\"0x%llx\","
                                          "\"pre_rx_prot\":\"0x%x\",\"pre_rw_prot\":\"0x%x\",\"arena_prot\":\"0x%x\",\"rw_prot\":\"0x%x\","
+                                         "\"rw_ok\":%d,\"rx_ok\":%d,\"tramp_ok\":%d,\"patched_cnt\":%d,\"rw_fits\":%d,\"gfx_ok\":%d,\"ar_prot\":\"0x%x\",\"rw_sz\":%llu,"
                                          "\"tramp_base\":\"0x%llx\",\"hooked_funcs\":%d,\"orig_fns\":[\"0x%llx\",\"0x%llx\",\"0x%llx\"],"
                                          "\"mode\":%u,\"pic_bytes\":%zu,\"prologue_patched\":%s}\n",
                                          all_patched ? "true" : "false", found_tid, (int)gpid,
                                          (unsigned long long)arena_rx, (unsigned long long)arena_rw,
                                          (unsigned int)pre_rx_prot, (unsigned int)pre_rw_prot,
                                          (unsigned int)arena_prot, (unsigned int)rw_prot,
+                                         rw_ok, rx_ok, tramp_ok, patched_cnt, dbg_rw_fits, dbg_gfx_ok, (unsigned int)dbg_ar_prot, (unsigned long long)dbg_rw_sz,
                                          (unsigned long long)tramp_base, patched_cnt,
                                          (unsigned long long)fn_vas[0], (unsigned long long)fn_vas[1], (unsigned long long)fn_vas[2],
                                          req_mode, RDR2_MENU_PIC_BLOB_LEN, all_patched ? "true" : "false");
