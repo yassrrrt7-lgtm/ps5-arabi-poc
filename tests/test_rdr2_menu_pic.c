@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #define RDR2_HOST_TEST 1
@@ -262,7 +263,12 @@ int main(void) {
     st.orig_opener_va = 0;
     st.font_armed = 0;
 
-    /* 5d. Test direct fiDeviceMemory::Open hook (rdr2_hook_entry_2) with zero fake_opener & gradual validation */
+    /* 5d. Test direct fiDeviceMemory::Open hook (rdr2_hook_entry_2) with GFX/CFX magic-header smart capture */
+    uint8_t *big_cap_buf = (uint8_t *)calloc(1, 2000000);
+    uint8_t *cfx_font_buf = (uint8_t *)malloc(1600000);
+    assert(big_cap_buf != NULL && cfx_font_buf != NULL);
+    for (size_t i = 0; i < 1600000; i++) cfx_font_buf[i] = (uint8_t)(0x20 + (i % 95));
+
     st.mode = ARABI_MODE_PURE_CAPTURE;
     st.capture_mode = 1;
     st.orig_font_captured = 0;
@@ -270,31 +276,61 @@ int main(void) {
     st.orig_font_addr = 0;
     st.font_hits = 0;
     st.font_create_ok = 0;
-    st.arena_rw_base = (uint64_t)(uintptr_t)cap_buf;
-    st.arena_rw_size = sizeof(cap_buf);
-    st.orig_font_buf_va = (uint64_t)(uintptr_t)cap_buf;
-    st.orig_font_buf_cap = sizeof(cap_buf);
+    st.arena_rw_base = (uint64_t)(uintptr_t)big_cap_buf;
+    st.arena_rw_size = 2000000;
+    st.orig_font_buf_va = (uint64_t)(uintptr_t)big_cap_buf;
+    st.orig_font_buf_cap = 2000000;
     st.orig_get_text_2 = (uint64_t)(uintptr_t)mock_orig_create_movie;
 
-    /* Non-font memory:$ URL must pass through untouched without capturing */
+    /* Non-GFX/CFX memory:$ URL without .gfx must pass through untouched without capturing */
     struct { uint64_t pad0; uint64_t pad1; uint64_t state_bag; } mock_loader = {0, 0, 0};
     g_mock_create_ret = 0xCAFE;
-    assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)"memory:$1583200000,1487443,0:other.gfx", 1, 0, 0, 0) == 0xCAFE);
+    cfx_font_buf[0] = 'R'; cfx_font_buf[1] = 'A'; cfx_font_buf[2] = 'G'; cfx_font_buf[3] = 'E';
+    char non_gfx_url[128];
+    snprintf(non_gfx_url, sizeof(non_gfx_url), "memory:$%llx,200000,0:str:00001.bin",
+             (unsigned long long)(uintptr_t)cfx_font_buf);
+    assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)non_gfx_url, 1, 0, 0, 0) == 0xCAFE);
     assert(st.orig_font_captured == 0 && st.font_hits == 0);
 
-    /* Size < 1000 or > 2,500,000 must be rejected cleanly */
-    char bad_sz_url[128];
-    snprintf(bad_sz_url, sizeof(bad_sz_url), "memory:$%llx,512,0:font_lib_efigs.gfx", (unsigned long long)(uintptr_t)fake_orig_font);
-    assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)bad_sz_url, 1, 0, 0, 0) == 0xCAFE);
-    assert(st.orig_font_captured == 0 && st.last_hook_stage == ARABI_STAGE_ENTRY2_EXIT);
+    /* Small CFX (< 100,000) with .gfx increments font_hits & logs, but is NOT captured */
+    cfx_font_buf[0] = 'C'; cfx_font_buf[1] = 'F'; cfx_font_buf[2] = 'X'; cfx_font_buf[3] = 0x0A;
+    char small_cfx_url[128];
+    snprintf(small_cfx_url, sizeof(small_cfx_url), "memory:$%llx,2048,0:str:small.gfx",
+             (unsigned long long)(uintptr_t)cfx_font_buf);
+    assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)small_cfx_url, 1, 0, 0, 0) == 0xCAFE);
+    assert(st.orig_font_captured == 0 && st.font_hits == 1 && st.last_hook_stage == ARABI_STAGE_ENTRY2_EXIT);
 
-    /* Valid font_lib_efigs memory:$ URL in Mode 0 must capture cleanly and call orig_get_text_2 */
-    memset(cap_buf, 0, sizeof(cap_buf));
-    assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)orig_mem_url, 1, 0, 0, 0) == 0xCAFE);
-    assert(st.orig_font_captured == 1 && st.orig_font_size == sizeof(fake_orig_font));
-    assert(st.orig_font_addr == (uint64_t)(uintptr_t)fake_orig_font);
-    assert(memcmp(cap_buf, fake_orig_font, sizeof(fake_orig_font)) == 0);
+    /* Real RDR2 CFX font (1,487,443 bytes) without "font_lib_efigs" in URL must be captured! */
+    char real_cfx_url[128];
+    snprintf(real_cfx_url, sizeof(real_cfx_url), "memory:$%llx,1487443,0:str:00005(329248).gfx",
+             (unsigned long long)(uintptr_t)cfx_font_buf);
+    assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)real_cfx_url, 1, 0, 0, 0) == 0xCAFE);
+    assert(st.orig_font_captured == 1 && st.orig_font_size == 1487443U);
+    assert(st.orig_font_addr == (uint64_t)(uintptr_t)cfx_font_buf);
+    assert(memcmp(big_cap_buf, cfx_font_buf, 1487443U) == 0);
     assert(st.font_hits == 2 && st.font_create_ok == 1);
+    assert(strstr(st.last_open_url, "[4346580a|1487443]") != NULL);
+    assert(strstr(st.last_open_url, "str:00005(329248).gfx") != NULL);
+
+    /* Smaller GFX (150,000 bytes) passing later must NOT overwrite the larger 1,487,443-byte font */
+    cfx_font_buf[0] = 'G'; cfx_font_buf[1] = 'F'; cfx_font_buf[2] = 'X'; cfx_font_buf[3] = 0x0A;
+    char mid_gfx_url[128];
+    snprintf(mid_gfx_url, sizeof(mid_gfx_url), "memory:$%llx,150000,0:str:hud.gfx",
+             (unsigned long long)(uintptr_t)cfx_font_buf);
+    assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)mid_gfx_url, 1, 0, 0, 0) == 0xCAFE);
+    assert(st.orig_font_captured == 1 && st.orig_font_size == 1487443U && st.font_create_ok == 1);
+    assert(st.font_hits == 3);
+
+    /* Larger GFX (1,600,000 bytes) replaces smaller captured file */
+    char larger_gfx_url[128];
+    snprintf(larger_gfx_url, sizeof(larger_gfx_url), "memory:$%llx,1600000,0:str:bigfont.gfx",
+             (unsigned long long)(uintptr_t)cfx_font_buf);
+    assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)larger_gfx_url, 1, 0, 0, 0) == 0xCAFE);
+    assert(st.orig_font_captured == 1 && st.orig_font_size == 1600000U && st.font_create_ok == 2);
+    assert(st.font_hits == 4);
+
+    free(cfx_font_buf);
+    free(big_cap_buf);
 
     st.mode = ARABI_MODE_LIVE_INJECTION;
     st.capture_mode = 0;

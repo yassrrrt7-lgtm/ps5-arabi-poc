@@ -122,6 +122,14 @@ static int pic_strcasecmp(const char *a, const char *b) {
     return (int)(uint8_t)pic_tolower(*a) - (int)(uint8_t)pic_tolower(*b);
 }
 
+static int pic_ends_with_ci(const char *s, const char *sfx) {
+    if (!s || !sfx) return 0;
+    size_t sl = pic_strlen(s);
+    size_t xl = pic_strlen(sfx);
+    if (sl < xl) return 0;
+    return pic_strcasecmp(s + (sl - xl), sfx) == 0;
+}
+
 #ifdef RDR2_PIC_FLAT
 __attribute__((section(".text.entry"), naked))
 void _start(void) {
@@ -440,25 +448,20 @@ static int pic_parse_mem_url(const char *purl, uint64_t *addr_out, uint32_t *siz
     return 1;
 }
 
-static void pic_capture_orig_font(Rdr2HookState *st, const char *purl) {
-    if (!st || !purl || !st->orig_font_buf_va || st->orig_font_buf_cap == 0) return;
-    if (__atomic_load_n(&st->orig_font_captured, __ATOMIC_ACQUIRE)) return;
-    if (!pic_strstr_ci(purl, "font_lib_efigs")) return;
-    uint64_t addr = 0;
-    uint32_t sz = 0;
-    if (!pic_parse_mem_url(purl, &addr, &sz)) return;
+static int pic_copy_font_buf(Rdr2HookState *st, uint64_t addr, uint32_t sz, uint32_t min_sz) {
+    if (!st || !st->orig_font_buf_va || st->orig_font_buf_cap == 0) return 0;
     pic_blackbox_mark(st, ARABI_STAGE_CAPTURE_START, addr);
     if (addr < 0x10000ULL || addr >= 0x800000000000ULL ||
-        sz < 1000U || sz > 2500000U || sz > st->orig_font_buf_cap) {
+        sz < min_sz || sz > 2500000U || sz > st->orig_font_buf_cap) {
         pic_blackbox_mark(st, ARABI_STAGE_CAPTURE_BOUNDS_FAIL, (uint64_t)sz);
-        return;
+        return 0;
     }
     if (st->arena_rw_size > 0) {
         if (st->orig_font_buf_va < st->arena_rw_base ||
             st->orig_font_buf_va + (uint64_t)sz < st->orig_font_buf_va ||
             (st->orig_font_buf_va - st->arena_rw_base) + (uint64_t)sz > st->arena_rw_size) {
             pic_blackbox_mark(st, ARABI_STAGE_CAPTURE_BOUNDS_FAIL, (uint64_t)sz);
-            return;
+            return 0;
         }
     }
     const uint8_t *src = (const uint8_t *)(uintptr_t)addr;
@@ -476,6 +479,42 @@ static void pic_capture_orig_font(Rdr2HookState *st, const char *purl) {
     st->orig_font_size = sz;
     __atomic_store_n(&st->orig_font_captured, 1, __ATOMIC_RELEASE);
     pic_blackbox_mark(st, ARABI_STAGE_CAPTURE_OK, (uint64_t)sz);
+    return 1;
+}
+
+static void pic_fmt_open_log(char *dst, size_t cap, const uint8_t *hdr, uint32_t sz, const char *purl) {
+    if (!dst || cap == 0) return;
+    static const char hex[] = "0123456789abcdef";
+    size_t pos = 0;
+    if (pos + 1 < cap) dst[pos++] = '[';
+    for (int i = 0; i < 4 && pos + 2 < cap; i++) {
+        uint8_t b = hdr[i];
+        dst[pos++] = hex[(b >> 4) & 0xF];
+        dst[pos++] = hex[b & 0xF];
+    }
+    if (pos + 1 < cap) dst[pos++] = '|';
+    char tmp[16];
+    size_t n = 0;
+    uint32_t v = sz;
+    do {
+        tmp[n++] = (char)('0' + (v % 10U));
+        v /= 10U;
+    } while (v && n < sizeof(tmp));
+    while (n > 0 && pos + 1 < cap) dst[pos++] = tmp[--n];
+    if (pos + 1 < cap) dst[pos++] = ']';
+    if (pos + 1 < cap) dst[pos++] = ' ';
+    for (size_t k = 0; purl && purl[k] && pos + 1 < cap; k++) dst[pos++] = purl[k];
+    dst[pos] = '\0';
+}
+
+static void pic_capture_orig_font(Rdr2HookState *st, const char *purl) {
+    if (!st || !purl || !st->orig_font_buf_va || st->orig_font_buf_cap == 0) return;
+    if (__atomic_load_n(&st->orig_font_captured, __ATOMIC_ACQUIRE)) return;
+    if (!pic_strstr_ci(purl, "font_lib_efigs")) return;
+    uint64_t addr = 0;
+    uint32_t sz = 0;
+    if (!pic_parse_mem_url(purl, &addr, &sz)) return;
+    (void)pic_copy_font_buf(st, addr, sz, 1000U);
 }
 
 static void pic_fmt_mem_url(char *dst, size_t cap, uint64_t va, uint32_t size) {
@@ -742,26 +781,37 @@ uint64_t rdr2_mem_open_inspect(uint64_t rdi, uint64_t rsi, uint64_t rdx) {
     const char *purl = (const char *)(uintptr_t)rsi;
     if (purl && purl[0]) {
         __atomic_fetch_add(&st->open_any_hits, 1, __ATOMIC_RELAXED);
-        if (st->mode != ARABI_MODE_PASSTHROUGH && pic_strstr_ci(purl, "font_lib_efigs")) {
-            size_t k = 0;
-            while (k + 1 < sizeof(st->last_open_url) && purl[k]) {
-                st->last_open_url[k] = purl[k];
-                if (k + 1 < sizeof(st->last_gfx_url)) st->last_gfx_url[k] = purl[k];
-                k++;
-            }
-            st->last_open_url[k] = '\0';
-            if (k < sizeof(st->last_gfx_url)) st->last_gfx_url[k] = '\0';
-            else st->last_gfx_url[sizeof(st->last_gfx_url) - 1] = '\0';
+        uint64_t addr = 0;
+        uint32_t sz = 0;
+        if (st->mode != ARABI_MODE_PASSTHROUGH &&
+            pic_parse_mem_url(purl, &addr, &sz) &&
+            addr >= 0x10000ULL && addr < 0x800000000000ULL &&
+            sz >= 16U && sz <= 2500000U) {
+            const uint8_t *hdr = (const uint8_t *)(uintptr_t)addr;
+            int is_gfx_magic = ((hdr[0] == 'G' || hdr[0] == 'C') && hdr[1] == 'F' && hdr[2] == 'X');
+            int is_gfx_ext = pic_ends_with_ci(purl, ".gfx");
+            if (is_gfx_magic || is_gfx_ext) {
+                __atomic_fetch_add(&st->font_hits, 1, __ATOMIC_RELAXED);
+                pic_step(st, RDR2_STEP_HOOK_ENTER);
+                size_t k = 0;
+                while (k + 1 < sizeof(st->last_gfx_url) && purl[k]) {
+                    st->last_gfx_url[k] = purl[k];
+                    k++;
+                }
+                st->last_gfx_url[k] = '\0';
 
-            __atomic_fetch_add(&st->font_hits, 1, __ATOMIC_RELAXED);
-            pic_step(st, RDR2_STEP_HOOK_ENTER);
-
-            if ((st->mode == ARABI_MODE_PURE_CAPTURE || st->capture_mode) &&
-                !__atomic_load_n(&st->orig_font_captured, __ATOMIC_ACQUIRE)) {
-                pic_capture_orig_font(st, purl);
-                if (__atomic_load_n(&st->orig_font_captured, __ATOMIC_ACQUIRE)) {
-                    __atomic_fetch_add(&st->font_create_ok, 1, __ATOMIC_RELAXED);
-                    pic_step(st, RDR2_STEP_ORIG_OK);
+                int captured_now = 0;
+                if ((st->mode == ARABI_MODE_PURE_CAPTURE || st->capture_mode) &&
+                    is_gfx_magic && sz >= 100000U && sz <= 2500000U &&
+                    sz > st->orig_font_size) {
+                    if (pic_copy_font_buf(st, addr, sz, 100000U)) {
+                        __atomic_fetch_add(&st->font_create_ok, 1, __ATOMIC_RELAXED);
+                        pic_step(st, RDR2_STEP_ORIG_OK);
+                        captured_now = 1;
+                    }
+                }
+                if (captured_now || !__atomic_load_n(&st->orig_font_captured, __ATOMIC_ACQUIRE)) {
+                    pic_fmt_open_log(st->last_open_url, sizeof(st->last_open_url), hdr, sz, purl);
                 }
             }
         }
