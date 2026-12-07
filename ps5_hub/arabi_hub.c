@@ -1302,6 +1302,8 @@ static struct {
     uint64_t vt3_va;
     uint64_t orig_vt3;
     int vt3_prot;
+    uint64_t vt2_va;
+    uint64_t orig_vt2;
 } g_rdr2_hook = {0};
 
 static uint64_t json_get_u64_hex(const char *json, const char *key, uint64_t def_val) {
@@ -4541,6 +4543,7 @@ static void *bridge_thread_fn(void *arg) {
                                     st_init->orig_get_text_2 = arena_tramps[2];
                                     st_init->orig_create_movie = arena_tramps[3];
                                     st_init->orig_get_mtime = 0x55b17f0ULL + slide;
+                                    st_init->orig_open_file = 0x5456ad0ULL + slide;
                                     st_init->mode = req_mode;
                                     st_init->text_submode = req_submode;
                                     st_init->font_hits = 0;
@@ -4682,20 +4685,30 @@ static void *bridge_thread_fn(void *arg) {
                                             }
                                         }
                                         g_rdr2_hook.active = (patched_cnt == target_cnt);
-                                        /* Patch State_FileOpener (0x6b0d318) vt[3] (+0x18) -> arena_rx + 0x28 (rdr2_hook_entry_4) */
+                                        /* Patch State_FileOpener (0x6b0d318) vt[2] (+0x10 -> entry5) & vt[3] (+0x18 -> entry4) */
                                         if (g_rdr2_hook.active && req_mode == ARABI_MODE_PURE_CAPTURE) {
+                                            uint64_t vt2_va = 0x6b0d318ULL + slide + 0x10ULL;
                                             uint64_t vt3_va = 0x6b0d318ULL + slide + 0x18ULL;
+                                            uint64_t entry5_va = arena_rx + 0x30ULL;
                                             uint64_t entry4_va = arena_rx + 0x28ULL;
-                                            uint64_t cur_vt3 = 0, vt3_chk = 0;
+                                            uint64_t cur_vt2 = 0, cur_vt3 = 0, vt2_chk = 0, vt3_chk = 0;
                                             int vt_prot = 0;
-                                            if (mdbg_copyout(gpid, (intptr_t)vt3_va, &cur_vt3, sizeof(cur_vt3)) == 0 &&
+                                            if (mdbg_copyout(gpid, (intptr_t)vt2_va, &cur_vt2, sizeof(cur_vt2)) == 0 &&
+                                                mdbg_copyout(gpid, (intptr_t)vt3_va, &cur_vt3, sizeof(cur_vt3)) == 0 &&
+                                                (cur_vt2 == (0x5456ad0ULL + slide) || cur_vt2 == entry5_va) &&
                                                 (cur_vt3 == (0x55b17f0ULL + slide) || cur_vt3 == entry4_va)) {
-                                                uint64_t vt3_pg = vt3_va & ~(SYNAPSE_PAGE_SIZE - 1ULL);
-                                                synapse_query_arena_vmmap(gpid, vt3_pg, (size_t)SYNAPSE_PAGE_SIZE, &vt_prot);
+                                                uint64_t vt_pg = vt2_va & ~(SYNAPSE_PAGE_SIZE - 1ULL);
+                                                synapse_query_arena_vmmap(gpid, vt_pg, (size_t)SYNAPSE_PAGE_SIZE, &vt_prot);
                                                 if (!(vt_prot & 2)) {
-                                                    if (kernel_set_vmem_protection(gpid, (intptr_t)vt3_pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ | PROT_WRITE) != 0) {
-                                                        kernel_mprotect(gpid, (intptr_t)vt3_pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ | PROT_WRITE);
+                                                    if (kernel_set_vmem_protection(gpid, (intptr_t)vt_pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ | PROT_WRITE) != 0) {
+                                                        kernel_mprotect(gpid, (intptr_t)vt_pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ | PROT_WRITE);
                                                     }
+                                                }
+                                                if (mdbg_copyin(gpid, &entry5_va, (intptr_t)vt2_va, sizeof(entry5_va)) == 0 &&
+                                                    mdbg_copyout(gpid, (intptr_t)vt2_va, &vt2_chk, sizeof(vt2_chk)) == 0 &&
+                                                    vt2_chk == entry5_va) {
+                                                    g_rdr2_hook.vt2_va = vt2_va;
+                                                    g_rdr2_hook.orig_vt2 = (cur_vt2 == entry5_va) ? (0x5456ad0ULL + slide) : cur_vt2;
                                                 }
                                                 if (mdbg_copyin(gpid, &entry4_va, (intptr_t)vt3_va, sizeof(entry4_va)) == 0 &&
                                                     mdbg_copyout(gpid, (intptr_t)vt3_va, &vt3_chk, sizeof(vt3_chk)) == 0 &&
@@ -4705,8 +4718,8 @@ static void *bridge_thread_fn(void *arg) {
                                                     g_rdr2_hook.vt3_prot = vt_prot ? vt_prot : PROT_READ;
                                                 }
                                                 if (vt_prot && !(vt_prot & 2)) {
-                                                    if (kernel_set_vmem_protection(gpid, (intptr_t)vt3_pg, (size_t)SYNAPSE_PAGE_SIZE, vt_prot & 7) != 0) {
-                                                        kernel_mprotect(gpid, (intptr_t)vt3_pg, (size_t)SYNAPSE_PAGE_SIZE, vt_prot & 7);
+                                                    if (kernel_set_vmem_protection(gpid, (intptr_t)vt_pg, (size_t)SYNAPSE_PAGE_SIZE, vt_prot & 7) != 0) {
+                                                        kernel_mprotect(gpid, (intptr_t)vt_pg, (size_t)SYNAPSE_PAGE_SIZE, vt_prot & 7);
                                                     }
                                                 }
                                             }
@@ -4743,17 +4756,23 @@ static void *bridge_thread_fn(void *arg) {
                 } else {
                     int cnt = (g_rdr2_hook.hook_cnt > 0 && g_rdr2_hook.hook_cnt <= 4) ? g_rdr2_hook.hook_cnt : 4;
                     uint32_t mask = g_rdr2_hook.hook_mask ? g_rdr2_hook.hook_mask : 0xFu;
-                    if (g_rdr2_hook.vt3_va && g_rdr2_hook.orig_vt3) {
-                        uint64_t vt3_pg = g_rdr2_hook.vt3_va & ~(SYNAPSE_PAGE_SIZE - 1ULL);
+                    if ((g_rdr2_hook.vt3_va && g_rdr2_hook.orig_vt3) || (g_rdr2_hook.vt2_va && g_rdr2_hook.orig_vt2)) {
+                        uint64_t base_v = g_rdr2_hook.vt3_va ? g_rdr2_hook.vt3_va : g_rdr2_hook.vt2_va;
+                        uint64_t vt_pg = base_v & ~(SYNAPSE_PAGE_SIZE - 1ULL);
                         if (!(g_rdr2_hook.vt3_prot & 2)) {
-                            if (kernel_set_vmem_protection(g_rdr2_hook.pid, (intptr_t)vt3_pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ | PROT_WRITE) != 0) {
-                                kernel_mprotect(g_rdr2_hook.pid, (intptr_t)vt3_pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ | PROT_WRITE);
+                            if (kernel_set_vmem_protection(g_rdr2_hook.pid, (intptr_t)vt_pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ | PROT_WRITE) != 0) {
+                                kernel_mprotect(g_rdr2_hook.pid, (intptr_t)vt_pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ | PROT_WRITE);
                             }
                         }
-                        mdbg_copyin(g_rdr2_hook.pid, &g_rdr2_hook.orig_vt3, (intptr_t)g_rdr2_hook.vt3_va, sizeof(g_rdr2_hook.orig_vt3));
+                        if (g_rdr2_hook.vt2_va && g_rdr2_hook.orig_vt2) {
+                            mdbg_copyin(g_rdr2_hook.pid, &g_rdr2_hook.orig_vt2, (intptr_t)g_rdr2_hook.vt2_va, sizeof(g_rdr2_hook.orig_vt2));
+                        }
+                        if (g_rdr2_hook.vt3_va && g_rdr2_hook.orig_vt3) {
+                            mdbg_copyin(g_rdr2_hook.pid, &g_rdr2_hook.orig_vt3, (intptr_t)g_rdr2_hook.vt3_va, sizeof(g_rdr2_hook.orig_vt3));
+                        }
                         if (g_rdr2_hook.vt3_prot && !(g_rdr2_hook.vt3_prot & 2)) {
-                            if (kernel_set_vmem_protection(g_rdr2_hook.pid, (intptr_t)vt3_pg, (size_t)SYNAPSE_PAGE_SIZE, g_rdr2_hook.vt3_prot & 7) != 0) {
-                                kernel_mprotect(g_rdr2_hook.pid, (intptr_t)vt3_pg, (size_t)SYNAPSE_PAGE_SIZE, g_rdr2_hook.vt3_prot & 7);
+                            if (kernel_set_vmem_protection(g_rdr2_hook.pid, (intptr_t)vt_pg, (size_t)SYNAPSE_PAGE_SIZE, g_rdr2_hook.vt3_prot & 7) != 0) {
+                                kernel_mprotect(g_rdr2_hook.pid, (intptr_t)vt_pg, (size_t)SYNAPSE_PAGE_SIZE, g_rdr2_hook.vt3_prot & 7);
                             }
                         }
                     }

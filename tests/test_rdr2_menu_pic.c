@@ -67,6 +67,35 @@ static int64_t mock_orig_get_mtime(uint64_t rdi, uint64_t rsi) {
     return g_mock_mtime_ret;
 }
 
+typedef struct {
+    uint64_t *vtable;
+    int32_t pos;
+    int32_t len;
+    const uint8_t *data;
+} MockRpfGFile;
+
+static int32_t mock_rpf_tell(void *gf) { return ((MockRpfGFile *)gf)->pos; }
+static int32_t mock_rpf_len(void *gf) { return ((MockRpfGFile *)gf)->len; }
+static int32_t mock_rpf_seek(void *gf, int32_t off, int32_t orig) {
+    MockRpfGFile *m = (MockRpfGFile *)gf;
+    if (orig == 0) m->pos = off;
+    return m->pos;
+}
+static int32_t mock_rpf_read(void *gf, uint8_t *dst, int32_t n) {
+    MockRpfGFile *m = (MockRpfGFile *)gf;
+    if (m->pos < 0 || m->pos >= m->len) return 0;
+    int32_t avail = m->len - m->pos;
+    if (n > avail) n = avail;
+    memcpy(dst, m->data + m->pos, (size_t)n);
+    m->pos += n;
+    return n;
+}
+static MockRpfGFile *g_mock_rpf_ret = NULL;
+static void *mock_orig_vt2_open(void *opener, const char *purl, int32_t flags, int32_t mode) {
+    (void)opener; (void)purl; (void)flags; (void)mode;
+    return g_mock_rpf_ret;
+}
+
 int main(void) {
     Rdr2HookState st;
     memset(&st, 0, sizeof(st));
@@ -442,9 +471,7 @@ int main(void) {
         rdr2_set_state(&st);
     }
 
-    /* 5g. Direct GFxFileOpener::GetFileModifyTime (0x55b17f0 -> rdr2_hook_entry_4) in Mode 0:
-     * logs built_url + orig_mtime, performs one-shot cache break (orig_mtime + 1) for non-memory font_lib_efigs,
-     * and immediately captures memory:$ font_lib_efigs when resolved. */
+    /* 5g. Real naked-asm vtable[3] (rdr2_hook_entry_4) & vtable[2] (rdr2_hook_entry_5) ABI + capture tests */
     {
         Rdr2HookState st4;
         memset(&st4, 0, sizeof(st4));
@@ -455,30 +482,39 @@ int main(void) {
         st4.orig_font_buf_va = (uint64_t)(uintptr_t)big_cap_buf;
         st4.orig_font_buf_cap = 2000000;
         st4.orig_get_mtime = (uint64_t)(uintptr_t)mock_orig_get_mtime;
+        st4.orig_open_file = (uint64_t)(uintptr_t)mock_orig_vt2_open;
         rdr2_set_state(&st4);
 
-        g_mock_mtime_ret = 0;
-        /* Invalid rsi (< 0x10000) must safely return 0 without touching memory or logging */
-        assert(rdr2_hook_entry_4(0x1234, 0x100, 0, 0, 0, 0) == 0);
+        uint64_t mock_opener_vt[6] = {0};
+        mock_opener_vt[2] = (uint64_t)(uintptr_t)rdr2_hook_entry_5;
+        mock_opener_vt[3] = (uint64_t)(uintptr_t)rdr2_hook_entry_4;
+        typedef int64_t (*vt3_fn_t)(void *, const char *);
+        typedef void *(*vt2_fn_t)(void *, const char *, int32_t, int32_t);
+        void *fake_obj = &mock_opener_vt;
+
+        /* Invalid rsi (< 0x10000) must safely return 0 via actual asm wrapper */
+        assert(((vt3_fn_t)(uintptr_t)mock_opener_vt[3])(fake_obj, (const char *)(uintptr_t)0x100) == 0);
         assert(st4.log_count == 0);
 
-        /* 1st non-memory font_lib_efigs.gfx -> one-shot cache break: returns 1 */
-        assert(rdr2_hook_entry_4(0x1234, (uint64_t)(uintptr_t)"font_lib_efigs.gfx", 0, 0, 0, 0) == 1);
-        assert(st4.mtime_cache_broken == 1);
+        /* Non-memory font_lib_efigs.gfx via actual vt[3] asm wrapper: logs MT|... and returns 0 (never breaks cache!) */
+        assert(((vt3_fn_t)(uintptr_t)mock_opener_vt[3])(fake_obj, "font_lib_efigs.gfx") == 0);
         assert(st4.orig_font_captured == 0);
         assert(st4.log_count == 1 && strcmp(st4.logs[0].orig, "MT|font_lib_efigs.gfx") == 0);
 
-        /* 2nd non-memory font_lib_efigs.gfx -> one-shot guard prevents repeat: returns 0 */
-        assert(rdr2_hook_entry_4(0x1234, (uint64_t)(uintptr_t)"font_lib_efigs.gfx", 0, 0, 0, 0) == 0);
-
-        /* memory:$ font_lib_efigs -> captured immediately and returns 0 */
+        /* vt[2] (OpenFile) via actual asm wrapper: captures GFile from RPF/fiStream and restores Seek(orig_pos) */
         memset(big_cap_buf, 0, 2000000);
         cfx_font_buf[0] = 'C'; cfx_font_buf[1] = 'F'; cfx_font_buf[2] = 'X'; cfx_font_buf[3] = 0x0A;
-        char mem_u[128];
-        snprintf(mem_u, sizeof(mem_u), "memory:$%llx,1487443,0:font_lib_efigs.gfx",
-                 (unsigned long long)(uintptr_t)cfx_font_buf);
-        assert(rdr2_hook_entry_4(0x1234, (uint64_t)(uintptr_t)mem_u, 0, 0, 0, 0) == 0);
+        for (size_t i = 4; i < 1487443U; i++) cfx_font_buf[i] = (uint8_t)(i & 0xFF);
+        uint64_t mock_gf_vt[20] = {0};
+        mock_gf_vt[5] = (uint64_t)(uintptr_t)mock_rpf_tell;
+        mock_gf_vt[7] = (uint64_t)(uintptr_t)mock_rpf_len;
+        mock_gf_vt[11] = (uint64_t)(uintptr_t)mock_rpf_read;
+        mock_gf_vt[15] = (uint64_t)(uintptr_t)mock_rpf_seek;
+        MockRpfGFile rpf_gf = { mock_gf_vt, 128, 1487443, cfx_font_buf };
+        g_mock_rpf_ret = &rpf_gf;
+        assert(((vt2_fn_t)(uintptr_t)mock_opener_vt[2])(fake_obj, "font_lib_efigs.gfx", 0x21, 0x1b6) == &rpf_gf);
         assert(st4.orig_font_captured == 1 && st4.orig_font_size == 1487443U);
+        assert(rpf_gf.pos == 128); /* Seek(orig_pos) restored! */
         assert(memcmp(big_cap_buf, cfx_font_buf, 1487443U) == 0);
 
         rdr2_set_state(&st);
