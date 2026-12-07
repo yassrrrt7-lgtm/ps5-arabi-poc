@@ -181,10 +181,16 @@ static int32_t g_mock_oodle_dec_cnt = 0;
 static int32_t g_mock_oodle_comp_used = 77;
 static int64_t g_mock_oodle_ret = 1;
 
+static int g_mock_oodle_lz_dict_ok = 1;
+static uint8_t *g_mock_oodle_orig_stream = NULL;
+static uint64_t g_mock_oodle_stream_off = 0;
+
 static int64_t mock_oodle_decode_some(
     uint64_t decoder, uint64_t out_ptr, uint64_t decBuf, int64_t decBufPos,
     int64_t decBufferSize, int64_t decBufAvail, uint64_t compBuf, int64_t compAvail,
     uint64_t fuzzSafe, uint64_t checkCRC, uint64_t verbosity, uint64_t threadPhase) {
+    (void)decoder; (void)decBufferSize; (void)compBuf; (void)compAvail;
+    (void)fuzzSafe; (void)checkCRC; (void)verbosity; (void)threadPhase;
     g_mock_oodle_last_args[0] = decoder;
     g_mock_oodle_last_args[1] = out_ptr;
     g_mock_oodle_last_args[2] = decBuf;
@@ -197,7 +203,19 @@ static int64_t mock_oodle_decode_some(
     g_mock_oodle_last_args[9] = checkCRC;
     g_mock_oodle_last_args[10] = verbosity;
     g_mock_oodle_last_args[11] = threadPhase;
-    if (decBuf && g_mock_oodle_fill_len > 0 && decBufPos >= 0) {
+    if (g_mock_oodle_orig_stream && decBuf && decBufPos >= 0) {
+        /* Verify LZ back-reference dictionary: all previously decoded bytes before decBuf+decBufPos must still match original stream! */
+        uint64_t cur_off = g_mock_oodle_stream_off;
+        if (cur_off > 0) {
+            const uint8_t *base_ptr = (const uint8_t *)(uintptr_t)(decBuf + (uint64_t)decBufPos - cur_off);
+            if (memcmp(base_ptr, g_mock_oodle_orig_stream, cur_off) != 0) {
+                g_mock_oodle_lz_dict_ok = 0;
+            }
+        }
+        size_t n = (size_t)g_mock_oodle_dec_cnt;
+        memcpy((uint8_t *)(uintptr_t)decBuf + (size_t)decBufPos, g_mock_oodle_orig_stream + cur_off, n);
+        g_mock_oodle_stream_off += n;
+    } else if (decBuf && g_mock_oodle_fill_len > 0 && decBufPos >= 0) {
         size_t n = (g_mock_oodle_fill_len <= (size_t)decBufAvail) ? g_mock_oodle_fill_len : (size_t)decBufAvail;
         memcpy((uint8_t *)(uintptr_t)decBuf + (size_t)decBufPos, g_mock_oodle_fill, n);
     }
@@ -846,33 +864,90 @@ int main(void) {
         rdr2_set_state(&stg);
 
         uint8_t dst_buf[512];
-        /* 7a. 6-slice stream totaling 1,487,443 bytes (5*262144 + 176723): read-only, no RAW|, logs DEC| on slice 0 only */
-        uint8_t *big_dec_buf = (uint8_t *)calloc(1, 1487443U);
-        assert(big_dec_buf != NULL);
+        /* 7a. 6-slice Shadow-Window Streaming Swap (1,487,443 bytes):
+         * First 256 bytes of orig_stream give exact hash 0x53bd9bae9f5dd870;
+         * Mock DecodeSome verifies LZ back-reference dictionary in shadow_buf remains 100% original across all 6 slices,
+         * while caller receives 723,239 bytes of AR GFX + 764,204 zero-padding! */
+        uint8_t *orig_stream = (uint8_t *)malloc(1487443U);
+        uint8_t *caller_out  = (uint8_t *)calloc(1, 1487443U);
+        uint8_t *shadow_mem  = (uint8_t *)calloc(1, 2U * 1024U * 1024U);
+        uint8_t *ar_mem      = (uint8_t *)malloc(723239U);
+        assert(orig_stream && caller_out && shadow_mem && ar_mem);
+
+        for (size_t i = 0; i < 1487443U; i++) orig_stream[i] = (uint8_t)(0x11 + (i % 211));
+        for (size_t i = 0; i < 723239U; i++) ar_mem[i] = (uint8_t)(0xA0 + (i % 79));
+        memcpy(ar_mem, "GFX\x08", 4);
+
+        memcpy(orig_stream, "GFX\x08", 4);
+        uint64_t h_orig = 14695981039346656037ULL;
+        for (int k = 0; k < 256; k++) { h_orig ^= orig_stream[k]; h_orig *= 1099511628211ULL; }
+        for (int b = 0; b < 8; b++) { h_orig ^= ((uint64_t)262144 >> (b * 8)) & 0xFFULL; h_orig *= 1099511628211ULL; }
+
+        /* Non-matching hash with default swap_target_hash (0 -> 0x53bd9bae9f5dd870) must NOT swap */
+        stg.font_gfx_va = (uint64_t)(uintptr_t)ar_mem;
+        stg.font_gfx_size = 723239U;
+        stg.shadow_buf_va = (uint64_t)(uintptr_t)shadow_mem;
+        stg.shadow_buf_size = 2U * 1024U * 1024U;
+        {
+            Rdr2OodleDecodeOut out = {0, 0};
+            g_mock_oodle_orig_stream = orig_stream;
+            g_mock_oodle_stream_off = 0;
+            g_mock_oodle_dec_cnt = 262144;
+            g_mock_oodle_ret = 1;
+            assert(rdr2_hook_entry_5(0xBADULL, (uint64_t)(uintptr_t)&out, (uint64_t)(uintptr_t)caller_out, 0,
+                                     1487443, 262144, 1, 2, 3, 4, 5, 6) == 1);
+            assert(stg.swap_decoder == 0ULL && stg.swap_done == 0U && stg.text_hits == 0U);
+            assert(memcmp(caller_out, orig_stream, 262144U) == 0);
+        }
+
+        /* Reset and test full 6-slice Shadow-Window Streaming Swap with matching hash */
+        memset(&stg, 0, sizeof(stg));
+        stg.orig_oodle_decompress = (uint64_t)(uintptr_t)mock_oodle_decode_some;
+        stg.font_gfx_va = (uint64_t)(uintptr_t)ar_mem;
+        stg.font_gfx_size = 723239U;
+        stg.shadow_buf_va = (uint64_t)(uintptr_t)shadow_mem;
+        stg.shadow_buf_size = 2U * 1024U * 1024U;
+        stg.swap_target_hash = h_orig;
+        g_mock_oodle_orig_stream = orig_stream;
+        g_mock_oodle_stream_off = 0;
+        g_mock_oodle_lz_dict_ok = 1;
+        memset(caller_out, 0, 1487443U);
+
         static const uint32_t slice_lens[6] = {262144U, 262144U, 262144U, 262144U, 262144U, 176723U};
         uint64_t cum = 0;
         for (int si = 0; si < 6; si++) {
             Rdr2OodleDecodeOut out = {0, 0};
-            memset(g_mock_oodle_fill, (uint8_t)(0x41 + si), 256);
-            if (si == 0) memcpy(g_mock_oodle_fill, "GFX\x08", 4);
-            g_mock_oodle_fill_len = 256;
             g_mock_oodle_dec_cnt = (int32_t)slice_lens[si];
             g_mock_oodle_comp_used = 100 + si;
             g_mock_oodle_ret = 1;
-
+            /* Simulate 0x49e9c30's 256 KB window reset (decBufPos=0 per window, decBuf advances by cum) */
             int64_t r = rdr2_hook_entry_5(
-                0xA1, (uint64_t)(uintptr_t)&out, (uint64_t)(uintptr_t)big_dec_buf, (int64_t)cum,
+                0xDEADBEEF01ULL, (uint64_t)(uintptr_t)&out, (uint64_t)(uintptr_t)(caller_out + cum), 0,
                 1487443, (int64_t)slice_lens[si], 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC);
             assert(r == 1);
             assert(out.decodedCount == (int32_t)slice_lens[si]);
-            /* Verify decBuf is untouched (100% read-only safe) */
-            if (si == 0) assert(memcmp(big_dec_buf, "GFX\x08", 4) == 0);
             cum += slice_lens[si];
         }
-        free(big_dec_buf);
+        g_mock_oodle_orig_stream = NULL;
         assert(cum == 1487443ULL);
-        assert(stg.oodle_hits == 6U && stg.gate_hits == 1U && stg.text_hits == 0U && stg.log_count == 1U);
+        assert(g_mock_oodle_lz_dict_ok == 1);
+        assert(stg.swap_done == 1U && stg.swap_decoder == 0ULL);
+        assert(stg.oodle_hits == 6U && stg.gate_hits == 1U && stg.text_hits == 1U && stg.log_count == 1U);
         assert(strncmp(stg.logs[0].orig, "DEC|magic=47465808|out=262144|bsz=1487443|h=", 44) == 0);
+        assert(strcmp(stg.logs[RDR2_MAIN_LOG_CAP].orig, "SWAP_OK|tot=1487443|ar=723239|h=53bd9bae9f5dd870") == 0);
+        assert(memcmp(caller_out, ar_mem, 723239U) == 0);
+        for (size_t zi = 723239U; zi < 1487443U; zi++) assert(caller_out[zi] == 0);
+        assert(memcmp(shadow_mem, orig_stream, 1487443U) == 0);
+
+        free(orig_stream);
+        free(caller_out);
+        free(shadow_mem);
+        free(ar_mem);
+        stg.text_hits = 0U;
+        stg.font_gfx_va = 0ULL;
+        stg.font_gfx_size = 0U;
+        stg.shadow_buf_va = 0ULL;
+        stg.shadow_buf_size = 0U;
 
         /* 7b. Saturate main 120 slots with 150 GFX calls, then inject 2TXG/GXT2/.locres/GMSG -> must land in logs[120..123] */
         for (int gi = 0; gi < 150; gi++) {

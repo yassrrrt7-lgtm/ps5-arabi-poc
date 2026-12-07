@@ -5289,6 +5289,21 @@ static void *bridge_thread_fn(void *arg) {
                                     st_init->zlib_gate_hits = 0U;
                                     st_init->oodle_raw_hits = 0U;
                                     st_init->text_hits = 0U;
+                                    st_init->swap_done = 0U;
+                                    st_init->swap_decoder = 0ULL;
+                                    st_init->swap_stream_off = 0ULL;
+                                    st_init->swap_total = 0ULL;
+
+                                    uint64_t ar_va = (arena_rw + sizeof(Rdr2HookState) + 4095ULL) & ~4095ULL;
+                                    uint64_t sh_va = (ar_va + (uint64_t)FONT_LIB_EFIGS_AR_GFX_LEN + 4095ULL) & ~4095ULL;
+                                    uint64_t sh_sz = 2ULL * 1024ULL * 1024ULL;
+                                    if (sh_va + sh_sz <= arena_rw + rw_total_sz &&
+                                        synapse_mdbg_copyin_chunked(gpid, FONT_LIB_EFIGS_AR_GFX, ar_va, FONT_LIB_EFIGS_AR_GFX_LEN) == 0) {
+                                        st_init->font_gfx_va = ar_va;
+                                        st_init->font_gfx_size = (uint32_t)FONT_LIB_EFIGS_AR_GFX_LEN;
+                                        st_init->shadow_buf_va = sh_va;
+                                        st_init->shadow_buf_size = (uint32_t)sh_sz;
+                                    }
 
                                     if (synapse_mdbg_copyin_chunked(gpid, st_init, arena_rw, sizeof(Rdr2HookState)) == 0) {
                                         rw_ok = 1;

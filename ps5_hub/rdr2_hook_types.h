@@ -160,6 +160,14 @@ typedef struct {
     volatile uint32_t zlib_gate_hits;
     volatile uint32_t oodle_raw_hits;
     volatile uint32_t text_hits;
+    /* --- Shadow-Window Streaming Swap (font_lib_efigs.gfx) --- */
+    uint64_t shadow_buf_va;
+    uint32_t shadow_buf_size;
+    volatile uint32_t swap_done;
+    volatile uint64_t swap_decoder;
+    uint64_t swap_stream_off;
+    uint64_t swap_total;
+    uint64_t swap_target_hash; /* 0 -> default 0x53bd9bae9f5dd870ULL (font_lib_efigs.gfx) */
 } Rdr2HookState;
 
 #define RDR2_STEP_HOOK_ENTER   (1u << 0)  /* hook entry_2 reached for font_lib_efigs */
