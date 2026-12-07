@@ -1290,6 +1290,7 @@ static struct {
 static struct {
     int active;
     int hook_cnt;
+    uint32_t hook_mask;
     pid_t pid;
     uint64_t arena_rx;
     uint64_t arena_rw;
@@ -2179,7 +2180,7 @@ static int autohook_next_cmd(char *out, size_t out_sz) {
     if (ready) {
         g_ah_hook_pending = 1;
         g_ah_state = 5;
-        snprintf(out, out_sz, "{\"cmd\":\"SYNAPSE_RDR2_HOOK\",\"title_id\":\"CUSA08519\",\"mode\":1}");
+        snprintf(out, out_sz, "{\"cmd\":\"SYNAPSE_RDR2_HOOK\",\"title_id\":\"CUSA08519\",\"mode\":0}");
         return 1;
     }
     if (g_ah_tries >= 20) { g_ah_done_pid = pid; g_ah_state = 7; return 0; }
@@ -2711,6 +2712,7 @@ static void *bridge_thread_fn(void *arg) {
                 }
                 send_all(sock, resp, strlen(resp));
             } else if (strcmp(cmd, "SELF_UPDATE") == 0) {
+                synapse_clear_disabled(NULL);
                 long long off = json_get_ll(line, "offset", 0);
                 long long blen = json_get_ll(line, "bin_len", 0);
                 long long is_final = json_get_ll(line, "final", 0);
@@ -4251,8 +4253,11 @@ static void *bridge_thread_fn(void *arg) {
                 char req_tid[64] = "", found_tid[16] = "", ready_err[192] = "";
                 json_get_str(line, "title_id", req_tid, sizeof(req_tid));
                 uint64_t req_arena = json_get_u64_hex(line, "arena_base", 0);
-                long long req_mode_ll = json_get_ll(line, "mode", 2);
-                uint32_t req_mode = (req_mode_ll >= 0 && req_mode_ll <= 2) ? (uint32_t)req_mode_ll : 2U;
+                long long req_mode_ll = json_get_ll(line, "mode", ARABI_MODE_PURE_CAPTURE);
+                uint32_t req_mode = (req_mode_ll >= 0 && req_mode_ll <= 2) ? (uint32_t)req_mode_ll : ARABI_MODE_PURE_CAPTURE;
+                long long req_submode_ll = json_get_ll(line, "text_submode", 0);
+                uint32_t req_submode = (req_submode_ll == 1) ? 1U : 0U;
+                synapse_clear_disabled(NULL);
 
                 pid_t gpid = afr_find_game_pid(req_tid, found_tid, sizeof(found_tid));
                 if (gpid <= 0) {
@@ -4383,39 +4388,53 @@ static void *bridge_thread_fn(void *arg) {
                                     st_init->orig_get_text_1 = arena_tramps[1];
                                     st_init->orig_get_text_2 = arena_tramps[2];
                                     st_init->mode = req_mode;
+                                    st_init->text_submode = req_submode;
                                     st_init->font_hits = 0;
-                                    uint32_t orig_cap_sz = 2U * 1024U * 1024U;
+                                    uint64_t rw_total_sz = (g_synapse_last_arena.pid == gpid && g_synapse_last_arena.arena_rw == arena_rw &&
+                                                            g_synapse_last_arena.arena_rw_size > (font_buf_va - arena_rw))
+                                                           ? g_synapse_last_arena.arena_rw_size : 0;
+                                    uint32_t orig_cap_sz = 0;
                                     uint64_t orig_cap_va = 0;
                                     int rw_fits = 0;
-                                    if (g_synapse_last_arena.pid == gpid && g_synapse_last_arena.arena_rw == arena_rw &&
-                                        g_synapse_last_arena.arena_rw_size >= ((font_buf_va - arena_rw) + (uint64_t)orig_cap_sz)) {
+                                    if (rw_total_sz > (font_buf_va - arena_rw)) {
+                                        uint64_t avail_rw = rw_total_sz - (font_buf_va - arena_rw);
+                                        if (avail_rw > 0x7fffffffULL) avail_rw = 0x7fffffffULL;
+                                        orig_cap_sz = (uint32_t)avail_rw;
                                         orig_cap_va = font_buf_va;
                                         rw_fits = 1;
                                     } else if (g_synapse_last_arena.pid == gpid && g_synapse_last_arena.arena_base == arena_rx &&
-                                               g_synapse_last_arena.arena_size >= SYNAPSE_ARENA_RX_SIZE + (uint64_t)orig_cap_sz) {
+                                               g_synapse_last_arena.arena_size >= SYNAPSE_ARENA_RX_SIZE + (2ULL * 1024ULL * 1024ULL)) {
+                                        uint32_t fallback_sz = 2U * 1024U * 1024U;
                                         int tail_prot = 0;
                                         uint64_t tail_va = arena_rx + SYNAPSE_ARENA_RX_SIZE;
-                                        if (synapse_query_arena_vmmap(gpid, tail_va, orig_cap_sz, &tail_prot)) {
+                                        if (synapse_query_arena_vmmap(gpid, tail_va, fallback_sz, &tail_prot)) {
                                             if ((tail_prot & 3) != 3 || (tail_prot & 4)) {
-                                                if (kernel_set_vmem_protection(gpid, (intptr_t)tail_va, orig_cap_sz, PROT_READ | PROT_WRITE) != 0) {
-                                                    kernel_mprotect(gpid, (intptr_t)tail_va, orig_cap_sz, PROT_READ | PROT_WRITE);
+                                                if (kernel_set_vmem_protection(gpid, (intptr_t)tail_va, fallback_sz, PROT_READ | PROT_WRITE) != 0) {
+                                                    kernel_mprotect(gpid, (intptr_t)tail_va, fallback_sz, PROT_READ | PROT_WRITE);
                                                 }
-                                                synapse_query_arena_vmmap(gpid, tail_va, orig_cap_sz, &tail_prot);
+                                                synapse_query_arena_vmmap(gpid, tail_va, fallback_sz, &tail_prot);
                                             }
                                             if ((tail_prot & 3) == 3 && !(tail_prot & 4)) {
+                                                orig_cap_sz = fallback_sz;
                                                 orig_cap_va = tail_va;
                                                 rw_fits = 1;
                                             }
                                         }
                                     }
+                                    st_init->arena_rw_base = (orig_cap_va == font_buf_va) ? arena_rw : orig_cap_va;
+                                    st_init->arena_rw_size = (orig_cap_va == font_buf_va) ? rw_total_sz : (uint64_t)orig_cap_sz;
                                     st_init->font_gfx_size = (uint32_t)FONT_LIB_EFIGS_AR_GFX_LEN;
                                     st_init->font_gfx_va = font_buf_va;
-                                    st_init->capture_mode = 1;
+                                    st_init->capture_mode = (req_mode == ARABI_MODE_PURE_CAPTURE) ? 1U : 0U;
                                     st_init->orig_font_buf_cap = orig_cap_sz;
                                     st_init->orig_font_buf_va = orig_cap_va;
                                     memcpy(st_init->mem_gfile.path, "font_lib_efigs.gfx", 19);
-                                    /* In capture_mode=1, skip copying FONT_LIB_EFIGS_AR_GFX to arena_rw */
-                                    if (rw_fits && mdbg_copyin(gpid, st_init, (intptr_t)arena_rw, sizeof(Rdr2HookState)) == 0) {
+                                    int gfx_copy_ok = 1;
+                                    if (req_mode == ARABI_MODE_LIVE_INJECTION) {
+                                        gfx_copy_ok = (rw_fits && (uint64_t)FONT_LIB_EFIGS_AR_GFX_LEN <= (uint64_t)orig_cap_sz &&
+                                                       mdbg_copyin(gpid, FONT_LIB_EFIGS_AR_GFX, (intptr_t)font_buf_va, FONT_LIB_EFIGS_AR_GFX_LEN) == 0);
+                                    }
+                                    if (rw_fits && gfx_copy_ok && mdbg_copyin(gpid, st_init, (intptr_t)arena_rw, sizeof(Rdr2HookState)) == 0) {
                                         rw_ok = 1;
                                     }
 
@@ -4479,10 +4498,13 @@ static void *bridge_thread_fn(void *arg) {
                                         }
                                     }
 
+                                    uint32_t target_mask = (req_mode == ARABI_MODE_PURE_CAPTURE) ? (1u << 2) : 0x7u;
+                                    int target_cnt = (req_mode == ARABI_MODE_PURE_CAPTURE) ? 1 : RDR2_FN_CNT;
                                     if (tramp_ok) {
                                         memset(&g_rdr2_hook, 0, sizeof(g_rdr2_hook));
                                         g_rdr2_hook.pid = gpid;
                                         g_rdr2_hook.hook_cnt = RDR2_FN_CNT;
+                                        g_rdr2_hook.hook_mask = target_mask;
                                         g_rdr2_hook.arena_rx = arena_rx;
                                         g_rdr2_hook.arena_rw = arena_rw;
                                         for (int fi = 0; fi < RDR2_FN_CNT; fi++) {
@@ -4491,6 +4513,8 @@ static void *bridge_thread_fn(void *arg) {
                                             g_rdr2_hook.orig_get_text_va[fi] = fn_vas[fi];
                                             memcpy(g_rdr2_hook.orig_prol[fi], prols[fi], 6);
                                             memcpy(g_rdr2_hook.orig_tramp[fi], orig_tramps[fi], 12);
+
+                                            if (!(target_mask & (1u << fi))) continue;
 
                                             /* Inline Prologue Detour: E9 rel32 (to tramp_vas[fi]) + 90 */
                                             uint8_t detour[6] = {0xE9, 0, 0, 0, 0, 0x90};
@@ -4503,25 +4527,26 @@ static void *bridge_thread_fn(void *arg) {
                                                 patched_cnt++;
                                             }
                                         }
-                                        g_rdr2_hook.active = (patched_cnt == RDR2_FN_CNT);
+                                        g_rdr2_hook.active = (patched_cnt == target_cnt);
                                     }
                                 }
                                 free(st_init);
                                 free(pic_buf);
 
+                                int all_patched = (patched_cnt == ((req_mode == ARABI_MODE_PURE_CAPTURE) ? 1 : RDR2_FN_CNT));
                                 char resp[640];
                                 snprintf(resp, sizeof(resp),
                                          "{\"ok\":%s,\"title_id\":\"%s\",\"pid\":%d,\"arena_rx\":\"0x%llx\",\"arena_rw\":\"0x%llx\","
                                          "\"pre_rx_prot\":\"0x%x\",\"pre_rw_prot\":\"0x%x\",\"arena_prot\":\"0x%x\",\"rw_prot\":\"0x%x\","
                                          "\"tramp_base\":\"0x%llx\",\"hooked_funcs\":%d,\"orig_fns\":[\"0x%llx\",\"0x%llx\",\"0x%llx\"],"
                                          "\"mode\":%u,\"pic_bytes\":%zu,\"prologue_patched\":%s}\n",
-                                         (patched_cnt == RDR2_FN_CNT) ? "true" : "false", found_tid, (int)gpid,
+                                         all_patched ? "true" : "false", found_tid, (int)gpid,
                                          (unsigned long long)arena_rx, (unsigned long long)arena_rw,
                                          (unsigned int)pre_rx_prot, (unsigned int)pre_rw_prot,
                                          (unsigned int)arena_prot, (unsigned int)rw_prot,
                                          (unsigned long long)tramp_base, patched_cnt,
                                          (unsigned long long)fn_vas[0], (unsigned long long)fn_vas[1], (unsigned long long)fn_vas[2],
-                                         req_mode, RDR2_MENU_PIC_BLOB_LEN, (patched_cnt == RDR2_FN_CNT) ? "true" : "false");
+                                         req_mode, RDR2_MENU_PIC_BLOB_LEN, all_patched ? "true" : "false");
                                 send_all(sock, resp, strlen(resp));
                             }
                         }
@@ -4534,8 +4559,11 @@ static void *bridge_thread_fn(void *arg) {
                     send_all(sock, err, strlen(err));
                 } else {
                     int cnt = (g_rdr2_hook.hook_cnt > 0 && g_rdr2_hook.hook_cnt <= 3) ? g_rdr2_hook.hook_cnt : 3;
-                    int prol_restored = 0, tramp_restored = 0;
+                    uint32_t mask = g_rdr2_hook.hook_mask ? g_rdr2_hook.hook_mask : 0x7u;
+                    int expected = 0, prol_restored = 0, tramp_restored = 0;
                     for (int fi = 0; fi < cnt; fi++) {
+                        if (!(mask & (1u << fi))) continue;
+                        expected++;
                         uint8_t pr_rd[6] = {0};
                         if (mdbg_copyin(g_rdr2_hook.pid, g_rdr2_hook.orig_prol[fi], (intptr_t)g_rdr2_hook.orig_get_text_va[fi], 6) == 0 &&
                             mdbg_copyout(g_rdr2_hook.pid, (intptr_t)g_rdr2_hook.orig_get_text_va[fi], pr_rd, 6) == 0 &&
@@ -4549,11 +4577,11 @@ static void *bridge_thread_fn(void *arg) {
                             tramp_restored++;
                         }
                     }
-                    if (prol_restored == cnt) g_rdr2_hook.active = 0;
+                    if (prol_restored == expected) g_rdr2_hook.active = 0;
                     char resp[256];
                     snprintf(resp, sizeof(resp),
                              "{\"ok\":%s,\"restored_prologues\":%d,\"restored_tramps\":%d}\n",
-                             (prol_restored == cnt && tramp_restored == cnt) ? "true" : "false",
+                             (prol_restored == expected && tramp_restored == expected) ? "true" : "false",
                              prol_restored, tramp_restored);
                     send_all(sock, resp, strlen(resp));
                 }
@@ -4917,6 +4945,7 @@ static void *bridge_thread_fn(void *arg) {
                                  "\"font_step_mask\":\"0x%04x\",\"font_attempts\":%u,\"open_any_hits\":%u,\"mtime_hits\":%u,"
                                  "\"release_hits\":%u,\"fwd_open_hits\":%u,\"font_armed\":%u,"
                                  "\"capture_mode\":%u,\"orig_font_captured\":%u,\"orig_font_size\":%u,\"orig_font_addr\":\"0x%llx\","
+                                 "\"last_hook_stage\":\"0x%x\",\"last_hook_arg\":\"0x%llx\",\"breadcrumb_idx\":%u,"
                                  "\"mode\":%u,\"call_count\":%llu,\"hit_count\":%u,\"font_hits\":%u,\"font_open_hits\":%u,"
                                  "\"font_read_hits\":%u,\"font_create_ok\":%u,\"font_create_fail\":%u,"
                                  "\"reload_done\":%s,\"ptr\":\"0x%llx\",\"flag_6e4690d\":%u,\"flag_6e3a0c0\":%u,"
@@ -4926,6 +4955,8 @@ static void *bridge_thread_fn(void *arg) {
                                  st_rd->release_hits, st_rd->fwd_open_hits, st_rd->font_armed,
                                  st_rd->capture_mode, st_rd->orig_font_captured, st_rd->orig_font_size,
                                  (unsigned long long)st_rd->orig_font_addr,
+                                 (unsigned int)st_rd->last_hook_stage, (unsigned long long)st_rd->last_hook_arg,
+                                 (unsigned int)st_rd->breadcrumb_idx,
                                  st_rd->mode, (unsigned long long)st_rd->call_count, st_rd->hit_count, st_rd->font_hits, st_rd->font_open_hits,
                                  st_rd->font_read_hits, st_rd->font_create_ok, st_rd->font_create_fail,
                                  rf_done ? "true" : "false", (unsigned long long)rf_ptr, (unsigned int)rf_f1, (unsigned int)rf_f2,
@@ -5263,6 +5294,7 @@ int main(void) {
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, handle_shutdown_sig);
     signal(SIGINT, handle_shutdown_sig);
+    synapse_clear_disabled(NULL);
 
     pthread_t ath;
     if (pthread_create(&ath, NULL, afr_watcher_thread, NULL) == 0) {

@@ -222,12 +222,21 @@ static uint32_t pic_joaat(const char *s) {
     return h;
 }
 
+static inline void pic_blackbox_mark(Rdr2HookState *st, uint32_t stage, uint64_t arg) {
+    if (!st) return;
+    __atomic_store_n(&st->last_hook_stage, stage, __ATOMIC_RELAXED);
+    __atomic_store_n(&st->last_hook_arg, arg, __ATOMIC_RELAXED);
+    uint32_t idx = __atomic_fetch_add(&st->breadcrumb_idx, 1, __ATOMIC_RELAXED) % ARABI_BREADCRUMB_CAP;
+    st->breadcrumb_ring[idx].stage = stage;
+    st->breadcrumb_ring[idx].arg = arg;
+}
+
 static const char *rdr2_post_lookup(Rdr2HookState *st, uint32_t hash, const char *orig) {
     if (!orig || orig[0] == '\0' || orig[0] == '<' || pic_has_ar_prefix(orig)) return orig;
 
-    rdr2_log_record(st, hash, orig);
+    if (st->mode != ARABI_MODE_LIVE_INJECTION || st->capture_mode) return orig;
 
-    if (st->mode == 0) return orig;
+    rdr2_log_record(st, hash, orig);
 
     const Rdr2MenuStrEntry *m = rdr2_match_orig(orig);
     if (!m) return orig;
@@ -237,7 +246,7 @@ static const char *rdr2_post_lookup(Rdr2HookState *st, uint32_t hash, const char
     uint32_t slot = __atomic_fetch_add(&st->out_slot, 1, __ATOMIC_RELAXED) % RDR2_OUT_SLOTS;
     char *dst = st->out_tls[slot];
 
-    if (st->mode == 2) {
+    if (st->text_submode == 1) {
         const char prefix[5] = {'[', 'A', 'R', ']', ' '};
         size_t pos = 0;
         for (size_t i = 0; i < 5 && pos + 1 < RDR2_OUT_SLOT_SZ; i++) dst[pos++] = prefix[i];
@@ -256,7 +265,17 @@ uint64_t rdr2_hook_entry_0(uint64_t rdi, uint64_t rsi, uint64_t rdx,
                            uint64_t rcx, uint64_t r8, uint64_t r9) {
     Rdr2HookState *st = rdr2_get_state();
     if (!st || !st->orig_get_text) return 0;
+    pic_blackbox_mark(st, ARABI_STAGE_ENTRY0_ENTER, rsi);
     __atomic_fetch_add(&st->call_count, 1, __ATOMIC_RELAXED);
+
+    if (st->mode != ARABI_MODE_LIVE_INJECTION || st->capture_mode) {
+        if (st->mode == ARABI_MODE_PASSTHROUGH && rsi && rdx != 0) {
+            /* Mode 1 (Passthrough): optionally log without ever modifying rsi/rdx */
+        }
+        uint64_t ret = ((rdr2_gfx_fn_t)(uintptr_t)st->orig_get_text)(rdi, rsi, rdx, rcx, r8, r9);
+        pic_blackbox_mark(st, ARABI_STAGE_ENTRY0_EXIT, ret);
+        return ret;
+    }
 
     const char *orig_ptr = (const char *)(uintptr_t)rsi;
     if (orig_ptr && rdx != 0) {
@@ -280,7 +299,9 @@ uint64_t rdr2_hook_entry_0(uint64_t rdi, uint64_t rsi, uint64_t rdx,
             }
         }
     }
-    return ((rdr2_gfx_fn_t)(uintptr_t)st->orig_get_text)(rdi, rsi, rdx, rcx, r8, r9);
+    uint64_t ret = ((rdr2_gfx_fn_t)(uintptr_t)st->orig_get_text)(rdi, rsi, rdx, rcx, r8, r9);
+    pic_blackbox_mark(st, ARABI_STAGE_ENTRY0_EXIT, ret);
+    return ret;
 }
 
 static int pic_strstr_ci(const char *hay, const char *needle) {
@@ -425,7 +446,19 @@ static void pic_capture_orig_font(Rdr2HookState *st, const char *purl) {
     uint64_t addr = 0;
     uint32_t sz = 0;
     if (!pic_parse_mem_url(purl, &addr, &sz)) return;
-    if (addr < 0x10000ULL || sz > st->orig_font_buf_cap) return;
+    pic_blackbox_mark(st, ARABI_STAGE_CAPTURE_START, addr);
+    if (addr < 0x10000ULL || addr >= 0x800000000000ULL || sz == 0 || sz > st->orig_font_buf_cap) {
+        pic_blackbox_mark(st, ARABI_STAGE_CAPTURE_BOUNDS_FAIL, (uint64_t)sz);
+        return;
+    }
+    if (st->arena_rw_size > 0) {
+        if (st->orig_font_buf_va < st->arena_rw_base ||
+            st->orig_font_buf_va + (uint64_t)sz < st->orig_font_buf_va ||
+            (st->orig_font_buf_va - st->arena_rw_base) + (uint64_t)sz > st->arena_rw_size) {
+            pic_blackbox_mark(st, ARABI_STAGE_CAPTURE_BOUNDS_FAIL, (uint64_t)sz);
+            return;
+        }
+    }
     const uint8_t *src = (const uint8_t *)(uintptr_t)addr;
     uint8_t *dst = (uint8_t *)(uintptr_t)st->orig_font_buf_va;
     uint32_t i = 0;
@@ -440,6 +473,7 @@ static void pic_capture_orig_font(Rdr2HookState *st, const char *purl) {
     st->orig_font_addr = addr;
     st->orig_font_size = sz;
     __atomic_store_n(&st->orig_font_captured, 1, __ATOMIC_RELEASE);
+    pic_blackbox_mark(st, ARABI_STAGE_CAPTURE_OK, (uint64_t)sz);
 }
 
 static void pic_fmt_mem_url(char *dst, size_t cap, uint64_t va, uint32_t size) {
@@ -494,12 +528,15 @@ static int64_t pic_opener_get_modify_time(void *opener, const char *purl) {
     (void)opener;
     Rdr2HookState *st = rdr2_get_state();
     if (st) {
+        pic_blackbox_mark(st, ARABI_STAGE_OPENER_MTIME, (uint64_t)(uintptr_t)purl);
         __atomic_fetch_add(&st->mtime_hits, 1, __ATOMIC_RELAXED);
         pic_step(st, RDR2_STEP_MTIME);
     }
     /* Unique per failed attempt so a cached failed MovieDef entry is never re-hit; stable once ok. */
-    if (st && ((purl && pic_strstr_ci(purl, "font_lib_efigs")) || __atomic_load_n(&st->font_armed, __ATOMIC_RELAXED))) {
-        if (!st->capture_mode || !__atomic_load_n(&st->orig_font_captured, __ATOMIC_ACQUIRE)) {
+    if (st && st->mode != ARABI_MODE_PASSTHROUGH &&
+        ((purl && pic_strstr_ci(purl, "font_lib_efigs")) || __atomic_load_n(&st->font_armed, __ATOMIC_RELAXED))) {
+        int is_cap = (st->mode == ARABI_MODE_PURE_CAPTURE || st->capture_mode);
+        if (!is_cap || !__atomic_load_n(&st->orig_font_captured, __ATOMIC_ACQUIRE)) {
             return (int64_t)(0x10001 + st->font_create_fail);
         }
     }
@@ -516,15 +553,17 @@ static void *pic_opener_open_file(void *opener, const char *purl, int32_t flags,
     (void)opener;
     Rdr2HookState *st = rdr2_get_state();
     if (!st) return NULL;
+    pic_blackbox_mark(st, ARABI_STAGE_OPENER_OPEN, (uint64_t)(uintptr_t)purl);
     pic_note_open(st, purl);
-    if (pic_should_serve(st, purl)) {
-        if (st->capture_mode) {
+    if (st->mode != ARABI_MODE_PASSTHROUGH && pic_should_serve(st, purl)) {
+        if (st->mode == ARABI_MODE_PURE_CAPTURE || st->capture_mode) {
             pic_capture_orig_font(st, purl);
             if (st->orig_opener_va) {
                 uint64_t *vt = *(uint64_t **)(uintptr_t)st->orig_opener_va;
                 if (vt && vt[2]) {
                     __atomic_fetch_add(&st->fwd_open_hits, 1, __ATOMIC_RELAXED);
                     pic_step(st, RDR2_STEP_FWD_OPEN);
+                    pic_blackbox_mark(st, ARABI_STAGE_OPENER_FWD, st->orig_opener_va);
                     return ((opener_open_fn_t)(uintptr_t)vt[2])(
                         (void *)(uintptr_t)st->orig_opener_va, purl, flags, mode);
                 }
@@ -553,6 +592,7 @@ static void *pic_opener_open_file(void *opener, const char *purl, int32_t flags,
         if (vt && vt[2]) {
             __atomic_fetch_add(&st->fwd_open_hits, 1, __ATOMIC_RELAXED);
             pic_step(st, RDR2_STEP_FWD_OPEN);
+            pic_blackbox_mark(st, ARABI_STAGE_OPENER_FWD, st->orig_opener_va);
             return ((opener_open_fn_t)(uintptr_t)vt[2])((void *)(uintptr_t)st->orig_opener_va, purl, flags, mode);
         }
     }
@@ -563,15 +603,17 @@ static void *pic_opener_open_file_ex(void *opener, const char *purl, void *plog,
     (void)opener;
     Rdr2HookState *st = rdr2_get_state();
     if (!st) return NULL;
+    pic_blackbox_mark(st, ARABI_STAGE_OPENER_OPEN_EX, (uint64_t)(uintptr_t)purl);
     pic_note_open(st, purl);
-    if (pic_should_serve(st, purl)) {
-        if (st->capture_mode) {
+    if (st->mode != ARABI_MODE_PASSTHROUGH && pic_should_serve(st, purl)) {
+        if (st->mode == ARABI_MODE_PURE_CAPTURE || st->capture_mode) {
             pic_capture_orig_font(st, purl);
             if (st->orig_opener_va) {
                 uint64_t *vt = *(uint64_t **)(uintptr_t)st->orig_opener_va;
                 if (vt && vt[4]) {
                     __atomic_fetch_add(&st->fwd_open_hits, 1, __ATOMIC_RELAXED);
                     pic_step(st, RDR2_STEP_FWD_OPEN);
+                    pic_blackbox_mark(st, ARABI_STAGE_OPENER_FWD, st->orig_opener_va);
                     return ((opener_open_ex_fn_t)(uintptr_t)vt[4])(
                         (void *)(uintptr_t)st->orig_opener_va, purl, plog, flags, mode);
                 }
@@ -600,15 +642,22 @@ static void *pic_opener_open_file_ex(void *opener, const char *purl, void *plog,
         if (vt && vt[4]) {
             __atomic_fetch_add(&st->fwd_open_hits, 1, __ATOMIC_RELAXED);
             pic_step(st, RDR2_STEP_FWD_OPEN);
+            pic_blackbox_mark(st, ARABI_STAGE_OPENER_FWD, st->orig_opener_va);
             return ((opener_open_ex_fn_t)(uintptr_t)vt[4])((void *)(uintptr_t)st->orig_opener_va, purl, plog, flags, mode);
         }
     }
     return NULL;
 }
 
+static int64_t pic_opener_dtor(Rdr2FakeOpener *o) {
+    if (o) o->ref = 0x100000;
+    return 0;
+}
+
 static uint64_t pic_opener_slot5(void *opener, uint64_t a1, uint64_t a2, uint64_t a3) {
     (void)opener;
     Rdr2HookState *st = rdr2_get_state();
+    pic_blackbox_mark(st, ARABI_STAGE_OPENER_SLOT5, a1);
     if (st && st->orig_opener_va) {
         uint64_t *vt = *(uint64_t **)(uintptr_t)st->orig_opener_va;
         if (vt && vt[5]) {
@@ -641,14 +690,15 @@ static void pic_init_gfile_vtables(Rdr2HookState *st) {
     st->gfile_vtable[18] = (uint64_t)(uintptr_t)pic_gfile_ret0;
     st->gfile_vtable[19] = (uint64_t)(uintptr_t)pic_gfile_ret1;
 
-    st->opener_vtable[0] = (uint64_t)(uintptr_t)pic_gfile_ret0;
-    st->opener_vtable[1] = (uint64_t)(uintptr_t)pic_gfile_ret0;
+    st->opener_vtable[0] = (uint64_t)(uintptr_t)pic_opener_dtor;
+    st->opener_vtable[1] = (uint64_t)(uintptr_t)pic_opener_dtor;
     st->opener_vtable[2] = (uint64_t)(uintptr_t)pic_opener_open_file;
     st->opener_vtable[3] = (uint64_t)(uintptr_t)pic_opener_get_modify_time;
     st->opener_vtable[4] = (uint64_t)(uintptr_t)pic_opener_open_file_ex;
     st->opener_vtable[5] = (uint64_t)(uintptr_t)pic_opener_slot5;
-    st->opener_vtable[6] = (uint64_t)(uintptr_t)pic_gfile_ret0;
-    st->opener_vtable[7] = (uint64_t)(uintptr_t)pic_gfile_ret0;
+    for (size_t vi = 6; vi < 16; vi++) {
+        st->opener_vtable[vi] = (uint64_t)(uintptr_t)pic_gfile_ret0;
+    }
 
     st->mem_gfile.vtable = (uint64_t)(uintptr_t)st->gfile_vtable;
     st->mem_gfile.ref = 0x100000;
@@ -665,9 +715,16 @@ uint64_t rdr2_hook_entry_1(uint64_t rdi, uint64_t rsi, uint64_t rdx,
                            uint64_t rcx, uint64_t r8, uint64_t r9) {
     Rdr2HookState *st = rdr2_get_state();
     if (!st || !st->orig_get_text_1) return 0;
+    pic_blackbox_mark(st, ARABI_STAGE_ENTRY1_ENTER, rdi);
     __atomic_fetch_add(&st->call_count, 1, __ATOMIC_RELAXED);
     const char *orig = (const char *)(uintptr_t)((rdr2_gfx_fn_t)(uintptr_t)st->orig_get_text_1)(rdi, rsi, rdx, rcx, r8, r9);
-    return (uint64_t)(uintptr_t)rdr2_post_lookup(st, (uint32_t)rdi, orig);
+    if (st->mode != ARABI_MODE_LIVE_INJECTION || st->capture_mode) {
+        pic_blackbox_mark(st, ARABI_STAGE_ENTRY1_EXIT, (uint64_t)(uintptr_t)orig);
+        return (uint64_t)(uintptr_t)orig;
+    }
+    uint64_t out = (uint64_t)(uintptr_t)rdr2_post_lookup(st, (uint32_t)rdi, orig);
+    pic_blackbox_mark(st, ARABI_STAGE_ENTRY1_EXIT, out);
+    return out;
 }
 
 /* +0x18: 0x54d7bb0 — GFxLoaderImpl::CreateMovie_LoadState (intercept font_lib_efigs.gfx) */
@@ -675,6 +732,14 @@ uint64_t rdr2_hook_entry_2(uint64_t rdi, uint64_t rsi, uint64_t rdx,
                            uint64_t rcx, uint64_t r8, uint64_t r9) {
     Rdr2HookState *st = rdr2_get_state();
     if (!st || !st->orig_get_text_2) return 0;
+    pic_blackbox_mark(st, ARABI_STAGE_ENTRY2_ENTER, rsi);
+
+    if (st->mode == ARABI_MODE_PASSTHROUGH) {
+        pic_blackbox_mark(st, ARABI_STAGE_ENTRY2_ORIG, rsi);
+        uint64_t ret = ((rdr2_gfx_fn_t)(uintptr_t)st->orig_get_text_2)(rdi, rsi, rdx, rcx, r8, r9);
+        pic_blackbox_mark(st, ARABI_STAGE_ENTRY2_EXIT, ret);
+        return ret;
+    }
 
     if (rdi && rsi) {
         uint64_t gf_str = *(const uint64_t *)(uintptr_t)(rsi + 8ULL);
@@ -688,8 +753,12 @@ uint64_t rdr2_hook_entry_2(uint64_t rdi, uint64_t rsi, uint64_t rdx,
             }
             st->last_gfx_url[k] = '\0';
         }
-        if (st->font_gfx_va && st->font_gfx_size > 0 &&
-            !(st->capture_mode && __atomic_load_n(&st->orig_font_captured, __ATOMIC_ACQUIRE)) &&
+        int want_capture = (st->mode == ARABI_MODE_PURE_CAPTURE || st->capture_mode);
+        int can_capture = (want_capture && st->orig_font_buf_va && st->orig_font_buf_cap > 0 &&
+                           !__atomic_load_n(&st->orig_font_captured, __ATOMIC_ACQUIRE));
+        int can_inject = (!want_capture && st->mode == ARABI_MODE_LIVE_INJECTION &&
+                          st->font_gfx_va && st->font_gfx_size > 0);
+        if ((can_capture || can_inject) &&
             __atomic_load_n(&st->font_create_fail, __ATOMIC_RELAXED) < 4 &&
             purl && pic_strstr_ci(purl, "font_lib_efigs")) {
             pic_step(st, RDR2_STEP_HOOK_ENTER);
@@ -700,18 +769,21 @@ uint64_t rdr2_hook_entry_2(uint64_t rdi, uint64_t rsi, uint64_t rdx,
                 if (orig_opener && orig_opener != (uint64_t)(uintptr_t)&st->fake_opener) {
                     st->orig_opener_va = orig_opener;
                 }
+                pic_blackbox_mark(st, ARABI_STAGE_ENTRY2_SWAP, orig_opener);
                 *(volatile uint64_t *)(uintptr_t)(state_bag + 0x10ULL) = (uint64_t)(uintptr_t)&st->fake_opener;
                 pic_step(st, RDR2_STEP_SWAPPED);
                 __atomic_fetch_add(&st->font_hits, 1, __ATOMIC_RELAXED);
                 __atomic_fetch_add(&st->font_attempts, 1, __ATOMIC_RELAXED);
                 __atomic_store_n(&st->font_serve_pending, 1, __ATOMIC_RELAXED);
                 __atomic_store_n(&st->font_armed, 1, __ATOMIC_RELEASE);
+                pic_blackbox_mark(st, ARABI_STAGE_ENTRY2_ORIG, (uint64_t)(uintptr_t)purl);
                 uint64_t ret = ((rdr2_gfx_fn_t)(uintptr_t)st->orig_get_text_2)(rdi, rsi, rdx, rcx, r8, r9);
                 __atomic_store_n(&st->font_armed, 0, __ATOMIC_RELEASE);
                 __atomic_store_n(&st->font_serve_pending, 0, __ATOMIC_RELAXED);
                 if (orig_opener && orig_opener != (uint64_t)(uintptr_t)&st->fake_opener) {
                     *(volatile uint64_t *)(uintptr_t)(state_bag + 0x10ULL) = orig_opener;
                 }
+                pic_blackbox_mark(st, ARABI_STAGE_ENTRY2_RESTORE, ret);
                 if (ret != 0) {
                     __atomic_fetch_add(&st->font_create_ok, 1, __ATOMIC_RELAXED);
                     pic_step(st, RDR2_STEP_ORIG_OK);
@@ -719,11 +791,15 @@ uint64_t rdr2_hook_entry_2(uint64_t rdi, uint64_t rsi, uint64_t rdx,
                     __atomic_fetch_add(&st->font_create_fail, 1, __ATOMIC_RELAXED);
                     pic_step(st, RDR2_STEP_ORIG_NULL);
                 }
+                pic_blackbox_mark(st, ARABI_STAGE_ENTRY2_EXIT, ret);
                 return ret;
             }
         }
     }
-    return ((rdr2_gfx_fn_t)(uintptr_t)st->orig_get_text_2)(rdi, rsi, rdx, rcx, r8, r9);
+    pic_blackbox_mark(st, ARABI_STAGE_ENTRY2_ORIG, rsi);
+    uint64_t ret = ((rdr2_gfx_fn_t)(uintptr_t)st->orig_get_text_2)(rdi, rsi, rdx, rcx, r8, r9);
+    pic_blackbox_mark(st, ARABI_STAGE_ENTRY2_EXIT, ret);
+    return ret;
 }
 
 uint64_t rdr2_hook_entry(uint64_t rdi, uint64_t rsi, uint64_t rdx,

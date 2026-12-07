@@ -7,6 +7,41 @@
 #define RDR2_LOG_STR_MAX 56
 #define RDR2_OUT_SLOTS 16
 #define RDR2_OUT_SLOT_SZ 256
+#define ARABI_BREADCRUMB_CAP 32
+
+/* Isolated operating modes for the shared Arabi Hub core */
+#define ARABI_MODE_PURE_CAPTURE    0u  /* Mode 0: Recon/Capture only; text hooks disabled 100%, no font swap */
+#define ARABI_MODE_PASSTHROUGH     1u  /* Mode 1: All hooks installed, 100% passthrough (no text/font mod) */
+#define ARABI_MODE_LIVE_INJECTION  2u  /* Mode 2: Full live injection (Arabic text + font swap) */
+
+/* Black-box stage markers for instant crash root-cause identification */
+#define ARABI_STAGE_IDLE                0x00u
+#define ARABI_STAGE_ENTRY0_ENTER        0x10u
+#define ARABI_STAGE_ENTRY0_EXIT         0x11u
+#define ARABI_STAGE_ENTRY1_ENTER        0x20u
+#define ARABI_STAGE_ENTRY1_EXIT         0x21u
+#define ARABI_STAGE_ENTRY2_ENTER        0x30u
+#define ARABI_STAGE_ENTRY2_SWAP         0x31u
+#define ARABI_STAGE_ENTRY2_ORIG         0x32u
+#define ARABI_STAGE_ENTRY2_RESTORE      0x33u
+#define ARABI_STAGE_ENTRY2_EXIT         0x34u
+#define ARABI_STAGE_OPENER_MTIME        0x40u
+#define ARABI_STAGE_OPENER_OPEN         0x41u
+#define ARABI_STAGE_OPENER_OPEN_EX      0x42u
+#define ARABI_STAGE_OPENER_SLOT5        0x43u
+#define ARABI_STAGE_OPENER_FWD          0x44u
+#define ARABI_STAGE_CAPTURE_START       0x50u
+#define ARABI_STAGE_CAPTURE_OK          0x51u
+#define ARABI_STAGE_CAPTURE_BOUNDS_FAIL 0x52u
+#define ARABI_STAGE_GFILE_READ          0x60u
+#define ARABI_STAGE_GFILE_SEEK          0x61u
+#define ARABI_STAGE_GFILE_DTOR          0x62u
+
+typedef struct {
+    uint32_t stage;
+    uint32_t _pad;
+    uint64_t arg;
+} ArabiBreadcrumb;
 
 typedef struct {
     uint32_t hash;
@@ -32,7 +67,7 @@ typedef struct {
 
 typedef struct {
     uint64_t orig_get_text;   /* arena_rx trampoline -> 0x561cf90 + 6 (GFxStyledText::SetText) */
-    uint32_t mode;            /* 0=passthrough, 1=Arabic shaped+RTL, 2=Latin "[AR] <orig>" */
+    uint32_t mode;            /* ARABI_MODE_PURE_CAPTURE(0), ARABI_MODE_PASSTHROUGH(1), ARABI_MODE_LIVE_INJECTION(2) */
     uint32_t log_count;       /* number of populated entries (<= RDR2_LOG_CAP) */
     uint32_t log_write_idx;   /* ring buffer write cursor */
     uint32_t hit_count;       /* matched translations count */
@@ -47,7 +82,7 @@ typedef struct {
     uint32_t font_gfx_size;   /* byte length of font_lib_efigs_ar.gfx in arena_rw */
     uint64_t font_gfx_va;     /* VA of font_lib_efigs_ar.gfx buffer in arena_rw */
     uint64_t gfile_vtable[20];
-    uint64_t opener_vtable[8];
+    uint64_t opener_vtable[16];
     Rdr2MemGFile mem_gfile;
     Rdr2FakeOpener fake_opener;
     char last_gfx_url[96];
@@ -76,6 +111,15 @@ typedef struct {
     uint32_t orig_font_size;     /* parsed byte length */
     uint32_t orig_font_buf_cap;  /* capacity of capture buffer in arena_rw */
     uint64_t orig_font_buf_va;   /* VA of capture buffer in arena_rw */
+    /* --- generic isolation + black-box crash telemetry --- */
+    uint32_t text_submode;       /* 0 = Arabic shaped+RTL, 1 = Latin "[AR] <orig>" (in Mode 2) */
+    uint32_t _pad_submode;
+    uint64_t arena_rw_base;      /* base VA of arena_rw for strict bounds validation */
+    uint64_t arena_rw_size;      /* total byte size of arena_rw (4 MB) */
+    volatile uint32_t last_hook_stage;
+    volatile uint32_t breadcrumb_idx;
+    volatile uint64_t last_hook_arg;
+    ArabiBreadcrumb breadcrumb_ring[ARABI_BREADCRUMB_CAP];
 } Rdr2HookState;
 
 #define RDR2_STEP_HOOK_ENTER   (1u << 0)  /* hook entry_2 reached for font_lib_efigs */

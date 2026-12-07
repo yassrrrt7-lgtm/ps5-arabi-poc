@@ -35,8 +35,10 @@ static int has_pfb_utf8(const char *s) {
 
 static char g_mock_orig_open_url[128];
 static void *g_mock_orig_gfile = (void *)0xDEADCAFEULL;
+static void *g_mock_orig_last_rdi = NULL;
 static void *mock_orig_open_ex(void *opener, const char *purl, void *plog, int32_t flags, int32_t mode) {
-    (void)opener; (void)plog; (void)flags; (void)mode;
+    (void)plog; (void)flags; (void)mode;
+    g_mock_orig_last_rdi = opener;
     if (purl) snprintf(g_mock_orig_open_url, sizeof(g_mock_orig_open_url), "%s", purl);
     return g_mock_orig_gfile;
 }
@@ -81,20 +83,22 @@ int main(void) {
     }
     assert(rdr2_translate_and_shape_str("NotInTable", buf, sizeof(buf)) == 0);
 
-    /* 2. Test GFxStyledText::SetText: mode=0 (passthrough + logging + len=-1) */
-    st.mode = 0;
+    /* 2. Test GFxStyledText::SetText: Mode 1 (Passthrough Test) */
+    st.mode = ARABI_MODE_PASSTHROUGH;
     assert(rdr2_hook_entry_0(0x11, (uint64_t)(uintptr_t)"Settings", (uint64_t)-1, 1, 0x55, 0x66) == 1);
     assert(strcmp(g_last_str, "Settings") == 0);
     assert(g_last_len == (uint64_t)-1);
-    assert(st.log_count == 1);
-    assert(strcmp(st.logs[0].orig, "Settings") == 0);
+    assert(st.hit_count == 0);
 
-    /* 3. Test mode=2 with explicit len: must update rdx (len) to new string length! */
-    st.mode = 2;
+    /* 3. Test Mode 2 (Live Injection) with text_submode=1 (Latin "[AR] <orig>") and explicit len */
+    st.mode = ARABI_MODE_LIVE_INJECTION;
+    st.text_submode = 1;
     const char *non_nul_slice = "Invert LookXYZ";
     assert(rdr2_hook_entry_0(0x11, (uint64_t)(uintptr_t)non_nul_slice, 11, 1, 0, 0) == 1);
     assert(strcmp(g_last_str, "[AR] Invert Look") == 0);
     assert(g_last_len == strlen("[AR] Invert Look"));
+    assert(st.log_count == 1);
+    assert(strcmp(st.logs[0].orig, "Invert Look") == 0);
 
     /* 4. Test HTML tag skip ('<') & [AR] skip (no double prefix, no logging) */
     uint32_t prev_logs = st.log_count;
@@ -107,8 +111,9 @@ int main(void) {
     assert(strcmp(g_last_str, "[AR] Controls") == 0);
     assert(st.log_count == prev_logs);
 
-    /* 5. Test mode=1 (Arabic shaped + Visual RTL byte-by-byte + updated len) */
-    st.mode = 1;
+    /* 5. Test Mode 2 (Live Injection) with text_submode=0 (Arabic shaped + Visual RTL byte-by-byte + updated len) */
+    st.mode = ARABI_MODE_LIVE_INJECTION;
+    st.text_submode = 0;
     assert(rdr2_hook_entry_0(0x11, (uint64_t)(uintptr_t)"Settings", (uint64_t)-1, 0, 0, 0) == 1);
     assert(has_pfb_utf8(g_last_str));
     assert(g_last_len == strlen(g_last_str));
@@ -188,27 +193,72 @@ int main(void) {
     st.orig_opener_va = 0;
     st.font_armed = 0;
 
-    /* 5c4. Pass-through capture mode: copy original memory:$ bytes & forward original URL untouched */
+    /* 5c4. Pass-through capture mode (Mode 0): copy original memory:$ bytes & forward original URL untouched */
     uint8_t fake_orig_font[64];
     for (size_t i = 0; i < sizeof(fake_orig_font); i++) fake_orig_font[i] = (uint8_t)(0xA0 + (i & 0x1F));
     uint8_t cap_buf[128];
     memset(cap_buf, 0, sizeof(cap_buf));
     st.orig_opener_va = (uint64_t)(uintptr_t)&mock_orig_opener;
+    st.mode = ARABI_MODE_PURE_CAPTURE;
     st.capture_mode = 1;
     st.orig_font_captured = 0;
+    st.arena_rw_base = (uint64_t)(uintptr_t)cap_buf;
+    st.arena_rw_size = sizeof(cap_buf);
     st.orig_font_buf_va = (uint64_t)(uintptr_t)cap_buf;
     st.orig_font_buf_cap = sizeof(cap_buf);
     char orig_mem_url[128];
     snprintf(orig_mem_url, sizeof(orig_mem_url), "memory:$%llx,%zu,0:str:00005(329248).gfx",
              (unsigned long long)(uintptr_t)fake_orig_font, sizeof(fake_orig_font));
     st.font_armed = 1; st.font_serve_pending = 1;
+    g_mock_orig_last_rdi = NULL;
     void *gf_cap = ((open_ex_fn_t)(uintptr_t)st.opener_vtable[4])(&st.fake_opener, orig_mem_url, NULL, 0x21, 0x1b6);
     assert(gf_cap == g_mock_orig_gfile);
+    assert(g_mock_orig_last_rdi == (void *)&mock_orig_opener); /* orig_opener in rdi, NOT fake_opener */
     assert(strcmp(g_mock_orig_open_url, orig_mem_url) == 0);
     assert(st.orig_font_captured == 1 && st.orig_font_size == sizeof(fake_orig_font));
     assert(st.orig_font_addr == (uint64_t)(uintptr_t)fake_orig_font);
     assert(memcmp(cap_buf, fake_orig_font, sizeof(fake_orig_font)) == 0);
+
+    /* 5c5. Real RDR2 memory:$1583200000,1487443,0:str:00005(329248).gfx simulation in Mode 0:
+     * 64-bit VA parsing, 4 MB arena_rw bounds check, zero text modification, all 16 opener vtable slots safe */
+    uint64_t parsed_va = 0;
+    uint32_t parsed_sz = 0;
+    assert(pic_parse_mem_url("memory:$1583200000,1487443,0:str:00005(329248).gfx", &parsed_va, &parsed_sz) == 1);
+    assert(parsed_va == 0x1583200000ULL); /* full 64-bit without 32-bit truncation */
+    assert(parsed_sz == 1487443U);
+
+    /* Bounds fail test: 1487443 bytes must be rejected when arena_rw_size is too small */
+    st.orig_font_captured = 0;
+    st.arena_rw_base = 0x200000000ULL;
+    st.arena_rw_size = 4ULL * 1024ULL * 1024ULL;
+    st.orig_font_buf_va = st.arena_rw_base + (3ULL * 1024ULL * 1024ULL); /* only 1 MB left (< 1,487,443) */
+    st.orig_font_buf_cap = 2U * 1024U * 1024U;
+    pic_capture_orig_font(&st, "memory:$1583200000,1487443,0:str:00005(329248).gfx");
+    assert(st.orig_font_captured == 0);
+    assert(st.last_hook_stage == ARABI_STAGE_CAPTURE_BOUNDS_FAIL);
+
+    /* Mode 0 must NEVER modify text in SetText or CText::Get */
+    uint32_t hits_before_m0 = st.hit_count;
+    uint32_t logs_before_m0 = st.log_count;
+    assert(rdr2_hook_entry_0(0x11, (uint64_t)(uintptr_t)"Story", (uint64_t)-1, 0, 0, 0) == 1);
+    assert(strcmp(g_last_str, "Story") == 0);
+    const char *m0_footer = (const char *)(uintptr_t)rdr2_hook_entry_1(0x1234, 0, 0, 0, 0, 0);
+    assert(m0_footer != NULL && strcmp(m0_footer, "Back") == 0);
+    assert(st.hit_count == hits_before_m0 && st.log_count == logs_before_m0);
+
+    /* All 16 opener_vtable slots including dtors (vt[0]/vt[1]) and vt[6..15] must be non-NULL & safe */
+    for (size_t vi = 0; vi < 16; vi++) {
+        assert(st.opener_vtable[vi] != 0);
+    }
+    st.fake_opener.ref = 0;
+    assert(((rel_fn_t)(uintptr_t)st.opener_vtable[0])(&st.fake_opener) == 0 && st.fake_opener.ref == 0x100000);
+    assert(((rel_fn_t)(uintptr_t)st.opener_vtable[1])(&st.fake_opener) == 0 && st.fake_opener.ref == 0x100000);
+    assert(((rel_fn_t)(uintptr_t)st.opener_vtable[15])(&st.fake_opener) == 0);
+
+    st.mode = ARABI_MODE_LIVE_INJECTION;
     st.capture_mode = 0;
+    st.arena_rw_base = 0;
+    st.arena_rw_size = 0;
     st.orig_opener_va = 0;
     st.font_armed = 0;
 
