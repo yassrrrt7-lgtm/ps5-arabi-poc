@@ -329,6 +329,76 @@ int main(void) {
     assert(st.orig_font_captured == 1 && st.orig_font_size == 1600000U && st.font_create_ok == 2);
     assert(st.font_hits == 4);
 
+    /* 5b. ExporterInfo (Tag 1000) universal Scaleform font detector: ignore minimap_v2 (386KB), capture font_lib_efigs */
+    {
+        Rdr2HookState st2;
+        memset(&st2, 0, sizeof(st2));
+        st2.mode = ARABI_MODE_PURE_CAPTURE;
+        st2.capture_mode = 1;
+        st2.arena_rw_base = (uint64_t)(uintptr_t)big_cap_buf;
+        st2.arena_rw_size = 2000000;
+        st2.orig_font_buf_va = (uint64_t)(uintptr_t)big_cap_buf;
+        st2.orig_font_buf_cap = 2000000;
+        st2.orig_get_text_2 = (uint64_t)(uintptr_t)mock_orig_create_movie;
+        rdr2_set_state(&st2);
+
+        auto void build_mock_gfx(uint8_t *b, uint32_t total_sz, const char *ename);
+        void build_mock_gfx(uint8_t *b, uint32_t total_sz, const char *ename) {
+            memset(b, 0, total_sz);
+            b[0] = 'G'; b[1] = 'F'; b[2] = 'X'; b[3] = 0x08;
+            b[4] = (uint8_t)(total_sz & 0xFF);
+            b[5] = (uint8_t)((total_sz >> 8) & 0xFF);
+            b[6] = (uint8_t)((total_sz >> 16) & 0xFF);
+            b[7] = (uint8_t)((total_sz >> 24) & 0xFF);
+            /* RECT: nbits=0 -> 1 byte at offset 8 (0x00), then FrameRate/FrameCount (4 bytes) -> Tag at offset 13 */
+            uint8_t nlen = (uint8_t)strlen(ename);
+            uint32_t tlen = 10U + nlen + 1U;
+            uint16_t tc = (uint16_t)((1000U << 6) | (tlen & 0x3FU));
+            b[13] = (uint8_t)(tc & 0xFF);
+            b[14] = (uint8_t)(tc >> 8);
+            b[15] = 0x6F; b[16] = 0x03; /* ver 3.111 */
+            b[17] = 0x02; /* flags */
+            b[21] = 0x0E; /* format */
+            b[23] = 0x00; /* prefix_len = 0 */
+            b[24] = nlen; /* name_len */
+            memcpy(b + 25, ename, nlen);
+        }
+
+        /* minimap_v2 (386,314 bytes) must be logged in logs[] but NOT captured */
+        build_mock_gfx(cfx_font_buf, 386314U, "minimap_v2");
+        char u1[128];
+        snprintf(u1, sizeof(u1), "memory:$%llx,386314,0:str:00001.gfx", (unsigned long long)(uintptr_t)cfx_font_buf);
+        assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)u1, 1, 0, 0, 0) == 0xCAFE);
+        assert(st2.orig_font_captured == 0);
+        assert(st2.log_count == 1);
+        assert(strcmp(st2.logs[0].orig, "minimap_v2|386314|47465808") == 0);
+
+        /* font_lib_efigs (120,000 bytes) with opaque URL must be captured and logged */
+        build_mock_gfx(cfx_font_buf, 120000U, "font_lib_efigs");
+        char u2[128];
+        snprintf(u2, sizeof(u2), "memory:$%llx,120000,0:str:00007.gfx", (unsigned long long)(uintptr_t)cfx_font_buf);
+        assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)u2, 1, 0, 0, 0) == 0xCAFE);
+        assert(st2.orig_font_captured == 1 && st2.orig_font_size == 120000U);
+        assert(st2.log_count == 2);
+        assert(strcmp(st2.logs[1].orig, "font_lib_efigs|120000|47465808") == 0);
+
+        /* minimap_v2 (386,314 bytes) arriving later must NOT overwrite font_lib_efigs */
+        build_mock_gfx(cfx_font_buf, 386314U, "minimap_v2");
+        assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)u1, 1, 0, 0, 0) == 0xCAFE);
+        assert(st2.orig_font_captured == 1 && st2.orig_font_size == 120000U);
+
+        /* Large non-font GFX (600,000 bytes) arriving later must NOT overwrite named font_lib_efigs */
+        build_mock_gfx(cfx_font_buf, 600000U, "pause_menu");
+        char u3[128];
+        snprintf(u3, sizeof(u3), "memory:$%llx,600000,0:str:00009.gfx", (unsigned long long)(uintptr_t)cfx_font_buf);
+        assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)u3, 1, 0, 0, 0) == 0xCAFE);
+        assert(st2.orig_font_captured == 1 && st2.orig_font_size == 120000U);
+        assert(st2.log_count == 3);
+        assert(strcmp(st2.logs[2].orig, "pause_menu|600000|47465808") == 0);
+
+        rdr2_set_state(&st);
+    }
+
     free(cfx_font_buf);
     free(big_cap_buf);
 

@@ -1598,26 +1598,7 @@ static int synapse_is_disabled(const char *tid, char *reason_out, size_t rsz) {
     return 0;
 }
 
-typedef struct {
-    pid_t pid;
-    char title_id[16];
-} SynapseWatchdogArg;
-
-static void *synapse_watchdog_thread(void *arg) {
-    SynapseWatchdogArg *wa = (SynapseWatchdogArg *)arg;
-    pid_t pid = wa->pid;
-    char tid[16];
-    snprintf(tid, sizeof(tid), "%s", wa->title_id);
-    free(wa);
-    for (int i = 0; i < 40; i++) {
-        usleep(250000);
-        if (!synapse_is_pid_alive(pid)) {
-            synapse_disable_title(tid, "10s Watchdog: game pid exited after SYNAPSE_ARENA_TEST");
-            break;
-        }
-    }
-    return NULL;
-}
+/* Synapse watchdog removed: Mode 0 Pure Capture runs without 10s kill-switch */
 
 typedef struct {
     uint64_t start;
@@ -2153,7 +2134,7 @@ static const char *autohook_state_name(int st) {
 static int autohook_next_cmd(char *out, size_t out_sz) {
     uint64_t now = arabi_mono_ms();
     if (now < g_ah_next_ms) return 0;
-    g_ah_next_ms = now + 250;
+    g_ah_next_ms = now + 100;
     pid_t pid = afr_find_game_pid("CUSA08519", NULL, 0);
     if (pid <= 0) { g_ah_pid = -1; g_ah_tries = 0; g_ah_hook_pending = 0; g_ah_state = 0; if (g_ah_done_pid > 0) g_ah_done_pid = -1; return 0; }
     if (pid == g_ah_done_pid) return 0;
@@ -2186,7 +2167,7 @@ static int autohook_next_cmd(char *out, size_t out_sz) {
     if (g_ah_tries >= 20) { g_ah_done_pid = pid; g_ah_state = 7; return 0; }
     g_ah_tries++;
     g_ah_state = 4;
-    g_ah_next_ms = now + 300;
+    g_ah_next_ms = now + 100;
     snprintf(out, out_sz, "{\"cmd\":\"SYNAPSE_ARENA_TEST\",\"title_id\":\"CUSA08519\"}");
     return 1;
 }
@@ -2204,7 +2185,7 @@ static void autohook_consume(int sink_rd) {
         g_ah_hook_pending = 0;
         if (strstr(buf, "\"ok\":true")) { g_ah_done_pid = g_ah_pid; g_ah_state = 6; }
         else if (++g_ah_tries >= 20) { g_ah_done_pid = g_ah_pid; g_ah_state = 7; }
-        else { g_ah_state = 4; g_ah_next_ms = arabi_mono_ms() + 300; }
+        else { g_ah_state = 4; g_ah_next_ms = arabi_mono_ms() + 100; }
     }
 }
 
@@ -2291,21 +2272,21 @@ static void *bridge_thread_fn(void *arg) {
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, sink) != 0) { sink[0] = sink[1] = -1; }
         while (g_bridge_running) {
             if (synth) { sock = real_sock; synth = 0; autohook_consume(sink[1]); }
+            if (sink[0] >= 0 && autohook_next_cmd(line, sizeof(line))) {
+                synth = 1;
+                sock = sink[0];
+                goto dispatch_cmd;
+            }
             struct pollfd pfd;
             pfd.fd = sock;
             pfd.events = POLLIN;
             pfd.revents = 0;
-            int prc = poll(&pfd, 1, 250);
+            int prc = poll(&pfd, 1, 100);
             if (prc < 0) {
                 if (errno == EINTR) continue;
                 break;
             }
             if (prc == 0) {
-                if (sink[0] >= 0 && autohook_next_cmd(line, sizeof(line))) {
-                    synth = 1;
-                    sock = sink[0];
-                    goto dispatch_cmd;
-                }
                 if (arabi_mono_ms() - last_idle_ms < 2000) continue;
                 last_idle_ms = arabi_mono_ms();
                 /* Periodic check while idle: detect game launch/exit/switch within 2s */
@@ -4043,18 +4024,6 @@ static void *bridge_thread_fn(void *arg) {
                                     const char *err = "{\"ok\":false,\"error\":\"failed writing split RX/RW bootstrapper\"}\n";
                                     send_all(sock, err, strlen(err));
                                 } else {
-                                    SynapseWatchdogArg *wa = (SynapseWatchdogArg *)malloc(sizeof(SynapseWatchdogArg));
-                                    if (wa) {
-                                        wa->pid = gpid;
-                                        snprintf(wa->title_id, sizeof(wa->title_id), "%s", found_tid);
-                                        pthread_t wth;
-                                        if (pthread_create(&wth, NULL, synapse_watchdog_thread, wa) == 0) {
-                                            pthread_detach(wth);
-                                        } else {
-                                            free(wa);
-                                        }
-                                    }
-
                                     if (mdbg_copyin(gpid, &code_va, (intptr_t)got_slot_va, 8) != 0) {
                                         if (code_needs_rx && code_rx_ok && synapse_is_pid_alive(gpid)) {
                                             if (kernel_set_vmem_protection(gpid, rodata_pg, (size_t)SYNAPSE_PAGE_SIZE, PROT_READ) != 0) {

@@ -768,6 +768,86 @@ uint64_t rdr2_hook_entry_1(uint64_t rdi, uint64_t rsi, uint64_t rdx,
     return out;
 }
 
+static int pic_extract_exporter_name(const uint8_t *buf, uint32_t sz, char *out, size_t out_cap) {
+    if (!out || out_cap == 0) return 0;
+    out[0] = '\0';
+    if (!buf || sz < 24U) return 0;
+    if (buf[0] == 'C' && buf[1] == 'F' && buf[2] == 'X') {
+        const char *cfx = "(CFX)";
+        size_t i = 0;
+        while (cfx[i] && i + 1 < out_cap) { out[i] = cfx[i]; i++; }
+        out[i] = '\0';
+        return 0;
+    }
+    if (!(buf[0] == 'G' && buf[1] == 'F' && buf[2] == 'X')) return 0;
+    uint32_t nbits = (uint32_t)((buf[8] >> 3) & 0x1FU);
+    uint32_t rect_bytes = (5U + 4U * nbits + 7U) >> 3;
+    uint32_t pos = 8U + rect_bytes + 4U;
+    for (int iter = 0; iter < 16 && pos + 2U <= sz; iter++) {
+        uint16_t tc = (uint16_t)buf[pos] | ((uint16_t)buf[pos + 1] << 8);
+        pos += 2U;
+        uint16_t tid = (uint16_t)(tc >> 6);
+        uint32_t tlen = (uint32_t)(tc & 0x3FU);
+        if (tlen == 0x3FU) {
+            if (pos + 4U > sz) break;
+            tlen = (uint32_t)buf[pos] | ((uint32_t)buf[pos + 1] << 8) |
+                   ((uint32_t)buf[pos + 2] << 16) | ((uint32_t)buf[pos + 3] << 24);
+            pos += 4U;
+        }
+        if (tlen > sz - pos) break;
+        if (tid == 1000U) {
+            if (tlen >= 11U) {
+                uint32_t prefix_len = (uint32_t)buf[pos + 8U];
+                if (10U + prefix_len <= tlen) {
+                    uint32_t name_len = (uint32_t)buf[pos + 9U + prefix_len];
+                    uint32_t avail = tlen - (10U + prefix_len);
+                    uint32_t n = (name_len < avail) ? name_len : avail;
+                    size_t k = 0;
+                    while (k < n && k + 1 < out_cap) {
+                        char ch = (char)buf[pos + 10U + prefix_len + k];
+                        if (ch == '\0') break;
+                        out[k++] = ch;
+                    }
+                    out[k] = '\0';
+                    return (k > 0) ? 1 : 0;
+                }
+            }
+            break;
+        }
+        if (tid == 0U) break;
+        pos += tlen;
+    }
+    const char *unk = "(unknown)";
+    size_t i = 0;
+    while (unk[i] && i + 1 < out_cap) { out[i] = unk[i]; i++; }
+    out[i] = '\0';
+    return 0;
+}
+
+static void pic_fmt_gfx_log(char *dst, size_t cap, const char *exp_name, uint32_t sz, const uint8_t *hdr) {
+    if (!dst || cap == 0) return;
+    static const char hex[] = "0123456789abcdef";
+    size_t pos = 0;
+    const char *nm = (exp_name && exp_name[0]) ? exp_name : "(no-name)";
+    for (size_t i = 0; nm[i] && pos + 1 < cap; i++) dst[pos++] = nm[i];
+    if (pos + 1 < cap) dst[pos++] = '|';
+    char tmp[16];
+    size_t n = 0;
+    uint32_t v = sz;
+    do {
+        tmp[n++] = (char)('0' + (v % 10U));
+        v /= 10U;
+    } while (v && n < sizeof(tmp));
+    while (n > 0 && pos + 1 < cap) dst[pos++] = tmp[--n];
+    if (pos + 1 < cap) dst[pos++] = '|';
+    for (int i = 0; i < 4 && pos + 2 < cap; i++) {
+        uint8_t b = hdr[i];
+        dst[pos++] = hex[(b >> 4) & 0xF];
+        dst[pos++] = hex[b & 0xF];
+    }
+    dst[pos] = '\0';
+}
+
 /* +0x18: 0x4934a80 — fiDeviceMemory::Open(this, const char *filename, bool readOnly)
  * Direct clean hook with zero fake_opener / zero vtable spoofing.
  * Returns orig_get_text_2 VA so the naked asm wrapper can restore all GPRs + XMM0..7 and tail-jump. */
@@ -800,11 +880,34 @@ uint64_t rdr2_mem_open_inspect(uint64_t rdi, uint64_t rsi, uint64_t rdx) {
                 }
                 st->last_gfx_url[k] = '\0';
 
+                char exp_name[32];
+                (void)pic_extract_exporter_name(hdr, sz, exp_name, sizeof(exp_name));
+
+                char log_line[RDR2_LOG_STR_MAX];
+                pic_fmt_gfx_log(log_line, sizeof(log_line), exp_name, sz, hdr);
+                rdr2_log_record(st, pic_joaat(log_line), log_line);
+
+                int is_named_font = (pic_strstr_ci(exp_name, "font") ||
+                                     pic_strstr_ci(exp_name, "efigs") ||
+                                     pic_strstr_ci(purl, "font") ||
+                                     pic_strstr_ci(purl, "efigs"));
+                int prev_captured = (__atomic_load_n(&st->orig_font_captured, __ATOMIC_ACQUIRE) != 0);
+                int prev_named = (st->_pad_font != 0);
+                int should_capture = 0;
+                if ((st->mode == ARABI_MODE_PURE_CAPTURE || st->capture_mode) && is_gfx_magic) {
+                    if (!prev_captured) {
+                        should_capture = (is_named_font || sz > 500000U);
+                    } else if (is_named_font) {
+                        should_capture = (!prev_named || sz > st->orig_font_size);
+                    } else {
+                        should_capture = (!prev_named && sz > 500000U && sz > st->orig_font_size);
+                    }
+                }
+
                 int captured_now = 0;
-                if ((st->mode == ARABI_MODE_PURE_CAPTURE || st->capture_mode) &&
-                    is_gfx_magic && sz >= 100000U && sz <= 2500000U &&
-                    sz > st->orig_font_size) {
-                    if (pic_copy_font_buf(st, addr, sz, 100000U)) {
+                if (should_capture) {
+                    if (pic_copy_font_buf(st, addr, sz, 16U)) {
+                        st->_pad_font = is_named_font ? 1U : 0U;
                         __atomic_fetch_add(&st->font_create_ok, 1, __ATOMIC_RELAXED);
                         pic_step(st, RDR2_STEP_ORIG_OK);
                         captured_now = 1;
