@@ -2108,6 +2108,176 @@ static size_t synapse_build_bootstrapper(uint8_t *out, uint64_t state_va, uint32
     return p;
 }
 
+static int gfx_buf_has_word_ci(const uint8_t *buf, size_t len, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0 || len < nlen) return 0;
+    for (size_t i = 0; i + nlen <= len; i++) {
+        size_t j = 0;
+        for (; j < nlen; j++) {
+            uint8_t c = buf[i + j];
+            if (c >= 'A' && c <= 'Z') c += 32;
+            if (c != (uint8_t)needle[j]) break;
+        }
+        if (j == nlen) return 1;
+    }
+    return 0;
+}
+
+/* Universal RAM Scaleform font scanner: scans readable non-exec regions of pid for GFX/CFX 0x08/0x09 */
+static int ram_scan_scaleform_font(pid_t pid, uint64_t skip_rx, uint64_t skip_rw,
+                                   uint64_t *out_va, uint32_t *out_size, int *out_gfx_count) {
+    if (out_va) *out_va = 0;
+    if (out_size) *out_size = 0;
+    if (out_gfx_count) *out_gfx_count = 0;
+    if (pid <= 0) return -1;
+
+    int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
+    size_t vmsz = 0;
+    if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) != 0 || vmsz == 0) return -1;
+    void *vmbuf = malloc(vmsz);
+    if (!vmbuf) return -1;
+    if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) != 0) {
+        free(vmbuf);
+        return -1;
+    }
+
+    const size_t SCAN_CHUNK = 512U * 1024U;
+    const uint64_t MAX_SCAN_BYTES = 4096ULL * 1024ULL * 1024ULL;
+    const uint64_t MAX_SEG_BYTES = 4096ULL * 1024ULL * 1024ULL;
+    uint8_t *scan_buf = (uint8_t *)malloc(SCAN_CHUNK);
+    if (!scan_buf) {
+        free(vmbuf);
+        return -1;
+    }
+
+    uint64_t best_va = 0;
+    uint32_t best_size = 0;
+    int gfx_count = 0;
+    uint64_t bytes_scanned = 0;
+
+    for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz && bytes_scanned < MAX_SCAN_BYTES;) {
+        struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+        if (kve->kve_structsize <= 0) break;
+        vp += kve->kve_structsize;
+
+        int prot = kve->kve_protection;
+        if (!(prot & KVME_PROT_READ)) continue;
+        if (prot & KVME_PROT_EXEC) continue;
+        if (kve->kve_end <= kve->kve_start) continue;
+        uint64_t seg_sz = kve->kve_end - kve->kve_start;
+        if (seg_sz < 20000ULL || seg_sz > MAX_SEG_BYTES) continue;
+        if ((skip_rx && kve->kve_start == skip_rx) || (skip_rw && kve->kve_start == skip_rw)) continue;
+
+        for (uint64_t off = 0; off < seg_sz && bytes_scanned < MAX_SCAN_BYTES;) {
+            size_t to_rd = SCAN_CHUNK;
+            if (off + to_rd > seg_sz) to_rd = (size_t)(seg_sz - off);
+            if (mdbg_copyout(pid, (intptr_t)(kve->kve_start + off), scan_buf, to_rd) != 0) break;
+            bytes_scanned += to_rd;
+
+            for (size_t b = 0; b + 8 <= to_rd; b += 4) {
+                uint32_t magic = 0;
+                memcpy(&magic, scan_buf + b, 4);
+                if (magic != 0x08584647U && magic != 0x08584643U &&
+                    magic != 0x09584647U && magic != 0x09584643U) {
+                    continue;
+                }
+                uint32_t flen = 0;
+                memcpy(&flen, scan_buf + b + 4, 4);
+                if (flen < 20000U || flen > 3000000U) continue;
+
+                uint64_t cand_va = kve->kve_start + off + b;
+                if (skip_rw && cand_va >= skip_rw && cand_va < skip_rw + sizeof(Rdr2HookState)) continue;
+                gfx_count++;
+
+                /* Tag parsing requires uncompressed GFX header */
+                if (magic != 0x08584647U && magic != 0x09584647U) continue;
+
+                uint8_t hdr512[512];
+                if (mdbg_copyout(pid, (intptr_t)cand_va, hdr512, sizeof(hdr512)) != 0) continue;
+                uint8_t nb = hdr512[8] >> 3;
+                size_t rect_bytes = (5U + 4U * (size_t)nb + 7U) / 8U;
+                size_t tag_off = 8U + rect_bytes + 4U;
+                if (tag_off >= 64U) continue;
+
+                int matched = 0;
+                size_t p = tag_off;
+                while (p + 2 <= sizeof(hdr512)) {
+                    uint16_t cl = (uint16_t)hdr512[p] | ((uint16_t)hdr512[p + 1] << 8);
+                    uint16_t tc = cl >> 6;
+                    uint32_t tl = cl & 0x3FU;
+                    p += 2;
+                    if (tl == 0x3FU) {
+                        if (p + 4 > sizeof(hdr512)) break;
+                        memcpy(&tl, hdr512 + p, 4);
+                        p += 4;
+                    }
+                    if (tc == 0) break;
+                    if (tc == 1000) {
+                        size_t avail = sizeof(hdr512) - p;
+                        if (tl < avail) avail = tl;
+                        if (gfx_buf_has_word_ci(hdr512 + p, avail, "font") ||
+                            gfx_buf_has_word_ci(hdr512 + p, avail, "efigs")) {
+                            matched = 1;
+                        }
+                        break;
+                    }
+                    if (tl > sizeof(hdr512) - p) break;
+                    p += tl;
+                }
+
+                if (!matched && flen > 50000U) {
+                    uint8_t *fbuf = (uint8_t *)malloc(flen);
+                    if (fbuf) {
+                        if (mdbg_copyout(pid, (intptr_t)cand_va, fbuf, flen) == 0) {
+                            size_t fp = tag_off;
+                            while (fp + 2 <= flen) {
+                                uint16_t cl = (uint16_t)fbuf[fp] | ((uint16_t)fbuf[fp + 1] << 8);
+                                uint16_t tc = cl >> 6;
+                                uint32_t tl = cl & 0x3FU;
+                                fp += 2;
+                                if (tl == 0x3FU) {
+                                    if (fp + 4 > flen) break;
+                                    memcpy(&tl, fbuf + fp, 4);
+                                    fp += 4;
+                                }
+                                if (tl > flen - fp) break;
+                                if (tc == 0) break;
+                                if (tc == 1000) {
+                                    if (gfx_buf_has_word_ci(fbuf + fp, tl, "font") ||
+                                        gfx_buf_has_word_ci(fbuf + fp, tl, "efigs")) {
+                                        matched = 1;
+                                        break;
+                                    }
+                                } else if ((tc == 1005 || tc == 75) && tl > 50000U) {
+                                    matched = 1;
+                                    break;
+                                }
+                                fp += tl;
+                            }
+                        }
+                        free(fbuf);
+                    }
+                }
+
+                if (matched && flen > best_size) {
+                    best_size = flen;
+                    best_va = cand_va;
+                }
+            }
+
+            if (to_rd < SCAN_CHUNK) break;
+            off += SCAN_CHUNK - 16U;
+        }
+    }
+
+    free(scan_buf);
+    free(vmbuf);
+    if (out_va) *out_va = best_va;
+    if (out_size) *out_size = best_size;
+    if (out_gfx_count) *out_gfx_count = gfx_count;
+    return (best_va != 0 && best_size > 0) ? 0 : -1;
+}
+
 /* ---- Auto-Hook (RDR2 / CUSA08519): non-blocking tick driven by bridge poll loop, no extra threads ---- */
 static pid_t g_ah_pid = -1;        /* pid currently being processed */
 static pid_t g_ah_done_pid = -1;   /* pid already hooked (or given up) */
@@ -2150,7 +2320,14 @@ static int autohook_next_cmd(char *out, size_t out_sz) {
     uint64_t slide = (mapbase >= 0x400000ULL) ? (mapbase - 0x400000ULL) : 0;
     uint8_t pro[6] = {0};
     static const uint8_t want[6] = {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57};
-    if (mdbg_copyout(pid, (intptr_t)(0x4934a80ULL + slide), pro, 6) != 0 || memcmp(pro, want, 6) != 0) { g_ah_state = 3; return 0; }
+    if (mdbg_copyout(pid, (intptr_t)(0x4934a80ULL + slide), pro, 6) != 0) { g_ah_state = 3; return 0; }
+    if (pro[0] == 0xE9 || pro[0] == 0xFF) {
+        if (g_synapse_last_arena.pid != pid) synapse_load_arena_state();
+        g_ah_done_pid = pid;
+        g_ah_state = 6;
+        return 0;
+    }
+    if (memcmp(pro, want, 6) != 0) { g_ah_state = 3; return 0; }
     if (g_synapse_last_arena.pid != pid) synapse_load_arena_state();
     int rxp = 0, rwp = 0;
     int ready = (g_synapse_last_arena.pid == pid && g_synapse_last_arena.arena_base != 0 &&
@@ -4603,22 +4780,50 @@ static void *bridge_thread_fn(void *arg) {
                     send_all(sock, err, strlen(err));
                 } else {
                     if (g_synapse_last_arena.pid != gpid) synapse_load_arena_state();
+                    uint64_t arena_base = (g_synapse_last_arena.pid == gpid) ? g_synapse_last_arena.arena_base : 0;
                     uint64_t arena_rw = (g_synapse_last_arena.pid == gpid) ? g_synapse_last_arena.arena_rw : 0;
                     Rdr2HookState *st_rd = (Rdr2HookState *)malloc(sizeof(Rdr2HookState));
-                    if (!arena_rw || !st_rd || mdbg_copyout(gpid, (intptr_t)arena_rw, st_rd, sizeof(Rdr2HookState)) != 0) {
-                        free(st_rd);
-                        const char *err = "{\"ok\":false,\"error\":\"read Rdr2HookState failed\"}\n";
-                        send_all(sock, err, strlen(err));
-                    } else if (!st_rd->orig_font_captured || st_rd->orig_font_size == 0 ||
-                               st_rd->orig_font_size > st_rd->orig_font_buf_cap || !st_rd->orig_font_buf_va) {
-                        free(st_rd);
-                        const char *err = "{\"ok\":false,\"error\":\"orig_font not captured yet\"}\n";
+                    int has_captured = 0;
+                    uint32_t total = 0;
+                    uint64_t buf_va = 0;
+                    uint64_t orig_va = 0;
+                    if (arena_rw && st_rd && mdbg_copyout(gpid, (intptr_t)arena_rw, st_rd, sizeof(Rdr2HookState)) == 0 &&
+                        st_rd->orig_font_captured && st_rd->orig_font_size > 0 &&
+                        st_rd->orig_font_size <= st_rd->orig_font_buf_cap && st_rd->orig_font_buf_va) {
+                        has_captured = 1;
+                        total = st_rd->orig_font_size;
+                        buf_va = st_rd->orig_font_buf_va;
+                        orig_va = st_rd->orig_font_addr;
+                    }
+                    free(st_rd);
+
+                    static pid_t s_ram_font_pid = -1;
+                    static uint64_t s_ram_font_va = 0;
+                    static uint32_t s_ram_font_size = 0;
+                    int gfx_found = 0;
+                    if (!has_captured) {
+                        if (off_ll == 0 || s_ram_font_pid != gpid || s_ram_font_va == 0 || s_ram_font_size == 0) {
+                            uint64_t found_va = 0;
+                            uint32_t found_sz = 0;
+                            ram_scan_scaleform_font(gpid, arena_base, arena_rw, &found_va, &found_sz, &gfx_found);
+                            s_ram_font_pid = gpid;
+                            s_ram_font_va = found_va;
+                            s_ram_font_size = found_sz;
+                        }
+                        if (s_ram_font_va != 0 && s_ram_font_size > 0) {
+                            has_captured = 1;
+                            total = s_ram_font_size;
+                            buf_va = s_ram_font_va;
+                            orig_va = s_ram_font_va;
+                        }
+                    }
+
+                    if (!has_captured) {
+                        char err[160];
+                        snprintf(err, sizeof(err),
+                                 "{\"ok\":false,\"error\":\"orig_font not in RAM (gfx_found=%d)\"}\n", gfx_found);
                         send_all(sock, err, strlen(err));
                     } else {
-                        uint32_t total = st_rd->orig_font_size;
-                        uint64_t buf_va = st_rd->orig_font_buf_va;
-                        uint64_t orig_va = st_rd->orig_font_addr;
-                        free(st_rd);
                         uint32_t off = (off_ll > 0 && (uint64_t)off_ll < total) ? (uint32_t)off_ll : 0;
                         uint32_t want = (len_ll > 0) ? (uint32_t)len_ll : (total - off);
                         if (want > total - off) want = total - off;
