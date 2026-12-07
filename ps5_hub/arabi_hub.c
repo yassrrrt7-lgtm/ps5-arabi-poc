@@ -2169,7 +2169,7 @@ static int autohook_next_cmd(char *out, size_t out_sz) {
     uint64_t slide = (mapbase >= 0x400000ULL) ? (mapbase - 0x400000ULL) : 0;
     uint8_t pro[6] = {0};
     static const uint8_t want[6] = {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57};
-    if (mdbg_copyout(pid, (intptr_t)(0x54d7bb0ULL + slide), pro, 6) != 0 || memcmp(pro, want, 6) != 0) { g_ah_state = 3; return 0; }
+    if (mdbg_copyout(pid, (intptr_t)(0x4934a80ULL + slide), pro, 6) != 0 || memcmp(pro, want, 6) != 0) { g_ah_state = 3; return 0; }
     if (g_synapse_last_arena.pid != pid) synapse_load_arena_state();
     int rxp = 0, rwp = 0;
     int ready = (g_synapse_last_arena.pid == pid && g_synapse_last_arena.arena_base != 0 &&
@@ -4311,7 +4311,7 @@ static void *bridge_thread_fn(void *arg) {
                         } else {
                             uint64_t slide = (mapbase >= 0x400000ULL) ? (mapbase - 0x400000ULL) : 0;
                             static const int RDR2_FN_CNT = 3;
-                            static const uint64_t RDR2_FN_OFFS[3] = {0x561cf90ULL, 0x21b6b70ULL, 0x54d7bb0ULL};
+                            static const uint64_t RDR2_FN_OFFS[3] = {0x561cf90ULL, 0x21b6b70ULL, 0x4934a80ULL};
                             static const uint64_t RDR2_ENTRY_OFFS[3] = {0x00ULL, 0x10ULL, 0x18ULL};
                             uint64_t fn_vas[3] = {
                                 RDR2_FN_OFFS[0] + slide, RDR2_FN_OFFS[1] + slide, RDR2_FN_OFFS[2] + slide
@@ -4333,7 +4333,7 @@ static void *bridge_thread_fn(void *arg) {
                             static const uint8_t exp_prols[3][6] = {
                                 {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57}, /* 0x561cf90 GFxStyledText::SetText */
                                 {0x55, 0x48, 0x89, 0xE5, 0x53, 0x50}, /* 0x21b6b70 CText::Get */
-                                {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57}  /* 0x54d7bb0 CreateMovie_LoadState */
+                                {0x55, 0x48, 0x89, 0xE5, 0x41, 0x57}  /* 0x4934a80 fiDeviceMemory::Open */
                             };
                             uint8_t prols[3][6];
                             int prol_ok = 1;

@@ -193,10 +193,10 @@ int main(void) {
     st.orig_opener_va = 0;
     st.font_armed = 0;
 
-    /* 5c4. Pass-through capture mode (Mode 0): copy original memory:$ bytes & forward original URL untouched */
-    uint8_t fake_orig_font[64];
+    /* 5c4. Pass-through capture mode (Mode 0): copy original memory:$ bytes (1000..2500000) & forward original URL untouched */
+    uint8_t fake_orig_font[2048];
     for (size_t i = 0; i < sizeof(fake_orig_font); i++) fake_orig_font[i] = (uint8_t)(0xA0 + (i & 0x1F));
-    uint8_t cap_buf[128];
+    uint8_t cap_buf[4096];
     memset(cap_buf, 0, sizeof(cap_buf));
     st.orig_opener_va = (uint64_t)(uintptr_t)&mock_orig_opener;
     st.mode = ARABI_MODE_PURE_CAPTURE;
@@ -207,7 +207,7 @@ int main(void) {
     st.orig_font_buf_va = (uint64_t)(uintptr_t)cap_buf;
     st.orig_font_buf_cap = sizeof(cap_buf);
     char orig_mem_url[128];
-    snprintf(orig_mem_url, sizeof(orig_mem_url), "memory:$%llx,%zu,0:str:00005(329248).gfx",
+    snprintf(orig_mem_url, sizeof(orig_mem_url), "memory:$%llx,%zu,0:font_lib_efigs.gfx",
              (unsigned long long)(uintptr_t)fake_orig_font, sizeof(fake_orig_font));
     st.font_armed = 1; st.font_serve_pending = 1;
     g_mock_orig_last_rdi = NULL;
@@ -227,13 +227,13 @@ int main(void) {
     assert(parsed_va == 0x1583200000ULL); /* full 64-bit without 32-bit truncation */
     assert(parsed_sz == 1487443U);
 
-    /* Bounds fail test: 1487443 bytes must be rejected when arena_rw_size is too small */
+    /* Bounds fail test: 1487443 bytes for font_lib_efigs must be rejected when arena_rw_size is too small */
     st.orig_font_captured = 0;
     st.arena_rw_base = 0x200000000ULL;
     st.arena_rw_size = 4ULL * 1024ULL * 1024ULL;
     st.orig_font_buf_va = st.arena_rw_base + (3ULL * 1024ULL * 1024ULL); /* only 1 MB left (< 1,487,443) */
     st.orig_font_buf_cap = 2U * 1024U * 1024U;
-    pic_capture_orig_font(&st, "memory:$1583200000,1487443,0:str:00005(329248).gfx");
+    pic_capture_orig_font(&st, "memory:$1583200000,1487443,0:font_lib_efigs.gfx");
     assert(st.orig_font_captured == 0);
     assert(st.last_hook_stage == ARABI_STAGE_CAPTURE_BOUNDS_FAIL);
 
@@ -262,39 +262,42 @@ int main(void) {
     st.orig_opener_va = 0;
     st.font_armed = 0;
 
-    /* 5d. Test rdr2_hook_entry_2 font_create_ok / font_create_fail and >=2 freeze guard */
-    struct { uint64_t pad0; uint64_t pad1; uint64_t opener; } mock_bag = {0, 0, 0x12345678ULL};
-    struct { uint64_t pad0; uint64_t pad1; uint64_t state_bag; } mock_loader = {0, 0, (uint64_t)(uintptr_t)&mock_bag};
-    struct { uint8_t hdr[0x0C]; char url[32]; } mock_node;
-    memset(&mock_node, 0, sizeof(mock_node));
-    memcpy(mock_node.url, "font_lib_efigs.swf", 19);
-    struct { uint64_t pad0; uint64_t gf_str; } mock_url = {0, (uint64_t)(uintptr_t)&mock_node};
+    /* 5d. Test direct fiDeviceMemory::Open hook (rdr2_hook_entry_2) with zero fake_opener & gradual validation */
+    st.mode = ARABI_MODE_PURE_CAPTURE;
+    st.capture_mode = 1;
+    st.orig_font_captured = 0;
+    st.orig_font_size = 0;
+    st.orig_font_addr = 0;
+    st.font_hits = 0;
+    st.font_create_ok = 0;
+    st.arena_rw_base = (uint64_t)(uintptr_t)cap_buf;
+    st.arena_rw_size = sizeof(cap_buf);
+    st.orig_font_buf_va = (uint64_t)(uintptr_t)cap_buf;
+    st.orig_font_buf_cap = sizeof(cap_buf);
     st.orig_get_text_2 = (uint64_t)(uintptr_t)mock_orig_create_movie;
 
+    /* Non-font memory:$ URL must pass through untouched without capturing */
+    struct { uint64_t pad0; uint64_t pad1; uint64_t state_bag; } mock_loader = {0, 0, 0};
     g_mock_create_ret = 0xCAFE;
-    assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)&mock_url, 0, 0, 0, 0) == 0xCAFE);
-    assert(g_mock_create_last_opener == &st.fake_opener);
-    assert(mock_bag.opener == 0x12345678ULL);
-    assert(st.font_create_ok == 1 && st.font_create_fail == 0);
+    assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)"memory:$1583200000,1487443,0:other.gfx", 1, 0, 0, 0) == 0xCAFE);
+    assert(st.orig_font_captured == 0 && st.font_hits == 0);
 
-    g_mock_create_ret = 0;
-    assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)&mock_url, 0, 0, 0, 0) == 0);
-    assert(st.font_create_fail == 1);
-    assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)&mock_url, 0, 0, 0, 0) == 0);
-    assert(st.font_create_fail == 2);
-    assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)&mock_url, 0, 0, 0, 0) == 0);
-    assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)&mock_url, 0, 0, 0, 0) == 0);
-    assert(st.font_create_fail == 4);
-    assert(st.font_armed == 0 && st.font_serve_pending == 0);
-    assert((st.font_step_mask & (RDR2_STEP_HOOK_ENTER | RDR2_STEP_SWAPPED | RDR2_STEP_ORIG_OK | RDR2_STEP_ORIG_NULL)) ==
-           (RDR2_STEP_HOOK_ENTER | RDR2_STEP_SWAPPED | RDR2_STEP_ORIG_OK | RDR2_STEP_ORIG_NULL));
+    /* Size < 1000 or > 2,500,000 must be rejected cleanly */
+    char bad_sz_url[128];
+    snprintf(bad_sz_url, sizeof(bad_sz_url), "memory:$%llx,512,0:font_lib_efigs.gfx", (unsigned long long)(uintptr_t)fake_orig_font);
+    assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)bad_sz_url, 1, 0, 0, 0) == 0xCAFE);
+    assert(st.orig_font_captured == 0 && st.last_hook_stage == ARABI_STAGE_ENTRY2_EXIT);
 
-    /* Guard active (font_create_fail >= 4): must bypass fake_opener and pass original opener directly */
-    uint32_t prev_font_hits = st.font_hits;
-    g_mock_create_ret = 0xBEEF;
-    assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)&mock_url, 0, 0, 0, 0) == 0xBEEF);
-    assert(g_mock_create_last_opener == (void *)0x12345678ULL);
-    assert(st.font_hits == prev_font_hits);
+    /* Valid font_lib_efigs memory:$ URL in Mode 0 must capture cleanly and call orig_get_text_2 */
+    memset(cap_buf, 0, sizeof(cap_buf));
+    assert(rdr2_hook_entry_2((uint64_t)(uintptr_t)&mock_loader, (uint64_t)(uintptr_t)orig_mem_url, 1, 0, 0, 0) == 0xCAFE);
+    assert(st.orig_font_captured == 1 && st.orig_font_size == sizeof(fake_orig_font));
+    assert(st.orig_font_addr == (uint64_t)(uintptr_t)fake_orig_font);
+    assert(memcmp(cap_buf, fake_orig_font, sizeof(fake_orig_font)) == 0);
+    assert(st.font_hits == 2 && st.font_create_ok == 1);
+
+    st.mode = ARABI_MODE_LIVE_INJECTION;
+    st.capture_mode = 0;
 
     /* NULL / len==0 safety */
     assert(rdr2_hook_entry_0(0, 0, 0, 0, 0, 0) == 1);
