@@ -1052,14 +1052,21 @@ static void pic_fmt_ar_ok_log(char *dst, size_t cap, uint64_t new_mdef, uint32_t
     dst[pos] = '\0';
 }
 
-static void rdr2_try_inject_fontlib(Rdr2HookState *st, uint64_t loader_impl) {
+static uint64_t pic_bag_get_fontlib(uint64_t bag_va) {
+    if (!pic_va_ok(bag_va)) return 0;
+    const uint64_t *vt = *(const uint64_t * const *)(uintptr_t)bag_va;
+    if (!pic_va_ok((uint64_t)(uintptr_t)vt) || !pic_va_ok(vt[4])) return 0;
+    typedef uint64_t (*get_state_fn_t)(uint64_t, uint32_t);
+    return ((get_state_fn_t)(uintptr_t)vt[4])(bag_va, 0x13U);
+}
+
+static void rdr2_try_inject_fontlib(Rdr2HookState *st, uint64_t loader_impl, uint64_t caller_loc_va) {
     if (!st || st->mode == ARABI_MODE_PASSTHROUGH) return;
     if (!st->font_gfx_va || st->font_gfx_size < 16U) return;
     if (!st->fn_add_fonts_from || !st->orig_create_movie) return;
-    if (!loader_impl && !st->p_mgr_global_va) return;
+    if (!pic_va_ok(loader_impl)) return;
     if (__atomic_load_n(&st->injected_done, __ATOMIC_ACQUIRE) != 0) return;
 
-    typedef uint64_t (*get_state_fn_t)(uint64_t, uint32_t);
     uint64_t p_font_lib = 0;
 
     if (pic_va_ok(st->p_mgr_global_va)) {
@@ -1068,23 +1075,22 @@ static void rdr2_try_inject_fontlib(Rdr2HookState *st, uint64_t loader_impl) {
             uint64_t p_ctx = *(const uint64_t *)(uintptr_t)(p_mgr + 8ULL);
             if (pic_va_ok(p_ctx)) {
                 uint64_t p_bag = *(const uint64_t *)(uintptr_t)(p_ctx + 0x10ULL);
-                if (pic_va_ok(p_bag)) {
-                    const uint64_t *vt = *(const uint64_t * const *)(uintptr_t)p_bag;
-                    if (pic_va_ok((uint64_t)(uintptr_t)vt) && pic_va_ok(vt[4])) {
-                        p_font_lib = ((get_state_fn_t)(uintptr_t)vt[4])(p_bag, 0x13U);
+                p_font_lib = pic_bag_get_fontlib(p_bag);
+                if (!pic_va_ok(p_font_lib)) {
+                    uint64_t p_loader = *(const uint64_t *)(uintptr_t)(p_ctx + 0x18ULL);
+                    if (pic_va_ok(p_loader)) {
+                        p_font_lib = pic_bag_get_fontlib(p_loader + 0x10ULL);
                     }
                 }
             }
         }
     }
 
-    if (!pic_va_ok(p_font_lib) && pic_va_ok(loader_impl)) {
-        uint64_t l_bag = *(const uint64_t *)(uintptr_t)(loader_impl + 0x10ULL);
-        if (pic_va_ok(l_bag)) {
-            const uint64_t *vt = *(const uint64_t * const *)(uintptr_t)l_bag;
-            if (pic_va_ok((uint64_t)(uintptr_t)vt) && pic_va_ok(vt[4])) {
-                p_font_lib = ((get_state_fn_t)(uintptr_t)vt[4])(l_bag, 0x13U);
-            }
+    /* Fallback using GFxLoaderImpl->pStateBagImpl (+0x68 -> +0x10), NEVER *(loader_impl + 0x10) GFxLoadStates! */
+    if (!pic_va_ok(p_font_lib)) {
+        uint64_t p_bag_impl = *(const uint64_t *)(uintptr_t)(loader_impl + 0x68ULL);
+        if (pic_va_ok(p_bag_impl)) {
+            p_font_lib = pic_bag_get_fontlib(p_bag_impl + 0x10ULL);
         }
     }
 
@@ -1110,15 +1116,19 @@ static void rdr2_try_inject_fontlib(Rdr2HookState *st, uint64_t loader_impl) {
 
     pic_fmt_ar_mem_url(st->ar_url_desc.data, sizeof(st->ar_url_desc.data),
                        st->font_gfx_va, st->font_gfx_size);
-    st->ar_url_desc.size = (uint64_t)pic_strlen(st->ar_url_desc.data);
+    st->ar_url_desc.size = ((uint64_t)pic_strlen(st->ar_url_desc.data)) | 0x8000000000000000ULL;
     st->ar_url_desc.ref = 0x10000000;
 
     st->empty_str_desc.data[0] = '\0';
-    st->empty_str_desc.size = 0ULL;
+    st->empty_str_desc.size = 0x8000000000000000ULL;
     st->empty_str_desc.ref = 0x10000000;
 
     Rdr2LocationInfo loc;
-    loc.use_flag = 0ULL;
+    if (pic_va_ok(caller_loc_va)) {
+        loc = *(const Rdr2LocationInfo *)(uintptr_t)caller_loc_va;
+    } else {
+        loc.use_flag = 3ULL;
+    }
     loc.file_name_pdata = (uint64_t)(uintptr_t)&st->ar_url_desc;
     loc.parent_path_pdata = (uint64_t)(uintptr_t)&st->empty_str_desc;
 
@@ -1126,7 +1136,9 @@ static void rdr2_try_inject_fontlib(Rdr2HookState *st, uint64_t loader_impl) {
     uint64_t new_mdef = ((create_movie_fn_t)(uintptr_t)st->orig_create_movie)(
         loader_impl, &loc, 0x80041ULL, 0ULL);
 
-    if (!pic_va_ok(new_mdef)) {
+    uint64_t bind_states = pic_va_ok(new_mdef) ? *(const uint64_t *)(uintptr_t)(new_mdef + 0x38ULL) : 0ULL;
+    uint64_t data_def = pic_va_ok(bind_states) ? *(const uint64_t *)(uintptr_t)(bind_states + 0x18ULL) : 0ULL;
+    if (!pic_va_ok(new_mdef) || !pic_va_ok(data_def)) {
         rdr2_log_record(st, pic_joaat("AR_LOAD_FAIL"), "AR_LOAD_FAIL");
         __atomic_store_n(&st->in_inject, 0U, __ATOMIC_RELEASE);
         return;
@@ -1164,7 +1176,7 @@ uint64_t rdr2_createmovie_inspect(uint64_t rdi, uint64_t rsi, uint64_t rdx) {
         return st->orig_create_movie;
     }
 
-    rdr2_try_inject_fontlib(st, rdi);
+    rdr2_try_inject_fontlib(st, rdi, rsi);
 
     if (rsi >= 0x10000ULL && rsi < 0x800000000000ULL) {
         uint64_t raw_p = *(const uint64_t *)(uintptr_t)(rsi + 8ULL);

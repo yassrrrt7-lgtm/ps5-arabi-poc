@@ -102,6 +102,24 @@ typedef struct {
     MockFontLibImpl *impl;
 } MockFontLib;
 
+typedef struct {
+    uint64_t pad0;
+    uint64_t pad1;
+    uint64_t pad2;
+    uint64_t data_def; /* +0x18 */
+} MockBindStates;
+
+typedef struct {
+    uint64_t pad[7];   /* +0x00..+0x30 */
+    MockBindStates *bind_states; /* +0x38 */
+} MockMovieDef;
+
+static uint64_t g_mock_fontlib_ptr_trapped(uint64_t a, uint32_t b) {
+    (void)a; (void)b;
+    assert(0 && "FATAL: called vt[4] on *(loader_impl + 0x10) GFxLoadStates!");
+    return 0;
+}
+
 static MockFontLib *g_mock_fontlib_ptr = NULL;
 static uint64_t mock_bag_get_state_addref(uint64_t bag, uint32_t state_type) {
     (void)bag;
@@ -113,9 +131,11 @@ static uint64_t g_mock_last_add_impl = 0;
 static void mock_add_fonts_from(uint64_t impl_va, uint64_t new_mdef) {
     g_mock_addfonts_calls++;
     g_mock_last_add_impl = impl_va;
+    const MockMovieDef *md = (const MockMovieDef *)(uintptr_t)new_mdef;
+    assert(md && md->bind_states && md->bind_states->data_def);
     MockFontLibImpl *impl = (MockFontLibImpl *)(uintptr_t)impl_va;
     if (impl->count < impl->capacity) {
-        impl->data[impl->count++] = new_mdef;
+        impl->data[impl->count++] = md->bind_states->data_def;
     }
 }
 
@@ -136,12 +156,14 @@ static uint64_t mock_inject_create_movie(uint64_t rdi, uint64_t rsi, uint64_t rd
     if (fn_desc && strstr(fn_desc->data, "font_lib_efigs_ar.gfx") != NULL) {
         g_mock_inject_inner_calls++;
         snprintf(g_mock_inject_seen_url, sizeof(g_mock_inject_seen_url), "%s", fn_desc->data);
-        assert(loc->use_flag == 0ULL);
+        assert(loc->use_flag == 3ULL);
         assert(rdx == 0x80041ULL);
         assert(rcx == 0ULL);
+        assert((fn_desc->size & 0x8000000000000000ULL) != 0);
+        assert((fn_desc->size & 0x7fffffffffffffffULL) == strlen(fn_desc->data));
         assert(fn_desc->ref == 0x10000000);
         const Rdr2GStringDesc *par_desc = (const Rdr2GStringDesc *)(uintptr_t)(loc->parent_path_pdata & ~3ULL);
-        assert(par_desc->size == 0ULL && par_desc->ref == 0x10000000);
+        assert(par_desc->size == 0x8000000000000000ULL && par_desc->ref == 0x10000000);
         Rdr2HookState *cur_st = rdr2_get_state();
         assert(cur_st && cur_st->in_inject == 1U);
         /* Simulate fiDeviceMemory::Open firing on the internal font_lib_efigs_ar.gfx load */
@@ -574,14 +596,27 @@ int main(void) {
         uint64_t bag_vt[8] = {0};
         bag_vt[4] = (uint64_t)(uintptr_t)mock_bag_get_state_addref;
         uint64_t *mock_bag_ptr = bag_vt;
-        struct { uint64_t pad0; uint64_t pad1; void *bag; } mock_ctx = {0, 0, &mock_bag_ptr};
+
+        /* Trapped GFxLoadStates at *(loader_impl + 0x10) must NEVER have vt[4] called */
+        uint64_t trap_vt[8] = {0};
+        trap_vt[4] = (uint64_t)(uintptr_t)g_mock_fontlib_ptr_trapped;
+        uint64_t *mock_load_states_ptr = trap_vt;
+
+        /* Real GFxLoader (+0x10 embedded GFxStateBag) & GFxStateBagImpl (+0x10 embedded GFxStateBag) */
+        struct { uint64_t pad0; uint64_t pad1; void *bag_vt_ptr; } mock_gfx_loader = {0, 0, bag_vt};
+        struct { uint64_t pad0; uint64_t pad1; void *bag_vt_ptr; } mock_state_bag_impl = {0, 0, bag_vt};
+        struct { uint64_t pad0; uint64_t pad1; void *bag; void *loader; } mock_ctx = {
+            0, 0, &mock_bag_ptr, &mock_gfx_loader
+        };
         struct { uint64_t pad0; void *ctx; } mock_mgr = {0, &mock_ctx};
         uint64_t p_mgr_global = (uint64_t)(uintptr_t)&mock_mgr;
 
         uint64_t font_arr[4] = {0x11110000ULL, 0, 0, 0};
         MockFontLibImpl impl = {font_arr, 1, 4};
         MockFontLib flib = {0, 0, &impl};
-        g_mock_fontlib_ptr = &flib;
+
+        MockBindStates mock_bs = {0, 0, 0, 0x33330000ULL};
+        MockMovieDef mock_mdef = {{0}, &mock_bs};
 
         uint8_t dummy_ar_gfx[64];
         memset(dummy_ar_gfx, 0, sizeof(dummy_ar_gfx));
@@ -600,49 +635,63 @@ int main(void) {
         uint8_t menu_desc[128];
         memset(menu_desc, 0, sizeof(menu_desc));
         snprintf((char *)(menu_desc + 0x0C), sizeof(menu_desc) - 0x0C, "pause_menu.gfx");
-        Rdr2LocationInfo caller_loc = {0ULL, (uint64_t)(uintptr_t)menu_desc, (uint64_t)(uintptr_t)menu_desc};
-        struct { uint64_t f0, f1, bag; } mock_ldr = {0, 0, (uint64_t)(uintptr_t)&mock_bag_ptr};
+        Rdr2LocationInfo caller_loc = {3ULL, (uint64_t)(uintptr_t)menu_desc, (uint64_t)(uintptr_t)menu_desc};
+        uint64_t mock_ldr[16] = {0};
+        mock_ldr[2] = (uint64_t)(uintptr_t)&mock_load_states_ptr; /* +0x10 = trapped GFxLoadStates */
+        mock_ldr[13] = (uint64_t)(uintptr_t)&mock_state_bag_impl; /* +0x68 = pStateBagImpl */
 
+        /* When FontLib is NULL, must NOT touch trapped *(loader_impl+0x10) and must defer safely */
+        g_mock_fontlib_ptr = NULL;
         g_mock_addfonts_calls = 0;
         g_mock_inject_inner_calls = 0;
-        g_mock_inject_ret = 0x22220000ULL;
+        assert(rdr2_hook_entry_3((uint64_t)(uintptr_t)mock_ldr, (uint64_t)(uintptr_t)&caller_loc, 0x80041ULL, 0, 0, 0) == 0xCAFEBABEULL);
+        assert(st5.injected_done == 0U && st5.in_inject == 0U && g_mock_inject_inner_calls == 0);
+
+        /* Now FontLib becomes ready -> must inject once via p_mgr and move pDataDef to index 0 */
+        g_mock_fontlib_ptr = &flib;
+        g_mock_inject_ret = (uint64_t)(uintptr_t)&mock_mdef;
         g_mock_inject_seen_url[0] = '\0';
 
-        assert(rdr2_hook_entry_3((uint64_t)(uintptr_t)&mock_ldr, (uint64_t)(uintptr_t)&caller_loc, 0x80041ULL, 0, 0, 0) == 0xCAFEBABEULL);
+        assert(rdr2_hook_entry_3((uint64_t)(uintptr_t)mock_ldr, (uint64_t)(uintptr_t)&caller_loc, 0x80041ULL, 0, 0, 0) == 0xCAFEBABEULL);
         assert(st5.injected_done == 1U);
         assert(st5.in_inject == 0U);
         assert(g_mock_inject_inner_calls == 1);
         assert(g_mock_addfonts_calls == 1);
         assert(g_mock_last_add_impl == (uint64_t)(uintptr_t)&impl);
         assert(impl.count == 2);
-        assert(font_arr[0] == 0x22220000ULL);
+        assert(font_arr[0] == 0x33330000ULL);
         assert(font_arr[1] == 0x11110000ULL);
         assert(strstr(g_mock_inject_seen_url, ",723239,0:font_lib_efigs_ar.gfx") != NULL);
-        assert(st5.font_hits == 0U); /* in_inject guarded fiDeviceMemory::Open from polluting font_hits */
-        assert(st5.log_count >= 1);
+        assert(st5.font_hits == 0U);
+        char expect_ok[64];
+        snprintf(expect_ok, sizeof(expect_ok), "AR_INJECT_OK|0x%llx|2", (unsigned long long)(uintptr_t)&mock_mdef);
         int saw_ok = 0;
         for (uint32_t li = 0; li < st5.log_count; li++) {
-            if (strcmp(st5.logs[li].orig, "AR_INJECT_OK|0x22220000|2") == 0) saw_ok = 1;
+            if (strcmp(st5.logs[li].orig, expect_ok) == 0) saw_ok = 1;
         }
         assert(saw_ok == 1);
 
-        /* Second call must be a complete no-op for injection (one-shot!) */
-        assert(rdr2_hook_entry_3((uint64_t)(uintptr_t)&mock_ldr, (uint64_t)(uintptr_t)&caller_loc, 0x80041ULL, 0, 0, 0) == 0xCAFEBABEULL);
-        assert(g_mock_addfonts_calls == 1);
-        assert(g_mock_inject_inner_calls == 1);
+        /* Fallback test: p_mgr_global_va = 0 -> must succeed via *(loader_impl + 0x68) + 0x10 */
+        impl.count = 1;
+        font_arr[0] = 0x11110000ULL;
+        font_arr[1] = 0ULL;
+        st5.injected_done = 0U;
+        st5.p_mgr_global_va = 0ULL;
+        assert(rdr2_hook_entry_3((uint64_t)(uintptr_t)mock_ldr, (uint64_t)(uintptr_t)&caller_loc, 0x80041ULL, 0, 0, 0) == 0xCAFEBABEULL);
+        assert(st5.injected_done == 1U && impl.count == 2 && font_arr[0] == 0x33330000ULL && font_arr[1] == 0x11110000ULL);
 
-        /* Failure path: CreateMovie returns NULL -> AR_LOAD_FAIL, GFxFontLib untouched */
+        /* Failure path: CreateMovie returns MovieDef with NULL data_def -> AR_LOAD_FAIL, GFxFontLib untouched */
         impl.count = 1;
         font_arr[0] = 0x11110000ULL;
         font_arr[1] = 0ULL;
         st5.injected_done = 0U;
         st5.log_count = 0U;
         st5.log_write_idx = 0U;
-        g_mock_inject_ret = 0ULL;
-        assert(rdr2_hook_entry_3((uint64_t)(uintptr_t)&mock_ldr, (uint64_t)(uintptr_t)&caller_loc, 0x80041ULL, 0, 0, 0) == 0xCAFEBABEULL);
+        mock_bs.data_def = 0ULL;
+        assert(rdr2_hook_entry_3((uint64_t)(uintptr_t)mock_ldr, (uint64_t)(uintptr_t)&caller_loc, 0x80041ULL, 0, 0, 0) == 0xCAFEBABEULL);
         assert(st5.injected_done == 1U);
         assert(st5.in_inject == 0U);
-        assert(g_mock_addfonts_calls == 1);
+        assert(g_mock_addfonts_calls == 2);
         assert(impl.count == 1 && font_arr[0] == 0x11110000ULL);
         int saw_fail = 0;
         for (uint32_t li = 0; li < st5.log_count; li++) {

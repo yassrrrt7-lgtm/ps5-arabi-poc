@@ -4595,15 +4595,26 @@ static void *bridge_thread_fn(void *arg) {
                                     st_init->orig_font_buf_va = orig_cap_va;
                                     memcpy(st_init->mem_gfile.path, "font_lib_efigs.gfx", 19);
                                     int gfx_copy_ok = 0;
+                                    int ar_prot = 0;
                                     if (rw_fits && FONT_LIB_EFIGS_AR_GFX_LEN > 0 &&
-                                        mdbg_copyin(gpid, FONT_LIB_EFIGS_AR_GFX, (intptr_t)ar_buf_va, FONT_LIB_EFIGS_AR_GFX_LEN) == 0) {
-                                        uint8_t *vbuf = (uint8_t *)malloc(FONT_LIB_EFIGS_AR_GFX_LEN);
-                                        if (vbuf) {
-                                            if (mdbg_copyout(gpid, (intptr_t)ar_buf_va, vbuf, FONT_LIB_EFIGS_AR_GFX_LEN) == 0 &&
-                                                memcmp(vbuf, FONT_LIB_EFIGS_AR_GFX, FONT_LIB_EFIGS_AR_GFX_LEN) == 0) {
-                                                gfx_copy_ok = 1;
+                                        ar_buf_va + ar_aligned <= orig_cap_va &&
+                                        synapse_query_arena_vmmap(gpid, ar_buf_va, (size_t)ar_aligned, &ar_prot)) {
+                                        if ((ar_prot & 3) != 3 || (ar_prot & 4)) {
+                                            if (kernel_set_vmem_protection(gpid, (intptr_t)ar_buf_va, (size_t)ar_aligned, PROT_READ | PROT_WRITE) != 0) {
+                                                kernel_mprotect(gpid, (intptr_t)ar_buf_va, (size_t)ar_aligned, PROT_READ | PROT_WRITE);
                                             }
-                                            free(vbuf);
+                                            (void)synapse_query_arena_vmmap(gpid, ar_buf_va, (size_t)ar_aligned, &ar_prot);
+                                        }
+                                        if ((ar_prot & 1) == 1 &&
+                                            mdbg_copyin(gpid, FONT_LIB_EFIGS_AR_GFX, (intptr_t)ar_buf_va, FONT_LIB_EFIGS_AR_GFX_LEN) == 0) {
+                                            uint8_t *vbuf = (uint8_t *)malloc(FONT_LIB_EFIGS_AR_GFX_LEN);
+                                            if (vbuf) {
+                                                if (mdbg_copyout(gpid, (intptr_t)ar_buf_va, vbuf, FONT_LIB_EFIGS_AR_GFX_LEN) == 0 &&
+                                                    memcmp(vbuf, FONT_LIB_EFIGS_AR_GFX, FONT_LIB_EFIGS_AR_GFX_LEN) == 0) {
+                                                    gfx_copy_ok = 1;
+                                                }
+                                                free(vbuf);
+                                            }
                                         }
                                     }
                                     if (rw_fits && gfx_copy_ok && mdbg_copyin(gpid, st_init, (intptr_t)arena_rw, sizeof(Rdr2HookState)) == 0) {
