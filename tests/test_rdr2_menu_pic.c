@@ -536,6 +536,7 @@ int main(void) {
             1ULL, ((uint64_t)(uintptr_t)desc_buf) | 1ULL
         };
         struct { uint64_t f0, f1, state_bag; } mock_ldr_ro = {0x1111, 0x2222, 0xDEADBEEF};
+        st3.probe_logged = 1U;
         memset(big_cap_buf, 0, 2000000);
         g_mock_create_ret = 0xBEEF;
         assert(rdr2_hook_entry_3((uint64_t)(uintptr_t)&mock_ldr_ro, (uint64_t)(uintptr_t)&loc_info, 0, 0, 0, 0) == 0xBEEF);
@@ -572,6 +573,7 @@ int main(void) {
         assert(st4.log_count == 0);
 
         /* font_lib_efigs.gfx via actual asm wrapper: captures GFile, restores Seek(orig_pos), logs OF|<size>|<url> */
+        st4.probe_logged = 1U;
         memset(big_cap_buf, 0, 2000000);
         cfx_font_buf[0] = 'C'; cfx_font_buf[1] = 'F'; cfx_font_buf[2] = 'X'; cfx_font_buf[3] = 0x0A;
         for (size_t i = 4; i < 1487443U; i++) cfx_font_buf[i] = (uint8_t)(i & 0xFF);
@@ -640,23 +642,38 @@ int main(void) {
         mock_ldr[2] = (uint64_t)(uintptr_t)&mock_load_states_ptr; /* +0x10 = trapped GFxLoadStates */
         mock_ldr[13] = (uint64_t)(uintptr_t)&mock_state_bag_impl; /* +0x68 = pStateBagImpl */
 
-        /* When FontLib is NULL, must NOT touch trapped *(loader_impl+0x10) and must defer safely */
-        g_mock_fontlib_ptr = NULL;
+        /* Stage 1 (mode == 0): read-only PROBE, never calls CreateMovie_LoadState or AddFontsFrom */
+        g_mock_fontlib_ptr = &flib;
         g_mock_addfonts_calls = 0;
         g_mock_inject_inner_calls = 0;
         assert(rdr2_hook_entry_3((uint64_t)(uintptr_t)mock_ldr, (uint64_t)(uintptr_t)&caller_loc, 0x80041ULL, 0, 0, 0) == 0xCAFEBABEULL);
-        assert(st5.injected_done == 0U && st5.in_inject == 0U && g_mock_inject_inner_calls == 0);
+        assert(st5.probe_logged == 1U && st5.load_done == 0U && st5.injected_done == 0U);
+        assert(g_mock_inject_inner_calls == 0 && g_mock_addfonts_calls == 0);
+        assert(st5.log_count >= 1 && strncmp(st5.logs[0].orig, "PROBE|mgr=", 10) == 0);
+        assert(strstr(st5.logs[0].orig, "|cnt=1|loc=") != NULL);
 
-        /* Now FontLib becomes ready -> must inject once via p_mgr and move pDataDef to index 0 */
-        g_mock_fontlib_ptr = &flib;
+        /* Stage 2 (mode == 3): CreateMovie_LoadState only, saves pending_new_mdef, does NOT touch GFxFontLib */
+        st5.mode = ARABI_MODE_FONT_LOAD_ONLY;
+        st5.log_count = 0U;
+        st5.log_write_idx = 0U;
         g_mock_inject_ret = (uint64_t)(uintptr_t)&mock_mdef;
         g_mock_inject_seen_url[0] = '\0';
-
         assert(rdr2_hook_entry_3((uint64_t)(uintptr_t)mock_ldr, (uint64_t)(uintptr_t)&caller_loc, 0x80041ULL, 0, 0, 0) == 0xCAFEBABEULL);
-        assert(st5.injected_done == 1U);
-        assert(st5.in_inject == 0U);
-        assert(g_mock_inject_inner_calls == 1);
-        assert(g_mock_addfonts_calls == 1);
+        assert(st5.load_done == 1U && st5.injected_done == 0U && st5.in_inject == 0U);
+        assert(st5.pending_new_mdef == (uint64_t)(uintptr_t)&mock_mdef);
+        assert(g_mock_inject_inner_calls == 1 && g_mock_addfonts_calls == 0);
+        assert(impl.count == 1);
+        char expect_ld[64];
+        snprintf(expect_ld, sizeof(expect_ld), "LOAD_OK|0x%llx", (unsigned long long)(uintptr_t)&mock_mdef);
+        assert(st5.log_count >= 1 && strcmp(st5.logs[0].orig, expect_ld) == 0);
+
+        /* Stage 3 (mode == 4): AddFontsFrom(pending_new_mdef) + move to index 0 */
+        st5.mode = ARABI_MODE_FONT_INSERT;
+        st5.log_count = 0U;
+        st5.log_write_idx = 0U;
+        assert(rdr2_hook_entry_3((uint64_t)(uintptr_t)mock_ldr, (uint64_t)(uintptr_t)&caller_loc, 0x80041ULL, 0, 0, 0) == 0xCAFEBABEULL);
+        assert(st5.injected_done == 1U && st5.in_inject == 0U);
+        assert(g_mock_inject_inner_calls == 1 && g_mock_addfonts_calls == 1);
         assert(g_mock_last_add_impl == (uint64_t)(uintptr_t)&impl);
         assert(impl.count == 2);
         assert(font_arr[0] == 0x33330000ULL);
@@ -671,10 +688,11 @@ int main(void) {
         }
         assert(saw_ok == 1);
 
-        /* Safety test: p_mgr_global_va = 0 -> must defer safely without touching loader_impl + 0x68 */
+        /* Safety test: mode == 2 with p_mgr_global_va = 0 -> must defer safely without touching loader_impl + 0x68 */
         impl.count = 1;
         font_arr[0] = 0x11110000ULL;
         font_arr[1] = 0ULL;
+        st5.mode = ARABI_MODE_LIVE_INJECTION;
         st5.injected_done = 0U;
         st5.p_mgr_global_va = 0ULL;
         assert(rdr2_hook_entry_3((uint64_t)(uintptr_t)mock_ldr, (uint64_t)(uintptr_t)&caller_loc, 0x80041ULL, 0, 0, 0) == 0xCAFEBABEULL);

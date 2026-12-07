@@ -4,15 +4,17 @@
 #include <stdint.h>
 
 #define RDR2_LOG_CAP 128
-#define RDR2_LOG_STR_MAX 56
+#define RDR2_LOG_STR_MAX 128
 #define RDR2_OUT_SLOTS 16
 #define RDR2_OUT_SLOT_SZ 256
 #define ARABI_BREADCRUMB_CAP 32
 
 /* Isolated operating modes for the shared Arabi Hub core */
-#define ARABI_MODE_PURE_CAPTURE    0u  /* Mode 0: Recon/Capture only; text hooks disabled 100%, no font swap */
+#define ARABI_MODE_PURE_CAPTURE    0u  /* Mode 0: Recon/Capture/Probe only; no CreateMovie/AddFontsFrom */
 #define ARABI_MODE_PASSTHROUGH     1u  /* Mode 1: All hooks installed, 100% passthrough (no text/font mod) */
 #define ARABI_MODE_LIVE_INJECTION  2u  /* Mode 2: Full live injection (Arabic text + font swap) */
+#define ARABI_MODE_FONT_LOAD_ONLY  3u  /* Mode 3: Stage 2 - CreateMovie_LoadState only, save pending_new_mdef */
+#define ARABI_MODE_FONT_INSERT     4u  /* Mode 4: Stage 3 - AddFontsFrom(pending_new_mdef) + index 0 move */
 
 /* Black-box stage markers for instant crash root-cause identification */
 #define ARABI_STAGE_IDLE                0x00u
@@ -146,6 +148,9 @@ typedef struct {
     volatile uint32_t injected_done;
     Rdr2GStringDesc ar_url_desc;
     Rdr2GStringDesc empty_str_desc;
+    uint64_t pending_new_mdef;
+    volatile uint32_t probe_logged;
+    volatile uint32_t load_done;
 } Rdr2HookState;
 
 #define RDR2_STEP_HOOK_ENTER   (1u << 0)  /* hook entry_2 reached for font_lib_efigs */

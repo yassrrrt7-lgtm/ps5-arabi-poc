@@ -1028,27 +1028,66 @@ static void pic_fmt_ar_mem_url(char *dst, size_t cap, uint64_t va, uint32_t size
     dst[pos] = '\0';
 }
 
-static void pic_fmt_ar_ok_log(char *dst, size_t cap, uint64_t new_mdef, uint32_t cnt) {
-    const char *pfx = "AR_INJECT_OK|0x";
-    size_t pos = 0;
-    for (size_t i = 0; pfx[i] && pos + 1 < cap; i++) dst[pos++] = pfx[i];
+static void pic_append_str(char *dst, size_t cap, size_t *pos, const char *s) {
+    for (size_t i = 0; s[i] && *pos + 1 < cap; i++) dst[(*pos)++] = s[i];
+}
+
+static void pic_append_hex(char *dst, size_t cap, size_t *pos, uint64_t v) {
     char tmp[24];
     size_t n = 0;
-    uint64_t v = new_mdef;
     do {
         uint8_t d = (uint8_t)(v & 0xFULL);
         tmp[n++] = (d < 10) ? (char)('0' + d) : (char)('a' + (d - 10));
         v >>= 4;
     } while (v && n < sizeof(tmp));
-    while (n > 0 && pos + 1 < cap) dst[pos++] = tmp[--n];
-    if (pos + 1 < cap) dst[pos++] = '|';
-    n = 0;
-    uint32_t c = cnt;
+    while (n > 0 && *pos + 1 < cap) dst[(*pos)++] = tmp[--n];
+}
+
+static void pic_append_u32(char *dst, size_t cap, size_t *pos, uint32_t v) {
+    char tmp[16];
+    size_t n = 0;
     do {
-        tmp[n++] = (char)('0' + (c % 10U));
-        c /= 10U;
-    } while (c && n < sizeof(tmp));
-    while (n > 0 && pos + 1 < cap) dst[pos++] = tmp[--n];
+        tmp[n++] = (char)('0' + (v % 10U));
+        v /= 10U;
+    } while (v && n < sizeof(tmp));
+    while (n > 0 && *pos + 1 < cap) dst[(*pos)++] = tmp[--n];
+}
+
+static void pic_fmt_tagged_addr(char *dst, size_t cap, const char *pfx, uint64_t val, int has_cnt, uint32_t cnt) {
+    size_t pos = 0;
+    pic_append_str(dst, cap, &pos, pfx);
+    pic_append_hex(dst, cap, &pos, val);
+    if (has_cnt) {
+        if (pos + 1 < cap) dst[pos++] = '|';
+        pic_append_u32(dst, cap, &pos, cnt);
+    }
+    dst[pos] = '\0';
+}
+
+static void pic_fmt_probe_log(char *dst, size_t cap, uint64_t mgr, uint64_t lib,
+                              uint64_t impl, uint32_t cnt, uint64_t loc_va) {
+    size_t pos = 0;
+    uint64_t q0 = 0, q1 = 0, q2 = 0, q3 = 0;
+    if (pic_va_ok(loc_va)) {
+        const uint64_t *lq = (const uint64_t *)(uintptr_t)loc_va;
+        q0 = lq[0]; q1 = lq[1]; q2 = lq[2]; q3 = lq[3];
+    }
+    pic_append_str(dst, cap, &pos, "PROBE|mgr=");
+    pic_append_hex(dst, cap, &pos, mgr);
+    pic_append_str(dst, cap, &pos, "|lib=");
+    pic_append_hex(dst, cap, &pos, lib);
+    pic_append_str(dst, cap, &pos, "|impl=");
+    pic_append_hex(dst, cap, &pos, impl);
+    pic_append_str(dst, cap, &pos, "|cnt=");
+    pic_append_u32(dst, cap, &pos, cnt);
+    pic_append_str(dst, cap, &pos, "|loc=");
+    pic_append_hex(dst, cap, &pos, q0);
+    if (pos + 1 < cap) dst[pos++] = ',';
+    pic_append_hex(dst, cap, &pos, q1);
+    if (pos + 1 < cap) dst[pos++] = ',';
+    pic_append_hex(dst, cap, &pos, q2);
+    if (pos + 1 < cap) dst[pos++] = ',';
+    pic_append_hex(dst, cap, &pos, q3);
     dst[pos] = '\0';
 }
 
@@ -1060,17 +1099,11 @@ static uint64_t pic_bag_get_fontlib(uint64_t bag_va) {
     return ((get_state_fn_t)(uintptr_t)vt[4])(bag_va, 0x13U);
 }
 
-static void rdr2_try_inject_fontlib(Rdr2HookState *st, uint64_t loader_impl, uint64_t caller_loc_va) {
-    if (!st || st->mode == ARABI_MODE_PASSTHROUGH) return;
-    if (!pic_va_ok(st->font_gfx_va) || st->font_gfx_size < 16U) return;
-    if (!pic_va_ok(st->fn_add_fonts_from) || !pic_va_ok(st->orig_create_movie)) return;
-    if (!pic_va_ok(loader_impl)) return;
-    if (__atomic_load_n(&st->injected_done, __ATOMIC_ACQUIRE) != 0) return;
-
+static uint64_t pic_resolve_fontlib(Rdr2HookState *st, uint64_t *out_mgr) {
+    uint64_t p_mgr = 0;
     uint64_t p_font_lib = 0;
-
     if (pic_va_ok(st->p_mgr_global_va)) {
-        uint64_t p_mgr = *(const uint64_t *)(uintptr_t)st->p_mgr_global_va;
+        p_mgr = *(const uint64_t *)(uintptr_t)st->p_mgr_global_va;
         if (pic_va_ok(p_mgr)) {
             uint64_t p_ctx = *(const uint64_t *)(uintptr_t)(p_mgr + 8ULL);
             if (pic_va_ok(p_ctx)) {
@@ -1085,27 +1118,11 @@ static void rdr2_try_inject_fontlib(Rdr2HookState *st, uint64_t loader_impl, uin
             }
         }
     }
+    if (out_mgr) *out_mgr = p_mgr;
+    return p_font_lib;
+}
 
-    if (!pic_va_ok(p_font_lib)) return;
-    uint64_t impl = *(const uint64_t *)(uintptr_t)(p_font_lib + 0x10ULL);
-    if (!pic_va_ok(impl)) return;
-
-    uint64_t old_cnt = *(const uint64_t *)(uintptr_t)(impl + 0x08ULL);
-    uint64_t arr_va = *(const uint64_t *)(uintptr_t)(impl + 0x00ULL);
-    if (old_cnt == 0ULL || old_cnt > 1024ULL || !pic_va_ok(arr_va)) return;
-
-    uint32_t expected_in = 0;
-    if (!__atomic_compare_exchange_n(&st->in_inject, &expected_in, 1U, 0,
-                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
-        return;
-    }
-    uint32_t expected_done = 0;
-    if (!__atomic_compare_exchange_n(&st->injected_done, &expected_done, 1U, 0,
-                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
-        __atomic_store_n(&st->in_inject, 0U, __ATOMIC_RELEASE);
-        return;
-    }
-
+static uint64_t pic_load_ar_font_movie(Rdr2HookState *st, uint64_t loader_impl, uint64_t caller_loc_va) {
     pic_fmt_ar_mem_url(st->ar_url_desc.data, sizeof(st->ar_url_desc.data),
                        st->font_gfx_va, st->font_gfx_size);
     st->ar_url_desc.size = ((uint64_t)pic_strlen(st->ar_url_desc.data)) | 0x8000000000000000ULL;
@@ -1131,11 +1148,13 @@ static void rdr2_try_inject_fontlib(Rdr2HookState *st, uint64_t loader_impl, uin
     uint64_t bind_states = pic_va_ok(new_mdef) ? *(const uint64_t *)(uintptr_t)(new_mdef + 0x38ULL) : 0ULL;
     uint64_t data_def = pic_va_ok(bind_states) ? *(const uint64_t *)(uintptr_t)(bind_states + 0x18ULL) : 0ULL;
     if (!pic_va_ok(new_mdef) || !pic_va_ok(data_def)) {
-        rdr2_log_record(st, pic_joaat("AR_LOAD_FAIL"), "AR_LOAD_FAIL");
-        __atomic_store_n(&st->in_inject, 0U, __ATOMIC_RELEASE);
-        return;
+        return 0ULL;
     }
+    return new_mdef;
+}
 
+static void pic_insert_fontlib_first(Rdr2HookState *st, uint64_t impl, uint64_t new_mdef) {
+    uint64_t old_cnt = *(const uint64_t *)(uintptr_t)(impl + 0x08ULL);
     typedef void (*add_fonts_fn_t)(uint64_t, uint64_t);
     ((add_fonts_fn_t)(uintptr_t)st->fn_add_fonts_from)(impl, new_mdef);
 
@@ -1150,8 +1169,120 @@ static void rdr2_try_inject_fontlib(Rdr2HookState *st, uint64_t loader_impl, uin
     }
 
     char ok_log[RDR2_LOG_STR_MAX];
-    pic_fmt_ar_ok_log(ok_log, sizeof(ok_log), new_mdef, (uint32_t)new_cnt);
+    pic_fmt_tagged_addr(ok_log, sizeof(ok_log), "AR_INJECT_OK|0x", new_mdef, 1, (uint32_t)new_cnt);
     rdr2_log_record(st, pic_joaat(ok_log), ok_log);
+}
+
+static void rdr2_try_inject_fontlib(Rdr2HookState *st, uint64_t loader_impl, uint64_t caller_loc_va) {
+    if (!st) return;
+    uint32_t mode = __atomic_load_n(&st->mode, __ATOMIC_ACQUIRE);
+    if (mode == ARABI_MODE_PASSTHROUGH) return;
+
+    /* Stage 1 (mode == 0): 100% read-only PROBE on first CreateMovie_LoadState call; never calls game functions */
+    if (mode == ARABI_MODE_PURE_CAPTURE) {
+        uint32_t expected_probe = 0;
+        if (__atomic_compare_exchange_n(&st->probe_logged, &expected_probe, 1U, 0,
+                                          __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            uint64_t p_mgr = 0;
+            uint64_t p_font_lib = pic_resolve_fontlib(st, &p_mgr);
+            uint64_t impl = pic_va_ok(p_font_lib) ? *(const uint64_t *)(uintptr_t)(p_font_lib + 0x10ULL) : 0ULL;
+            uint64_t cnt = pic_va_ok(impl) ? *(const uint64_t *)(uintptr_t)(impl + 0x08ULL) : 0ULL;
+            char probe_log[RDR2_LOG_STR_MAX];
+            pic_fmt_probe_log(probe_log, sizeof(probe_log), p_mgr, p_font_lib, impl, (uint32_t)cnt, caller_loc_va);
+            rdr2_log_record(st, pic_joaat(probe_log), probe_log);
+        }
+        return;
+    }
+
+    if (!pic_va_ok(st->font_gfx_va) || st->font_gfx_size < 16U) return;
+    if (!pic_va_ok(st->fn_add_fonts_from) || !pic_va_ok(st->orig_create_movie)) return;
+    if (!pic_va_ok(loader_impl)) return;
+
+    /* Stage 2 (mode == 3): load font_lib_efigs_ar.gfx via CreateMovie_LoadState once; do NOT touch GFxFontLib */
+    if (mode == ARABI_MODE_FONT_LOAD_ONLY) {
+        if (__atomic_load_n(&st->load_done, __ATOMIC_ACQUIRE) != 0) return;
+        uint32_t expected_in = 0;
+        if (!__atomic_compare_exchange_n(&st->in_inject, &expected_in, 1U, 0,
+                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            return;
+        }
+        uint32_t expected_ld = 0;
+        if (!__atomic_compare_exchange_n(&st->load_done, &expected_ld, 1U, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&st->in_inject, 0U, __ATOMIC_RELEASE);
+            return;
+        }
+        uint64_t new_mdef = pic_load_ar_font_movie(st, loader_impl, caller_loc_va);
+        if (!pic_va_ok(new_mdef)) {
+            rdr2_log_record(st, pic_joaat("AR_LOAD_FAIL"), "AR_LOAD_FAIL");
+        } else {
+            st->pending_new_mdef = new_mdef;
+            char ld_log[RDR2_LOG_STR_MAX];
+            pic_fmt_tagged_addr(ld_log, sizeof(ld_log), "LOAD_OK|0x", new_mdef, 0, 0);
+            rdr2_log_record(st, pic_joaat(ld_log), ld_log);
+        }
+        __atomic_store_n(&st->in_inject, 0U, __ATOMIC_RELEASE);
+        return;
+    }
+
+    /* Stage 3 (mode == 4): insert already-loaded pending_new_mdef into GFxFontLib once */
+    if (mode == ARABI_MODE_FONT_INSERT) {
+        if (__atomic_load_n(&st->injected_done, __ATOMIC_ACQUIRE) != 0) return;
+        uint64_t new_mdef = st->pending_new_mdef;
+        if (!pic_va_ok(new_mdef)) return;
+        uint64_t p_font_lib = pic_resolve_fontlib(st, NULL);
+        if (!pic_va_ok(p_font_lib)) return;
+        uint64_t impl = *(const uint64_t *)(uintptr_t)(p_font_lib + 0x10ULL);
+        if (!pic_va_ok(impl)) return;
+        uint64_t old_cnt = *(const uint64_t *)(uintptr_t)(impl + 0x08ULL);
+        uint64_t arr_va = *(const uint64_t *)(uintptr_t)(impl + 0x00ULL);
+        if (old_cnt == 0ULL || old_cnt > 1024ULL || !pic_va_ok(arr_va)) return;
+
+        uint32_t expected_in = 0;
+        if (!__atomic_compare_exchange_n(&st->in_inject, &expected_in, 1U, 0,
+                                         __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+            return;
+        }
+        uint32_t expected_done = 0;
+        if (!__atomic_compare_exchange_n(&st->injected_done, &expected_done, 1U, 0,
+                                         __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+            __atomic_store_n(&st->in_inject, 0U, __ATOMIC_RELEASE);
+            return;
+        }
+        pic_insert_fontlib_first(st, impl, new_mdef);
+        __atomic_store_n(&st->in_inject, 0U, __ATOMIC_RELEASE);
+        return;
+    }
+
+    /* Mode 2 (ARABI_MODE_LIVE_INJECTION): combined one-shot load + insert */
+    if (__atomic_load_n(&st->injected_done, __ATOMIC_ACQUIRE) != 0) return;
+    uint64_t p_font_lib = pic_resolve_fontlib(st, NULL);
+    if (!pic_va_ok(p_font_lib)) return;
+    uint64_t impl = *(const uint64_t *)(uintptr_t)(p_font_lib + 0x10ULL);
+    if (!pic_va_ok(impl)) return;
+    uint64_t old_cnt = *(const uint64_t *)(uintptr_t)(impl + 0x08ULL);
+    uint64_t arr_va = *(const uint64_t *)(uintptr_t)(impl + 0x00ULL);
+    if (old_cnt == 0ULL || old_cnt > 1024ULL || !pic_va_ok(arr_va)) return;
+
+    uint32_t expected_in = 0;
+    if (!__atomic_compare_exchange_n(&st->in_inject, &expected_in, 1U, 0,
+                                     __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+        return;
+    }
+    uint32_t expected_done = 0;
+    if (!__atomic_compare_exchange_n(&st->injected_done, &expected_done, 1U, 0,
+                                     __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        __atomic_store_n(&st->in_inject, 0U, __ATOMIC_RELEASE);
+        return;
+    }
+    uint64_t new_mdef = pic_load_ar_font_movie(st, loader_impl, caller_loc_va);
+    if (!pic_va_ok(new_mdef)) {
+        rdr2_log_record(st, pic_joaat("AR_LOAD_FAIL"), "AR_LOAD_FAIL");
+        __atomic_store_n(&st->in_inject, 0U, __ATOMIC_RELEASE);
+        return;
+    }
+    st->pending_new_mdef = new_mdef;
+    pic_insert_fontlib_first(st, impl, new_mdef);
     __atomic_store_n(&st->in_inject, 0U, __ATOMIC_RELEASE);
 }
 

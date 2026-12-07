@@ -5186,7 +5186,7 @@ static void *bridge_thread_fn(void *arg) {
                                 }
                             }
                         }
-                    } else if (new_mode_ll >= 0 && new_mode_ll <= 2) {
+                    } else if (new_mode_ll >= 0 && new_mode_ll <= 4) {
                         uint32_t nm = (uint32_t)new_mode_ll;
                         mdbg_copyin(gpid, &nm, (intptr_t)(arena_rw + __builtin_offsetof(Rdr2HookState, mode)), sizeof(nm));
                     }
