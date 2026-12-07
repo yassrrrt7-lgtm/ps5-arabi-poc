@@ -458,16 +458,20 @@ int main(void) {
         rdr2_set_state(&st4);
 
         g_mock_mtime_ret = 0;
-        /* 1st non-memory font_lib_efigs.gfx -> one-shot cache break: returns orig_mtime + 1 (1) */
+        /* Invalid rsi (< 0x10000) must safely return 0 without touching memory or logging */
+        assert(rdr2_hook_entry_4(0x1234, 0x100, 0, 0, 0, 0) == 0);
+        assert(st4.log_count == 0);
+
+        /* 1st non-memory font_lib_efigs.gfx -> one-shot cache break: returns 1 */
         assert(rdr2_hook_entry_4(0x1234, (uint64_t)(uintptr_t)"font_lib_efigs.gfx", 0, 0, 0, 0) == 1);
         assert(st4.mtime_cache_broken == 1);
         assert(st4.orig_font_captured == 0);
-        assert(st4.log_count == 1 && strcmp(st4.logs[0].orig, "MT|0|font_lib_efigs.gfx") == 0);
+        assert(st4.log_count == 1 && strcmp(st4.logs[0].orig, "MT|font_lib_efigs.gfx") == 0);
 
-        /* 2nd non-memory font_lib_efigs.gfx -> one-shot guard prevents repeat: returns orig_mtime (0) */
+        /* 2nd non-memory font_lib_efigs.gfx -> one-shot guard prevents repeat: returns 0 */
         assert(rdr2_hook_entry_4(0x1234, (uint64_t)(uintptr_t)"font_lib_efigs.gfx", 0, 0, 0, 0) == 0);
 
-        /* memory:$ font_lib_efigs -> captured immediately and returns orig_mtime (0) */
+        /* memory:$ font_lib_efigs -> captured immediately and returns 0 */
         memset(big_cap_buf, 0, 2000000);
         cfx_font_buf[0] = 'C'; cfx_font_buf[1] = 'F'; cfx_font_buf[2] = 'X'; cfx_font_buf[3] = 0x0A;
         char mem_u[128];
