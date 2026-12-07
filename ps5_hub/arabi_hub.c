@@ -4543,18 +4543,29 @@ static void *bridge_thread_fn(void *arg) {
                                     st_init->mode = req_mode;
                                     st_init->text_submode = req_submode;
                                     st_init->font_hits = 0;
+                                    st_init->fn_add_fonts_from = 0x55cb830ULL + slide;
+                                    st_init->p_mgr_global_va = 0x88b4fd8ULL + slide;
+                                    st_init->in_inject = 0U;
+                                    st_init->injected_done = 0U;
+                                    uint64_t ar_aligned = ((uint64_t)FONT_LIB_EFIGS_AR_GFX_LEN + 15ULL) & ~15ULL;
                                     uint64_t rw_total_sz = (g_synapse_last_arena.pid == gpid && g_synapse_last_arena.arena_rw == arena_rw &&
                                                             g_synapse_last_arena.arena_rw_size > (font_buf_va - arena_rw))
                                                            ? g_synapse_last_arena.arena_rw_size : 0;
                                     uint32_t orig_cap_sz = 0;
                                     uint64_t orig_cap_va = 0;
+                                    uint64_t ar_buf_va = font_buf_va;
                                     int rw_fits = 0;
+                                    int used_primary_rw = 0;
                                     if (rw_total_sz > (font_buf_va - arena_rw)) {
                                         uint64_t avail_rw = rw_total_sz - (font_buf_va - arena_rw);
-                                        if (avail_rw > 0x7fffffffULL) avail_rw = 0x7fffffffULL;
-                                        orig_cap_sz = (uint32_t)avail_rw;
-                                        orig_cap_va = font_buf_va;
-                                        rw_fits = 1;
+                                        if (avail_rw >= ar_aligned) {
+                                            uint64_t rem = avail_rw - ar_aligned;
+                                            if (rem > 0x7fffffffULL) rem = 0x7fffffffULL;
+                                            orig_cap_sz = (uint32_t)rem;
+                                            orig_cap_va = ar_buf_va + ar_aligned;
+                                            rw_fits = 1;
+                                            used_primary_rw = 1;
+                                        }
                                     } else if (g_synapse_last_arena.pid == gpid && g_synapse_last_arena.arena_base == arena_rx &&
                                                g_synapse_last_arena.arena_size >= SYNAPSE_ARENA_RX_SIZE + (2ULL * 1024ULL * 1024ULL)) {
                                         uint32_t fallback_sz = 2U * 1024U * 1024U;
@@ -4567,25 +4578,33 @@ static void *bridge_thread_fn(void *arg) {
                                                 }
                                                 synapse_query_arena_vmmap(gpid, tail_va, fallback_sz, &tail_prot);
                                             }
-                                            if ((tail_prot & 3) == 3 && !(tail_prot & 4)) {
-                                                orig_cap_sz = fallback_sz;
-                                                orig_cap_va = tail_va;
+                                            if ((tail_prot & 3) == 3 && !(tail_prot & 4) && (uint64_t)fallback_sz >= ar_aligned) {
+                                                ar_buf_va = tail_va;
+                                                orig_cap_sz = fallback_sz - (uint32_t)ar_aligned;
+                                                orig_cap_va = tail_va + ar_aligned;
                                                 rw_fits = 1;
                                             }
                                         }
                                     }
-                                    st_init->arena_rw_base = (orig_cap_va == font_buf_va) ? arena_rw : orig_cap_va;
-                                    st_init->arena_rw_size = (orig_cap_va == font_buf_va) ? rw_total_sz : (uint64_t)orig_cap_sz;
+                                    st_init->arena_rw_base = used_primary_rw ? arena_rw : orig_cap_va;
+                                    st_init->arena_rw_size = used_primary_rw ? rw_total_sz : (uint64_t)orig_cap_sz;
                                     st_init->font_gfx_size = (uint32_t)FONT_LIB_EFIGS_AR_GFX_LEN;
-                                    st_init->font_gfx_va = font_buf_va;
+                                    st_init->font_gfx_va = ar_buf_va;
                                     st_init->capture_mode = (req_mode == ARABI_MODE_PURE_CAPTURE) ? 1U : 0U;
                                     st_init->orig_font_buf_cap = orig_cap_sz;
                                     st_init->orig_font_buf_va = orig_cap_va;
                                     memcpy(st_init->mem_gfile.path, "font_lib_efigs.gfx", 19);
-                                    int gfx_copy_ok = 1;
-                                    if (req_mode == ARABI_MODE_LIVE_INJECTION) {
-                                        gfx_copy_ok = (rw_fits && (uint64_t)FONT_LIB_EFIGS_AR_GFX_LEN <= (uint64_t)orig_cap_sz &&
-                                                       mdbg_copyin(gpid, FONT_LIB_EFIGS_AR_GFX, (intptr_t)font_buf_va, FONT_LIB_EFIGS_AR_GFX_LEN) == 0);
+                                    int gfx_copy_ok = 0;
+                                    if (rw_fits && FONT_LIB_EFIGS_AR_GFX_LEN > 0 &&
+                                        mdbg_copyin(gpid, FONT_LIB_EFIGS_AR_GFX, (intptr_t)ar_buf_va, FONT_LIB_EFIGS_AR_GFX_LEN) == 0) {
+                                        uint8_t *vbuf = (uint8_t *)malloc(FONT_LIB_EFIGS_AR_GFX_LEN);
+                                        if (vbuf) {
+                                            if (mdbg_copyout(gpid, (intptr_t)ar_buf_va, vbuf, FONT_LIB_EFIGS_AR_GFX_LEN) == 0 &&
+                                                memcmp(vbuf, FONT_LIB_EFIGS_AR_GFX, FONT_LIB_EFIGS_AR_GFX_LEN) == 0) {
+                                                gfx_copy_ok = 1;
+                                            }
+                                            free(vbuf);
+                                        }
                                     }
                                     if (rw_fits && gfx_copy_ok && mdbg_copyin(gpid, st_init, (intptr_t)arena_rw, sizeof(Rdr2HookState)) == 0) {
                                         rw_ok = 1;

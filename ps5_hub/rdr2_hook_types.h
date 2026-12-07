@@ -66,6 +66,18 @@ typedef struct {
 } Rdr2FakeOpener;
 
 typedef struct {
+    uint64_t size;
+    volatile int32_t ref;
+    char data[128];
+} Rdr2GStringDesc;
+
+typedef struct {
+    uint64_t use_flag;
+    uint64_t file_name_pdata;
+    uint64_t parent_path_pdata;
+} Rdr2LocationInfo;
+
+typedef struct {
     uint64_t orig_get_text;   /* arena_rx trampoline -> 0x561cf90 + 6 (GFxStyledText::SetText) */
     uint32_t mode;            /* ARABI_MODE_PURE_CAPTURE(0), ARABI_MODE_PASSTHROUGH(1), ARABI_MODE_LIVE_INJECTION(2) */
     uint32_t log_count;       /* number of populated entries (<= RDR2_LOG_CAP) */
@@ -127,6 +139,13 @@ typedef struct {
     uint32_t mtime_cache_broken;/* one-shot guard */
     uint32_t _pad_mtime;
     uint64_t orig_open_file;    /* original vt[2] of State_FileOpener (0x5456ad0 + slide) */
+    /* --- one-shot GFxFontLib::AddFontsFrom injection --- */
+    uint64_t fn_add_fonts_from; /* 0x55cb830 + slide */
+    uint64_t p_mgr_global_va;   /* 0x88b4fd8 + slide */
+    volatile uint32_t in_inject;
+    volatile uint32_t injected_done;
+    Rdr2GStringDesc ar_url_desc;
+    Rdr2GStringDesc empty_str_desc;
 } Rdr2HookState;
 
 #define RDR2_STEP_HOOK_ENTER   (1u << 0)  /* hook entry_2 reached for font_lib_efigs */
