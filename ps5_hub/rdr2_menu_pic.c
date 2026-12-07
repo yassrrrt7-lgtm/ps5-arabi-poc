@@ -157,10 +157,6 @@ void _start(void) {
         "nop\n\t"
         "nop\n\t"
         "nop\n\t"
-        "jmp rdr2_hook_entry_5\n\t"
-        "nop\n\t"
-        "nop\n\t"
-        "nop\n\t"
     );
 }
 
@@ -1117,71 +1113,27 @@ uint64_t rdr2_hook_entry_3(uint64_t rdi, uint64_t rsi, uint64_t rdx,
 }
 #endif
 
-/* +0x28: vt[3] of State_FileOpener (0x6b0d318 + 0x18) -> GFxFileOpener::GetFileModifyTime(this, built_url)
- * Patched via vtable slot redirect ONLY (zero inline hook on ICF-merged 0x55b17f0, zero fake_opener, zero state_bag mod).
- * Logs MT|<built_url>, captures memory:$ immediately if seen, and ALWAYS returns 0 (matching xor eax,eax; ret)
- * because returning 1 breaks GFxResourceLib cache for pre-loaded imports like "font_lib_efigs.gfx" which fail OpenFile -> NULL crash. */
-static void pic_fmt_mtime_log(char *dst, size_t cap, const char *purl) {
-    const char *pfx = "MT|";
+/* +0x28: 0x5456ad0 — sfFileOpener::OpenFile(this, purl, flags, mode)
+ * Calls orig_open_file trampoline first to obtain GFile*; if purl does NOT contain "font" or "efigs",
+ * returns GFile* immediately without touching it. Otherwise (Mode 0, orig_font_captured == 0) reads
+ * GFile* bytes into orig_font_buf_va, restores Seek(orig_pos), and logs OF|<size>|<url>. */
+static void pic_fmt_of_log(char *dst, size_t cap, uint32_t sz, const char *purl) {
+    const char *pfx = "OF|";
     size_t pos = 0;
     for (size_t i = 0; pfx[i] && pos + 1 < cap; i++) dst[pos++] = pfx[i];
+    char tmp[16];
+    size_t n = 0;
+    uint32_t v = sz;
+    do {
+        tmp[n++] = (char)('0' + (v % 10U));
+        v /= 10U;
+    } while (v && n < sizeof(tmp));
+    while (n > 0 && pos + 1 < cap) dst[pos++] = tmp[--n];
+    if (pos + 1 < cap) dst[pos++] = '|';
     for (size_t k = 0; purl && purl[k] && pos + 1 < cap; k++) dst[pos++] = purl[k];
     dst[pos] = '\0';
 }
 
-__attribute__((used))
-int64_t rdr2_get_mtime_hook(uint64_t rdi, uint64_t rsi) {
-    (void)rdi;
-    Rdr2HookState *st = rdr2_get_state();
-    if (!st) return 0;
-    if (rsi < 0x10000ULL || rsi >= 0x0000800000000000ULL) return 0;
-
-    const char *purl = (const char *)(uintptr_t)rsi;
-    if (!purl[0]) return 0;
-
-    __atomic_fetch_add(&st->mtime_hits, 1, __ATOMIC_RELAXED);
-    pic_step(st, RDR2_STEP_MTIME);
-
-    char log_line[RDR2_LOG_STR_MAX];
-    pic_fmt_mtime_log(log_line, sizeof(log_line), purl);
-    rdr2_log_record(st, pic_joaat(log_line), log_line);
-
-    size_t uk = 0;
-    while (uk + 1 < sizeof(st->last_open_url) && purl[uk]) {
-        st->last_open_url[uk] = purl[uk];
-        uk++;
-    }
-    st->last_open_url[uk] = '\0';
-
-    uint64_t addr = 0;
-    uint32_t sz = 0;
-    if (pic_parse_mem_url(purl, &addr, &sz) &&
-        addr >= 0x10000ULL && addr < 0x0000800000000000ULL &&
-        sz >= 16U && sz <= 2500000U) {
-        int is_named_font = (pic_strstr_ci(purl, "font") || pic_strstr_ci(purl, "efigs"));
-        int in_range = (sz >= 500000U && sz <= 2500000U);
-        if (is_named_font || in_range) {
-            int prev_captured = (__atomic_load_n(&st->orig_font_captured, __ATOMIC_ACQUIRE) != 0);
-            int prev_named = (st->_pad_font != 0);
-            int should_capture = 0;
-            if (st->mode == ARABI_MODE_PURE_CAPTURE || st->capture_mode) {
-                if (!prev_captured) should_capture = 1;
-                else if (is_named_font) should_capture = (!prev_named || sz > st->orig_font_size);
-                else should_capture = (!prev_named && sz > st->orig_font_size);
-            }
-            if (should_capture && pic_copy_font_buf(st, addr, sz, 16U)) {
-                st->_pad_font = is_named_font ? 1U : 0U;
-                __atomic_fetch_add(&st->font_create_ok, 1, __ATOMIC_RELAXED);
-                pic_step(st, RDR2_STEP_ORIG_OK);
-            }
-        }
-    }
-    return 0;
-}
-
-/* +0x30: vt[2] of State_FileOpener (0x6b0d318 + 0x10) -> sfFileOpener::OpenFile(this, purl, flags, mode)
- * Calls orig_open_file first to obtain GFile*; if purl names font_lib_efigs (or >= 500KB GFX) and
- * orig_font_captured == 0, reads the GFile bytes into orig_font_buf_va and restores Seek(orig_pos). */
 typedef void *(*rdr2_open_file_fn_t)(uint64_t, uint64_t, uint64_t, uint64_t);
 typedef int32_t (*gf_tell_fn_t)(void *);
 typedef int32_t (*gf_len_fn_t)(void *);
@@ -1200,36 +1152,36 @@ uint64_t rdr2_open_file_hook(uint64_t rdi, uint64_t rsi, uint64_t rdx, uint64_t 
     const char *purl = (const char *)(uintptr_t)rsi;
     if (!purl[0]) return (uint64_t)(uintptr_t)gf;
 
+    if (!pic_strstr_ci(purl, "font") && !pic_strstr_ci(purl, "efigs")) {
+        return (uint64_t)(uintptr_t)gf;
+    }
+
     __atomic_fetch_add(&st->open_any_hits, 1, __ATOMIC_RELAXED);
     pic_step(st, RDR2_STEP_OPEN_ANY);
 
     if ((st->mode == ARABI_MODE_PURE_CAPTURE || st->capture_mode) &&
         __atomic_load_n(&st->orig_font_captured, __ATOMIC_ACQUIRE) == 0 &&
         st->orig_font_buf_va && st->orig_font_buf_cap > 0) {
-        int is_named = (pic_strstr_ci(purl, "font_lib_efigs") ||
-                        pic_strstr_ci(purl, "font") ||
-                        pic_strstr_ci(purl, "efigs"));
-        int is_gfx = pic_ends_with_ci(purl, ".gfx");
-        if (is_named || is_gfx) {
-            uint64_t *vt = *(uint64_t **)gf;
-            if (vt && vt[5] && vt[7] && vt[11] && vt[15]) {
-                int32_t orig_pos = ((gf_tell_fn_t)(uintptr_t)vt[5])(gf);
-                int32_t flen = ((gf_len_fn_t)(uintptr_t)vt[7])(gf);
-                if (flen >= 16 && (uint32_t)flen <= 2500000U &&
-                    (uint32_t)flen <= st->orig_font_buf_cap &&
-                    (is_named || (uint32_t)flen >= 500000U)) {
-                    if (orig_pos != 0) ((gf_seek_fn_t)(uintptr_t)vt[15])(gf, 0, 0);
-                    uint8_t *dst = (uint8_t *)(uintptr_t)st->orig_font_buf_va;
-                    int32_t nread = ((gf_read_fn_t)(uintptr_t)vt[11])(gf, dst, flen);
-                    ((gf_seek_fn_t)(uintptr_t)vt[15])(gf, (orig_pos >= 0) ? orig_pos : 0, 0);
-                    if (nread == flen) {
-                        st->orig_font_addr = (uint64_t)(uintptr_t)gf;
-                        st->orig_font_size = (uint32_t)flen;
-                        st->_pad_font = is_named ? 1U : 0U;
-                        __atomic_store_n(&st->orig_font_captured, 1U, __ATOMIC_RELEASE);
-                        __atomic_fetch_add(&st->font_create_ok, 1, __ATOMIC_RELAXED);
-                        pic_step(st, RDR2_STEP_ORIG_OK);
-                    }
+        uint64_t *vt = *(uint64_t **)gf;
+        if (vt && vt[5] && vt[7] && vt[11] && vt[15]) {
+            int32_t orig_pos = ((gf_tell_fn_t)(uintptr_t)vt[5])(gf);
+            int32_t flen = ((gf_len_fn_t)(uintptr_t)vt[7])(gf);
+            if (flen >= 16 && (uint32_t)flen <= 2500000U &&
+                (uint32_t)flen <= st->orig_font_buf_cap) {
+                if (orig_pos != 0) ((gf_seek_fn_t)(uintptr_t)vt[15])(gf, 0, 0);
+                uint8_t *dst = (uint8_t *)(uintptr_t)st->orig_font_buf_va;
+                int32_t nread = ((gf_read_fn_t)(uintptr_t)vt[11])(gf, dst, flen);
+                ((gf_seek_fn_t)(uintptr_t)vt[15])(gf, (orig_pos >= 0) ? orig_pos : 0, 0);
+                if (nread == flen) {
+                    st->orig_font_addr = (uint64_t)(uintptr_t)gf;
+                    st->orig_font_size = (uint32_t)flen;
+                    st->_pad_font = 1U;
+                    __atomic_store_n(&st->orig_font_captured, 1U, __ATOMIC_RELEASE);
+                    __atomic_fetch_add(&st->font_create_ok, 1, __ATOMIC_RELAXED);
+                    pic_step(st, RDR2_STEP_ORIG_OK);
+                    char log_line[RDR2_LOG_STR_MAX];
+                    pic_fmt_of_log(log_line, sizeof(log_line), (uint32_t)flen, purl);
+                    rdr2_log_record(st, pic_joaat(log_line), log_line);
                 }
             }
         }
@@ -1240,44 +1192,6 @@ uint64_t rdr2_open_file_hook(uint64_t rdi, uint64_t rsi, uint64_t rdx, uint64_t 
 #if defined(RDR2_PIC_FLAT) || defined(__x86_64__)
 __attribute__((naked))
 void rdr2_hook_entry_4(void) {
-    __asm__ volatile(
-        "push %rdi\n\t"
-        "push %rsi\n\t"
-        "push %rdx\n\t"
-        "push %rcx\n\t"
-        "push %r8\n\t"
-        "push %r9\n\t"
-        "sub $136, %rsp\n\t"
-        "movdqu %xmm0, 0(%rsp)\n\t"
-        "movdqu %xmm1, 16(%rsp)\n\t"
-        "movdqu %xmm2, 32(%rsp)\n\t"
-        "movdqu %xmm3, 48(%rsp)\n\t"
-        "movdqu %xmm4, 64(%rsp)\n\t"
-        "movdqu %xmm5, 80(%rsp)\n\t"
-        "movdqu %xmm6, 96(%rsp)\n\t"
-        "movdqu %xmm7, 112(%rsp)\n\t"
-        "call rdr2_get_mtime_hook\n\t"
-        "movdqu 0(%rsp), %xmm0\n\t"
-        "movdqu 16(%rsp), %xmm1\n\t"
-        "movdqu 32(%rsp), %xmm2\n\t"
-        "movdqu 48(%rsp), %xmm3\n\t"
-        "movdqu 64(%rsp), %xmm4\n\t"
-        "movdqu 80(%rsp), %xmm5\n\t"
-        "movdqu 96(%rsp), %xmm6\n\t"
-        "movdqu 112(%rsp), %xmm7\n\t"
-        "add $136, %rsp\n\t"
-        "pop %r9\n\t"
-        "pop %r8\n\t"
-        "pop %rcx\n\t"
-        "pop %rdx\n\t"
-        "pop %rsi\n\t"
-        "pop %rdi\n\t"
-        "ret\n\t"
-    );
-}
-
-__attribute__((naked))
-void rdr2_hook_entry_5(void) {
     __asm__ volatile(
         "push %rdi\n\t"
         "push %rsi\n\t"
@@ -1314,12 +1228,7 @@ void rdr2_hook_entry_5(void) {
     );
 }
 #else
-int64_t rdr2_hook_entry_4(uint64_t rdi, uint64_t rsi, uint64_t rdx,
-                          uint64_t rcx, uint64_t r8, uint64_t r9) {
-    (void)rdx; (void)rcx; (void)r8; (void)r9;
-    return rdr2_get_mtime_hook(rdi, rsi);
-}
-uint64_t rdr2_hook_entry_5(uint64_t rdi, uint64_t rsi, uint64_t rdx,
+uint64_t rdr2_hook_entry_4(uint64_t rdi, uint64_t rsi, uint64_t rdx,
                            uint64_t rcx, uint64_t r8, uint64_t r9) {
     (void)r8; (void)r9;
     return rdr2_open_file_hook(rdi, rsi, rdx, rcx);
