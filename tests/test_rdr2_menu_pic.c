@@ -906,7 +906,7 @@ int main(void) {
             assert(memcmp(caller_out, orig_stream, 262144U) == 0);
         }
 
-        /* Reset and test full 6-slice Shadow-Window Streaming Swap with matching hash */
+        /* Test swap_mode = 1 (Identity Swap: shadow_buf -> orig_decBuf, logs ID_SWAP_OK) */
         memset(&stg, 0, sizeof(stg));
         stg.orig_oodle_decompress = (uint64_t)(uintptr_t)mock_oodle_decode_some;
         stg.font_gfx_va = (uint64_t)(uintptr_t)ar_mem;
@@ -914,13 +914,48 @@ int main(void) {
         stg.shadow_buf_va = (uint64_t)(uintptr_t)shadow_mem;
         stg.shadow_buf_size = 2U * 1024U * 1024U;
         stg.swap_target_hash = h_orig;
+        stg.swap_mode = 1U;
+        g_mock_oodle_orig_stream = orig_stream;
+        g_mock_oodle_stream_off = 0;
+        g_mock_oodle_lz_dict_ok = 1;
+        memset(caller_out, 0, 1487443U);
+        memset(shadow_mem, 0, 2U * 1024U * 1024U);
+
+        static const uint32_t slice_lens[6] = {262144U, 262144U, 262144U, 262144U, 262144U, 176723U};
+        uint64_t cum = 0;
+        for (int si = 0; si < 6; si++) {
+            Rdr2OodleDecodeOut out = {0, 0};
+            g_mock_oodle_dec_cnt = (int32_t)slice_lens[si];
+            g_mock_oodle_comp_used = 100 + si;
+            g_mock_oodle_ret = 1;
+            int64_t r = rdr2_hook_entry_5(
+                0xDEADBEEF02ULL, (uint64_t)(uintptr_t)&out, (uint64_t)(uintptr_t)(caller_out + cum), 0,
+                1487443, (int64_t)slice_lens[si], 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC);
+            assert(r == 1);
+            cum += slice_lens[si];
+        }
+        g_mock_oodle_orig_stream = NULL;
+        assert(cum == 1487443ULL && g_mock_oodle_lz_dict_ok == 1);
+        assert(stg.swap_done == 1U && stg.swap_decoder == 0ULL);
+        assert(strcmp(stg.logs[RDR2_MAIN_LOG_CAP].orig, "ID_SWAP_OK|tot=1487443|h=53bd9bae9f5dd870") == 0);
+        assert(memcmp(caller_out, orig_stream, 1487443U) == 0);
+        assert(memcmp(shadow_mem, orig_stream, 1487443U) == 0);
+
+        /* Reset and test swap_mode = 2 (AR GFX Swap: full 6-slice Shadow-Window Streaming Swap) */
+        memset(&stg, 0, sizeof(stg));
+        stg.orig_oodle_decompress = (uint64_t)(uintptr_t)mock_oodle_decode_some;
+        stg.font_gfx_va = (uint64_t)(uintptr_t)ar_mem;
+        stg.font_gfx_size = 723239U;
+        stg.shadow_buf_va = (uint64_t)(uintptr_t)shadow_mem;
+        stg.shadow_buf_size = 2U * 1024U * 1024U;
+        stg.swap_target_hash = h_orig;
+        stg.swap_mode = 2U;
         g_mock_oodle_orig_stream = orig_stream;
         g_mock_oodle_stream_off = 0;
         g_mock_oodle_lz_dict_ok = 1;
         memset(caller_out, 0, 1487443U);
 
-        static const uint32_t slice_lens[6] = {262144U, 262144U, 262144U, 262144U, 262144U, 176723U};
-        uint64_t cum = 0;
+        cum = 0;
         for (int si = 0; si < 6; si++) {
             Rdr2OodleDecodeOut out = {0, 0};
             g_mock_oodle_dec_cnt = (int32_t)slice_lens[si];

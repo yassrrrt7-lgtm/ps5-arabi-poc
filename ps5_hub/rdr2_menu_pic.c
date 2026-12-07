@@ -1726,22 +1726,26 @@ static void pic_copy_ar_slice(uint8_t *dst, const uint8_t *ar, uint64_t ar_sz, u
     for (uint64_t i = cpy; i < n; i++) dst[i] = 0;
 }
 
-static void pic_gate_log_swap_ok(Rdr2HookState *st, uint64_t tot, uint32_t ar_sz) {
+static void pic_gate_log_swap_ok(Rdr2HookState *st, uint32_t smode, uint64_t tot, uint32_t ar_sz) {
     char msg[RDR2_LOG_STR_MAX];
     size_t pos = 0;
-    pic_append_str(msg, sizeof(msg), &pos, "SWAP_OK|tot=");
-    pic_append_u64_dec(msg, sizeof(msg), &pos, tot);
-    pic_append_str(msg, sizeof(msg), &pos, "|ar=");
-    pic_append_u64_dec(msg, sizeof(msg), &pos, (uint64_t)ar_sz);
-    pic_append_str(msg, sizeof(msg), &pos, "|h=53bd9bae9f5dd870");
+    if (smode == 1U) {
+        pic_append_str(msg, sizeof(msg), &pos, "ID_SWAP_OK|tot=");
+        pic_append_u64_dec(msg, sizeof(msg), &pos, tot);
+        pic_append_str(msg, sizeof(msg), &pos, "|h=53bd9bae9f5dd870");
+    } else {
+        pic_append_str(msg, sizeof(msg), &pos, "SWAP_OK|tot=");
+        pic_append_u64_dec(msg, sizeof(msg), &pos, tot);
+        pic_append_str(msg, sizeof(msg), &pos, "|ar=");
+        pic_append_u64_dec(msg, sizeof(msg), &pos, (uint64_t)ar_sz);
+        pic_append_str(msg, sizeof(msg), &pos, "|h=53bd9bae9f5dd870");
+    }
     msg[pos] = '\0';
     pic_ring_append_text_reserved(st, 0x53bd9baeU, msg);
 }
 
 /* Shadow-Window Streaming Swap:
- * On slice 0 of font_lib_efigs.gfx (bsz=1487443, magic=GFX\x08, h=0x53bd9bae9f5dd870), preserves
- * Oodle's LZ dictionary in shadow_buf while writing font_lib_efigs_ar.gfx + zero-pad to decBuf.
- * Subsequent slices for swap_decoder decode into shadow_buf and copy AR slices to caller decBuf. */
+ * swap_mode: 0 = read-only, 1 = Identity Swap (shadow_buf -> decBuf), 2 = AR GFX swap (ar_buf -> decBuf). */
 int64_t rdr2_hook_entry_5(
     uint64_t decoder, uint64_t out_ptr, uint64_t decBuf, int64_t decBufPos,
     int64_t decBufferSize, int64_t decBufAvail, uint64_t compBuf, int64_t compAvail,
@@ -1757,6 +1761,7 @@ int64_t rdr2_hook_entry_5(
         uint64_t off = st->swap_stream_off;
         uint64_t orig_decBuf = decBuf;
         uint64_t shadow_decBuf = orig_decBuf;
+        uint32_t smode = __atomic_load_n(&st->swap_mode, __ATOMIC_ACQUIRE);
         int shadow_ok = 0;
 
         if (pic_va_ok(sbuf) && decBufPos >= 0 && off >= (uint64_t)decBufPos) {
@@ -1780,12 +1785,19 @@ int64_t rdr2_hook_entry_5(
             if (decBufAvail > 0 && wr_n > (uint64_t)decBufAvail) wr_n = (uint64_t)decBufAvail;
             if (off < st->swap_total && wr_n > st->swap_total - off) wr_n = st->swap_total - off;
             if (wr_n > 0ULL && pic_va_ok(orig_decBuf + (uint64_t)decBufPos)) {
-                pic_copy_ar_slice(
-                    (uint8_t *)(uintptr_t)(orig_decBuf + (uint64_t)decBufPos),
-                    (const uint8_t *)(uintptr_t)st->font_gfx_va,
-                    (uint64_t)st->font_gfx_size,
-                    off,
-                    wr_n);
+                if (smode == 1U) {
+                    pic_copy_bytes(
+                        (uint8_t *)(uintptr_t)(orig_decBuf + (uint64_t)decBufPos),
+                        (const uint8_t *)(uintptr_t)(sbuf + off),
+                        wr_n);
+                } else {
+                    pic_copy_ar_slice(
+                        (uint8_t *)(uintptr_t)(orig_decBuf + (uint64_t)decBufPos),
+                        (const uint8_t *)(uintptr_t)st->font_gfx_va,
+                        (uint64_t)st->font_gfx_size,
+                        off,
+                        wr_n);
+                }
                 off += wr_n;
                 st->swap_stream_off = off;
             }
@@ -1793,7 +1805,7 @@ int64_t rdr2_hook_entry_5(
         if (((uint32_t)ret == 0U) || decoded_cnt <= 0 || off >= st->swap_total || !shadow_ok) {
             __atomic_store_n(&st->swap_done, 1U, __ATOMIC_RELEASE);
             __atomic_store_n(&st->swap_decoder, 0ULL, __ATOMIC_RELEASE);
-            pic_gate_log_swap_ok(st, off, st->font_gfx_size);
+            pic_gate_log_swap_ok(st, smode, off, st->font_gfx_size);
         }
         return ret;
     }
@@ -1816,26 +1828,29 @@ int64_t rdr2_hook_entry_5(
                     uint64_t h64 = pic_gate_fnv1a_64(ptr, (uint64_t)decoded_cnt);
                     pic_gate_log_dec(st, magic_be, (uint64_t)decoded_cnt, bsz, h64, is_text);
 
+                    uint32_t smode = __atomic_load_n(&st->swap_mode, __ATOMIC_ACQUIRE);
                     uint64_t want_h = st->swap_target_hash ? st->swap_target_hash : 0x53bd9bae9f5dd870ULL;
-                    if (decoder != 0ULL && magic_be == 0x47465808U && bsz == 1487443ULL &&
-                        h64 == want_h &&
-                        pic_va_ok(st->font_gfx_va) && st->font_gfx_size > 0U && (uint64_t)st->font_gfx_size <= bsz &&
+                    int ar_ready = (smode == 1U) || (pic_va_ok(st->font_gfx_va) && st->font_gfx_size > 0U && (uint64_t)st->font_gfx_size <= bsz);
+                    if (smode != 0U && decoder != 0ULL && magic_be == 0x47465808U && bsz == 1487443ULL &&
+                        h64 == want_h && ar_ready &&
                         pic_va_ok(st->shadow_buf_va) && (uint64_t)st->shadow_buf_size >= bsz &&
                         __atomic_load_n(&st->swap_done, __ATOMIC_ACQUIRE) == 0U &&
                         __sync_bool_compare_and_swap(&st->swap_decoder, 0ULL, decoder)) {
                         pic_copy_bytes((uint8_t *)(uintptr_t)st->shadow_buf_va, ptr, (uint64_t)decoded_cnt);
-                        pic_copy_ar_slice(
-                            ptr,
-                            (const uint8_t *)(uintptr_t)st->font_gfx_va,
-                            (uint64_t)st->font_gfx_size,
-                            0ULL,
-                            (uint64_t)decoded_cnt);
+                        if (smode == 2U) {
+                            pic_copy_ar_slice(
+                                ptr,
+                                (const uint8_t *)(uintptr_t)st->font_gfx_va,
+                                (uint64_t)st->font_gfx_size,
+                                0ULL,
+                                (uint64_t)decoded_cnt);
+                        }
                         st->swap_stream_off = (uint64_t)decoded_cnt;
                         st->swap_total = bsz;
                         if ((uint64_t)decoded_cnt >= bsz) {
                             __atomic_store_n(&st->swap_done, 1U, __ATOMIC_RELEASE);
                             __atomic_store_n(&st->swap_decoder, 0ULL, __ATOMIC_RELEASE);
-                            pic_gate_log_swap_ok(st, (uint64_t)decoded_cnt, st->font_gfx_size);
+                            pic_gate_log_swap_ok(st, smode, (uint64_t)decoded_cnt, st->font_gfx_size);
                         }
                     }
                 }

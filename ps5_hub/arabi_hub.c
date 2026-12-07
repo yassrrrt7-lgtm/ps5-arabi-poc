@@ -5293,6 +5293,7 @@ static void *bridge_thread_fn(void *arg) {
                                     st_init->swap_decoder = 0ULL;
                                     st_init->swap_stream_off = 0ULL;
                                     st_init->swap_total = 0ULL;
+                                    st_init->swap_mode = 1U; /* Default: Identity Swap (isolation test) */
 
                                     uint64_t ar_va = (arena_rw + sizeof(Rdr2HookState) + 4095ULL) & ~4095ULL;
                                     uint64_t sh_va = (ar_va + (uint64_t)FONT_LIB_EFIGS_AR_GFX_LEN + 4095ULL) & ~4095ULL;
@@ -5861,6 +5862,9 @@ static void *bridge_thread_fn(void *arg) {
                                 }
                             }
                         }
+                    } else if (new_mode_ll >= 20 && new_mode_ll <= 22) {
+                        uint32_t sm = (uint32_t)(new_mode_ll - 20);
+                        mdbg_copyin(gpid, &sm, (intptr_t)(arena_rw + __builtin_offsetof(Rdr2HookState, swap_mode)), sizeof(sm));
                     } else if (new_mode_ll >= 0 && new_mode_ll <= 4) {
                         uint32_t nm = (uint32_t)new_mode_ll;
                         mdbg_copyin(gpid, &nm, (intptr_t)(arena_rw + __builtin_offsetof(Rdr2HookState, mode)), sizeof(nm));
@@ -5882,7 +5886,7 @@ static void *bridge_thread_fn(void *arg) {
                         st_rd->last_open_url[sizeof(st_rd->last_open_url) - 1] = '\0';
                         snprintf(hdr, sizeof(hdr),
                                  "{\"ok\":true,\"auto_hooked_pid\":%d,\"auto_state\":\"%s\",\"auto_tries\":%d,"
-                                 "\"oodle_hits\":%u,\"gate_hits\":%u,\"text_hits\":%u,\"oodle_va\":\"0x%llx\","
+                                 "\"oodle_hits\":%u,\"gate_hits\":%u,\"text_hits\":%u,\"swap_mode\":%u,\"swap_done\":%u,\"oodle_va\":\"0x%llx\","
                                  "\"zlib_hits\":%u,\"zlib_gate_hits\":%u,\"zlib_va\":\"0x%llx\","
                                  "\"font_step_mask\":\"0x%04x\",\"font_attempts\":%u,\"open_any_hits\":%u,\"mtime_hits\":%u,"
                                  "\"release_hits\":%u,\"fwd_open_hits\":%u,\"font_armed\":%u,"
@@ -5893,7 +5897,7 @@ static void *bridge_thread_fn(void *arg) {
                                  "\"reload_done\":%s,\"ptr\":\"0x%llx\",\"flag_6e4690d\":%u,\"flag_6e3a0c0\":%u,"
                                  "\"hash_before\":\"0x%08x\",\"hash_after\":\"0x%08x\",\"last_open_url\":",
                                  (int)ah_pid, autohook_state_name(ah_state), g_ah_tries,
-                                 st_rd->oodle_hits, st_rd->gate_hits, st_rd->text_hits, (unsigned long long)g_rdr2_hook.orig_get_text_va[5],
+                                 st_rd->oodle_hits, st_rd->gate_hits, st_rd->text_hits, st_rd->swap_mode, st_rd->swap_done, (unsigned long long)g_rdr2_hook.orig_get_text_va[5],
                                  st_rd->zlib_hits, st_rd->zlib_gate_hits, (unsigned long long)g_rdr2_hook.orig_get_text_va[6],
                                  (unsigned int)st_rd->font_step_mask, st_rd->font_attempts, st_rd->open_any_hits, st_rd->mtime_hits,
                                  st_rd->release_hits, st_rd->fwd_open_hits, st_rd->font_armed,

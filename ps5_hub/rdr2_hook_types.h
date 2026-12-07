@@ -168,6 +168,8 @@ typedef struct {
     uint64_t swap_stream_off;
     uint64_t swap_total;
     uint64_t swap_target_hash; /* 0 -> default 0x53bd9bae9f5dd870ULL (font_lib_efigs.gfx) */
+    uint32_t swap_mode;        /* 0=read-only, 1=identity swap (shadow_buf->decBuf), 2=AR gfx swap */
+    uint32_t _pad_swap;
 } Rdr2HookState;
 
 #define RDR2_STEP_HOOK_ENTER   (1u << 0)  /* hook entry_2 reached for font_lib_efigs */
