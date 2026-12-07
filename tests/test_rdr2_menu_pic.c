@@ -221,6 +221,35 @@ static void *gate_mt_worker(void *arg) {
     return NULL;
 }
 
+static uint32_t g_mock_zlib_chunk_sz = 128;
+static uint8_t g_mock_zlib_magic[4] = {'C', 'F', 'X', 0x08};
+static int32_t mock_zlib_inflate(uint64_t strm_va, uint64_t flush) {
+    (void)flush;
+    Rdr2ZStreamRaw *zs = (Rdr2ZStreamRaw *)(uintptr_t)strm_va;
+    uint8_t *dst = (uint8_t *)(uintptr_t)zs->next_out;
+    for (uint32_t i = 0; i < g_mock_zlib_chunk_sz; i++) dst[i] = (uint8_t)(0x30 + (i & 0x1F));
+    if (zs->total_out == 0) memcpy(dst, g_mock_zlib_magic, 4);
+    zs->next_out += g_mock_zlib_chunk_sz;
+    zs->total_out += g_mock_zlib_chunk_sz;
+    return 0; /* Z_OK */
+}
+
+static void *zlib_mt_worker(void *arg) {
+    uint64_t id = (uint64_t)(uintptr_t)arg;
+    uint8_t local_dst[64];
+    for (int i = 0; i < 16; i++) {
+        Rdr2ZStreamRaw zs;
+        memset(&zs, 0, sizeof(zs));
+        zs.next_out = (uint64_t)(uintptr_t)local_dst;
+        zs.avail_out = sizeof(local_dst);
+        zs.total_out = 0;
+        memset(local_dst, (int)(0x10 + id), sizeof(local_dst));
+        assert(rdr2_hook_entry_6((uint64_t)(uintptr_t)&zs, 0ULL) == 0);
+        assert(zs.total_out == 64ULL);
+    }
+    return NULL;
+}
+
 int main(void) {
     Rdr2HookState st;
     memset(&st, 0, sizeof(st));
@@ -832,7 +861,7 @@ int main(void) {
         assert(stg.gate_hits == 4U);
         assert(stg.log_count == 4U);
 
-        /* Non-matching magic must increment oodle_hits without logging or mutating dst */
+        /* 5th Oodle call (hit_no == 4 < 5): non-matching magic MUST still log first 4 bytes */
         memset(g_mock_oodle_fill, 0x99, 64);
         g_mock_oodle_fill_len = 64;
         g_mock_oodle_ret = 64;
@@ -840,7 +869,15 @@ int main(void) {
                                  5, 6, 7, 8, 9, 10, 11, 12, 13, 14) == 64);
         assert(stg.oodle_hits == 5U);
         assert(stg.gate_hits == 4U);
-        assert(stg.log_count == 4U);
+        assert(stg.log_count == 5U);
+        assert(strncmp(stg.logs[4].orig, "GATE|magic=99999999|sz=64|dst=512|h=", 36) == 0);
+
+        /* 6th Oodle call (hit_no == 5 >= 5): non-matching magic must increment oodle_hits without logging */
+        assert(rdr2_hook_entry_5(1, 2, (uint64_t)(uintptr_t)dst_buf, sizeof(dst_buf),
+                                 5, 6, 7, 8, 9, 10, 11, 12, 13, 14) == 64);
+        assert(stg.oodle_hits == 6U);
+        assert(stg.gate_hits == 4U);
+        assert(stg.log_count == 5U);
 
         /* Multi-threaded lock-free stress test (4 threads x 16 calls = 64 GATE entries) */
         memset(&stg, 0, sizeof(stg));
@@ -858,9 +895,56 @@ int main(void) {
         for (uint32_t li = 0; li < 64U; li++) {
             assert(strncmp(stg.logs[li].orig, "GATE|magic=32545847|sz=64|dst=64|h=", 35) == 0);
         }
+
+        /* 8. Universal zlib inflate hook (rdr2_hook_entry_6): tot_before==0 & total_out>=16 + 4-thread concurrency */
+        memset(&stg, 0, sizeof(stg));
+        stg.orig_zlib_inflate = (uint64_t)(uintptr_t)mock_zlib_inflate;
+        g_mock_zlib_chunk_sz = 128;
+        memcpy(g_mock_zlib_magic, "RSC8", 4);
+        {
+            uint8_t zbuf[256];
+            Rdr2ZStreamRaw zs;
+            memset(&zs, 0, sizeof(zs));
+            zs.next_out = (uint64_t)(uintptr_t)zbuf;
+            zs.avail_out = sizeof(zbuf);
+            zs.total_out = 0;
+            assert(rdr2_hook_entry_6((uint64_t)(uintptr_t)&zs, 0ULL) == 0);
+            assert(stg.zlib_hits == 1U && stg.zlib_gate_hits == 1U && stg.log_count == 1U);
+            assert(strncmp(stg.logs[0].orig, "ZLIB|magic=52534338|sz=128|h=", 29) == 0);
+
+            /* Subsequent chunk (tot_before == 128 != 0) must NOT log */
+            assert(rdr2_hook_entry_6((uint64_t)(uintptr_t)&zs, 0ULL) == 0);
+            assert(stg.zlib_hits == 2U && stg.zlib_gate_hits == 1U && stg.log_count == 1U);
+
+            /* Small output (< 16 bytes) must NOT log */
+            g_mock_zlib_chunk_sz = 8;
+            memset(&zs, 0, sizeof(zs));
+            zs.next_out = (uint64_t)(uintptr_t)zbuf;
+            zs.avail_out = sizeof(zbuf);
+            assert(rdr2_hook_entry_6((uint64_t)(uintptr_t)&zs, 0ULL) == 0);
+            assert(stg.zlib_hits == 3U && stg.zlib_gate_hits == 1U && stg.log_count == 1U);
+        }
+
+        /* 4-thread zlib stress test */
+        memset(&stg, 0, sizeof(stg));
+        stg.orig_zlib_inflate = (uint64_t)(uintptr_t)mock_zlib_inflate;
+        g_mock_zlib_chunk_sz = 64;
+        memcpy(g_mock_zlib_magic, "CFX\x08", 4);
+        for (int ti = 0; ti < 4; ti++) {
+            assert(pthread_create(&th[ti], NULL, zlib_mt_worker, (void *)(uintptr_t)ti) == 0);
+        }
+        for (int ti = 0; ti < 4; ti++) {
+            pthread_join(th[ti], NULL);
+        }
+        assert(stg.zlib_hits == 64U);
+        assert(stg.zlib_gate_hits == 64U);
+        assert(stg.log_count == 64U);
+        for (uint32_t li = 0; li < 64U; li++) {
+            assert(strncmp(stg.logs[li].orig, "ZLIB|magic=43465808|sz=64|h=", 28) == 0);
+        }
         rdr2_set_state(&st);
     }
 
-    printf("PASS: test_rdr2_menu_pic (GFxStyledText::SetText, Universal Gate v1 14-arg, mode 0/1/2/3/4, 128-entry ring)\n");
+    printf("PASS: test_rdr2_menu_pic (GFxStyledText::SetText, Universal Gate v1 Oodle+zlib 4-thread, mode 0/1/2/3/4, 128-entry ring)\n");
     return 0;
 }

@@ -161,6 +161,10 @@ void _start(void) {
         "nop\n\t"
         "nop\n\t"
         "nop\n\t"
+        "jmp rdr2_hook_entry_6\n\t"
+        "nop\n\t"
+        "nop\n\t"
+        "nop\n\t"
     );
 }
 
@@ -1606,16 +1610,19 @@ static uint64_t pic_gate_fnv1a_64(const uint8_t *dst, uint64_t ret_sz) {
     return h;
 }
 
-static void pic_gate_log_record(Rdr2HookState *st, uint32_t magic_be, uint64_t ret_sz,
-                                uint64_t dst_sz, uint64_t h64) {
+static void pic_gate_log_record(Rdr2HookState *st, const char *tag, uint32_t magic_be,
+                                uint64_t ret_sz, uint64_t dst_sz, int has_dst, uint64_t h64) {
     char msg[RDR2_LOG_STR_MAX];
     size_t pos = 0;
-    pic_append_str(msg, sizeof(msg), &pos, "GATE|magic=");
+    pic_append_str(msg, sizeof(msg), &pos, tag);
+    pic_append_str(msg, sizeof(msg), &pos, "|magic=");
     pic_append_hex_pad(msg, sizeof(msg), &pos, (uint64_t)magic_be, 8);
     pic_append_str(msg, sizeof(msg), &pos, "|sz=");
     pic_append_u64_dec(msg, sizeof(msg), &pos, ret_sz);
-    pic_append_str(msg, sizeof(msg), &pos, "|dst=");
-    pic_append_u64_dec(msg, sizeof(msg), &pos, dst_sz);
+    if (has_dst) {
+        pic_append_str(msg, sizeof(msg), &pos, "|dst=");
+        pic_append_u64_dec(msg, sizeof(msg), &pos, dst_sz);
+    }
     pic_append_str(msg, sizeof(msg), &pos, "|h=");
     pic_append_hex_pad(msg, sizeof(msg), &pos, h64, 16);
     msg[pos] = '\0';
@@ -1647,17 +1654,72 @@ int64_t rdr2_hook_entry_5(
     Rdr2HookState *st = rdr2_get_state();
     if (!st || !st->orig_oodle_decompress) return 0;
 
-    (void)__sync_fetch_and_add(&st->oodle_hits, 1U);
+    uint32_t hit_no = __sync_fetch_and_add(&st->oodle_hits, 1U);
     int64_t ret = ((rdr2_oodle_fn_t)(uintptr_t)st->orig_oodle_decompress)(
         a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
 
     if (ret >= 4 && pic_va_ok(a3)) {
         const uint8_t *dst = (const uint8_t *)(uintptr_t)a3;
         uint32_t magic_be = 0;
-        if (pic_gate_match_magic(dst, &magic_be)) {
+        int matched = pic_gate_match_magic(dst, &magic_be);
+        if (matched) {
             (void)__sync_fetch_and_add(&st->gate_hits, 1U);
+        } else if (hit_no < 5U) {
+            magic_be = ((uint32_t)dst[0] << 24) | ((uint32_t)dst[1] << 16) |
+                       ((uint32_t)dst[2] << 8)  | (uint32_t)dst[3];
+        }
+        if (matched || hit_no < 5U) {
             uint64_t h64 = pic_gate_fnv1a_64(dst, (uint64_t)ret);
-            pic_gate_log_record(st, magic_be, (uint64_t)ret, a4, h64);
+            pic_gate_log_record(st, "GATE", magic_be, (uint64_t)ret, a4, 1, h64);
+        }
+    }
+    return ret;
+}
+
+/* LP64 z_stream layout verified in 0x49b6610 (zlib 1.2.3 inflate):
+ * +0x18 next_out, +0x28 total_out, +0x30 msg, +0x38 state */
+typedef struct {
+    uint64_t next_in;   /* +0x00 */
+    uint32_t avail_in;  /* +0x08 */
+    uint32_t _pad0;     /* +0x0C */
+    uint64_t total_in;  /* +0x10 */
+    uint64_t next_out;  /* +0x18 */
+    uint32_t avail_out; /* +0x20 */
+    uint32_t _pad1;     /* +0x24 */
+    uint64_t total_out; /* +0x28 */
+} Rdr2ZStreamRaw;
+
+typedef int32_t (*rdr2_inflate_fn_t)(uint64_t, uint64_t);
+
+int64_t rdr2_hook_entry_6(uint64_t rdi, uint64_t rsi) {
+    Rdr2HookState *st = rdr2_get_state();
+    if (!st || !st->orig_zlib_inflate) return 0;
+
+    (void)__sync_fetch_and_add(&st->zlib_hits, 1U);
+
+    uint64_t out_before = 0;
+    uint64_t tot_before = 0;
+    int z_ok = pic_va_ok(rdi);
+    if (z_ok) {
+        const Rdr2ZStreamRaw *zs = (const Rdr2ZStreamRaw *)(uintptr_t)rdi;
+        out_before = zs->next_out;
+        tot_before = zs->total_out;
+    }
+
+    int64_t ret = (int64_t)((rdr2_inflate_fn_t)(uintptr_t)st->orig_zlib_inflate)(rdi, rsi);
+
+    if (z_ok && tot_before == 0ULL && pic_va_ok(out_before)) {
+        const Rdr2ZStreamRaw *zs = (const Rdr2ZStreamRaw *)(uintptr_t)rdi;
+        uint64_t tot_after = zs->total_out;
+        if (tot_after >= 16ULL) {
+            const uint8_t *dst = (const uint8_t *)(uintptr_t)out_before;
+            uint32_t magic_be = 0;
+            if (pic_gate_match_magic(dst, &magic_be)) {
+                (void)__sync_fetch_and_add(&st->zlib_gate_hits, 1U);
+                uint64_t chunk_out = tot_after - tot_before;
+                uint64_t h64 = pic_gate_fnv1a_64(dst, chunk_out);
+                pic_gate_log_record(st, "ZLIB", magic_be, chunk_out, 0ULL, 0, h64);
+            }
         }
     }
     return ret;

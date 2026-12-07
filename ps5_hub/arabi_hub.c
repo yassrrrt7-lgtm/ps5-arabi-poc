@@ -1294,12 +1294,12 @@ static struct {
     pid_t pid;
     uint64_t arena_rx;
     uint64_t arena_rw;
-    uint64_t arena_tramp_va[6];
-    uint64_t tramp_va[6];
-    uint64_t orig_get_text_va[6];
-    uint8_t orig_prol[6][16];
-    uint8_t orig_prol_len[6];
-    uint8_t orig_tramp[6][12];
+    uint64_t arena_tramp_va[7];
+    uint64_t tramp_va[7];
+    uint64_t orig_get_text_va[7];
+    uint8_t orig_prol[7][16];
+    uint8_t orig_prol_len[7];
+    uint8_t orig_tramp[7][12];
 } g_rdr2_hook = {0};
 
 static uint64_t json_get_u64_hex(const char *json, const char *key, uint64_t def_val) {
@@ -1532,9 +1532,14 @@ static uint64_t synapse_scan_str_range(
 
 static uint64_t synapse_scan_lea_for_str(
     pid_t pid, uint64_t text_va, uint64_t text_sz, uint64_t str_va,
-    uint8_t *io_buf, uint8_t *prol_out, uint8_t *prol_len_out
+    size_t back_win, uint8_t *io_buf, uint8_t *prol_out, uint8_t *prol_len_out
 ) {
     if (!io_buf || text_sz < 16 || str_va == 0) return 0;
+    if (back_win < 128U) back_win = 128U;
+    if (back_win > 8192U) back_win = 8192U;
+    uint8_t *win = (uint8_t *)malloc(back_win);
+    if (!win) return 0;
+
     uint64_t off = 0;
     while (off < text_sz) {
         size_t to_rd = CHUNK_BUF_SIZE;
@@ -1547,18 +1552,22 @@ static uint64_t synapse_scan_lea_for_str(
                 memcpy(&disp, io_buf + i + 3, 4);
                 uint64_t cur_va = text_va + off + i;
                 if (cur_va + 7ULL + (int64_t)disp == str_va) {
-                    uint64_t win_start = (cur_va > 128ULL) ? (cur_va - 128ULL) : text_va;
+                    uint64_t win_start = (cur_va > text_va + back_win) ? (cur_va - back_win) : text_va;
                     size_t win_sz = (size_t)(cur_va - win_start);
-                    uint8_t win[128];
-                    if (win_sz >= 8 && win_sz <= sizeof(win) &&
+                    if (win_sz >= 8 && win_sz <= back_win &&
                         mdbg_copyout(pid, (intptr_t)win_start, win, win_sz) == 0) {
                         for (size_t k = win_sz - 6; ; k--) {
                             if (win[k] == 0x55 && win[k + 1] == 0x48 && win[k + 2] == 0x89 && win[k + 3] == 0xE5) {
-                                uint8_t plen = synapse_safe_prol_len(win + k, win_sz - k);
-                                if (plen >= 6) {
-                                    memcpy(prol_out, win + k, plen);
-                                    *prol_len_out = plen;
-                                    return win_start + k;
+                                int bnd_ok = (back_win <= 128U) || (k == 0) ||
+                                             (win[k - 1] == 0x90 || win[k - 1] == 0xCC || win[k - 1] == 0xC3 || win[k - 1] == 0x00);
+                                if (bnd_ok) {
+                                    uint8_t plen = synapse_safe_prol_len(win + k, win_sz - k);
+                                    if (plen >= 6) {
+                                        memcpy(prol_out, win + k, plen);
+                                        *prol_len_out = plen;
+                                        free(win);
+                                        return win_start + k;
+                                    }
                                 }
                             }
                             if (k == 0) break;
@@ -1570,7 +1579,82 @@ static uint64_t synapse_scan_lea_for_str(
         if (off + to_rd >= text_sz) break;
         off += (to_rd > 8) ? (to_rd - 8) : to_rd;
     }
+    free(win);
     return 0;
+}
+
+static int synapse_find_fn_by_rodata_str(
+    pid_t pid, uint64_t mapbase, const Elf64_Ehdr *eh, const Elf64_Phdr *phdrs, uint64_t first_vaddr,
+    const char *needle, size_t needle_len, size_t back_win,
+    uint8_t *io_buf, uint64_t *fn_va_out, uint64_t *str_va_out, uint8_t *prol_out, uint8_t *prol_len_out
+) {
+    uint64_t str_va = 0;
+    for (int pass = 0; pass < 2 && str_va == 0; pass++) {
+        for (int pi = 0; pi < eh->e_phnum && pi < 64; pi++) {
+            if (phdrs[pi].p_type != PT_LOAD || phdrs[pi].p_memsz == 0) continue;
+            if (!(phdrs[pi].p_flags & PF_R) || (phdrs[pi].p_flags & PF_W)) continue;
+            int is_exec = (phdrs[pi].p_flags & PF_X) ? 1 : 0;
+            if ((pass == 0 && is_exec) || (pass == 1 && !is_exec)) continue;
+            uint64_t seg_va = mapbase + (phdrs[pi].p_vaddr - first_vaddr);
+            uint64_t seg_sz = phdrs[pi].p_filesz ? phdrs[pi].p_filesz : phdrs[pi].p_memsz;
+            str_va = synapse_scan_str_range(pid, seg_va, seg_sz, needle, needle_len, io_buf);
+            if (str_va != 0) break;
+        }
+    }
+    if (str_va != 0) {
+        for (int pi = 0; pi < eh->e_phnum && pi < 64; pi++) {
+            if (phdrs[pi].p_type != PT_LOAD || phdrs[pi].p_memsz == 0) continue;
+            if (!(phdrs[pi].p_flags & PF_X)) continue;
+            uint64_t seg_va = mapbase + (phdrs[pi].p_vaddr - first_vaddr);
+            uint64_t seg_sz = phdrs[pi].p_filesz ? phdrs[pi].p_filesz : phdrs[pi].p_memsz;
+            uint64_t fn = synapse_scan_lea_for_str(pid, seg_va, seg_sz, str_va, back_win, io_buf, prol_out, prol_len_out);
+            if (fn != 0) {
+                *fn_va_out = fn;
+                *str_va_out = str_va;
+                return 0;
+            }
+        }
+    }
+    int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
+    size_t vmsz = 0;
+    if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) == 0 && vmsz > 0) {
+        void *vmbuf = malloc(vmsz);
+        if (vmbuf) {
+            if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
+                if (str_va == 0) {
+                    for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz;) {
+                        struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+                        if (kve->kve_structsize <= 0) break;
+                        vp += kve->kve_structsize;
+                        if (!(kve->kve_protection & KVME_PROT_READ) || (kve->kve_protection & KVME_PROT_WRITE)) continue;
+                        uint64_t ssz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
+                        if (ssz == 0 || ssz > 32ULL * 1024 * 1024) continue;
+                        str_va = synapse_scan_str_range(pid, kve->kve_start, ssz, needle, needle_len, io_buf);
+                        if (str_va != 0) break;
+                    }
+                }
+                if (str_va != 0) {
+                    for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz;) {
+                        struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+                        if (kve->kve_structsize <= 0) break;
+                        vp += kve->kve_structsize;
+                        if (!(kve->kve_protection & KVME_PROT_EXEC)) continue;
+                        uint64_t ssz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
+                        if (ssz == 0 || ssz > 128ULL * 1024 * 1024) continue;
+                        uint64_t fn = synapse_scan_lea_for_str(pid, kve->kve_start, ssz, str_va, back_win, io_buf, prol_out, prol_len_out);
+                        if (fn != 0) {
+                            free(vmbuf);
+                            *fn_va_out = fn;
+                            *str_va_out = str_va;
+                            return 0;
+                        }
+                    }
+                }
+            }
+            free(vmbuf);
+        }
+    }
+    return -1;
 }
 
 static int synapse_find_oodle_decompress(
@@ -1585,10 +1669,9 @@ static int synapse_find_oodle_decompress(
     if (used_fallback_out) *used_fallback_out = 0;
 
     static const char OODLE_STR[] = "OodleLZ_Decompress";
-    size_t oodle_str_len = sizeof(OODLE_STR); /* includes NUL */
+    size_t oodle_str_len = sizeof(OODLE_STR);
     uint64_t slide = (mapbase >= 0x400000ULL) ? (mapbase - 0x400000ULL) : 0;
 
-    /* Fast verified check for CUSA08519 (confirms actual string + LEA xref before accepting) */
     if (tid && strncmp(tid, "CUSA08519", 9) == 0) {
         uint64_t fast_fn = 0x457960ULL + slide;
         uint64_t fast_str = 0x5e9c454ULL + slide;
@@ -1622,91 +1705,102 @@ static int synapse_find_oodle_decompress(
         }
     }
 
-    /* Generic detector (any PS4/PS5 game): scan .rodata first, then .text PT_LOAD segments for "OodleLZ_Decompress\0" */
-    uint64_t str_va = 0;
-    for (int pass = 0; pass < 2 && str_va == 0; pass++) {
-        for (int pi = 0; pi < eh->e_phnum && pi < 64; pi++) {
-            if (phdrs[pi].p_type != PT_LOAD || phdrs[pi].p_memsz == 0) continue;
-            if (!(phdrs[pi].p_flags & PF_R) || (phdrs[pi].p_flags & PF_W)) continue;
-            int is_exec = (phdrs[pi].p_flags & PF_X) ? 1 : 0;
-            if ((pass == 0 && is_exec) || (pass == 1 && !is_exec)) continue;
-            uint64_t seg_va = mapbase + (phdrs[pi].p_vaddr - first_vaddr);
-            uint64_t seg_sz = phdrs[pi].p_filesz ? phdrs[pi].p_filesz : phdrs[pi].p_memsz;
-            str_va = synapse_scan_str_range(pid, seg_va, seg_sz, OODLE_STR, oodle_str_len, io_buf);
-            if (str_va != 0) break;
-        }
+    if (synapse_find_fn_by_rodata_str(pid, mapbase, eh, phdrs, first_vaddr,
+                                      OODLE_STR, oodle_str_len, 128U, io_buf,
+                                      fn_va_out, str_va_out, prol_out, prol_len_out) == 0) {
+        return 0;
     }
 
-    if (str_va != 0) {
-        for (int pi = 0; pi < eh->e_phnum && pi < 64; pi++) {
-            if (phdrs[pi].p_type != PT_LOAD || phdrs[pi].p_memsz == 0) continue;
-            if (!(phdrs[pi].p_flags & PF_X)) continue;
-            uint64_t seg_va = mapbase + (phdrs[pi].p_vaddr - first_vaddr);
-            uint64_t seg_sz = phdrs[pi].p_filesz ? phdrs[pi].p_filesz : phdrs[pi].p_memsz;
-            uint64_t fn = synapse_scan_lea_for_str(pid, seg_va, seg_sz, str_va, io_buf, prol_out, prol_len_out);
-            if (fn != 0) {
-                *fn_va_out = fn;
-                *str_va_out = str_va;
+    if (tid && strncmp(tid, "CUSA08519", 9) == 0) {
+        uint64_t fb_va = 0x457960ULL + slide;
+        uint8_t fb[16] = {0};
+        if (mdbg_copyout(pid, (intptr_t)fb_va, fb, sizeof(fb)) == 0 &&
+            fb[0] == 0x55 && fb[1] == 0x48 && fb[2] == 0x89 && fb[3] == 0xE5) {
+            uint8_t plen = synapse_safe_prol_len(fb, sizeof(fb));
+            if (plen >= 6) {
+                memcpy(prol_out, fb, plen);
+                *prol_len_out = plen;
+                *fn_va_out = fb_va;
+                if (used_fallback_out) *used_fallback_out = 1;
                 return 0;
             }
         }
     }
+    return -1;
+}
 
-    /* Fallback across KERN_PROC_VMMAP (e.g. separate oo2core .sprx) */
-    int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
-    size_t vmsz = 0;
-    if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) == 0 && vmsz > 0) {
-        void *vmbuf = malloc(vmsz);
-        if (vmbuf) {
-            if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
-                if (str_va == 0) {
-                    for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz;) {
-                        struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
-                        if (kve->kve_structsize <= 0) break;
-                        vp += kve->kve_structsize;
-                        if (!(kve->kve_protection & KVME_PROT_READ) || (kve->kve_protection & KVME_PROT_WRITE)) continue;
-                        uint64_t ssz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
-                        if (ssz == 0 || ssz > 32ULL * 1024 * 1024) continue;
-                        str_va = synapse_scan_str_range(pid, kve->kve_start, ssz, OODLE_STR, oodle_str_len, io_buf);
-                        if (str_va != 0) break;
-                    }
+static int synapse_find_zlib_inflate(
+    pid_t pid, const char *tid, uint64_t mapbase,
+    const Elf64_Ehdr *eh, const Elf64_Phdr *phdrs, uint64_t first_vaddr,
+    uint8_t *io_buf, uint64_t *fn_va_out, uint64_t *str_va_out,
+    uint8_t *prol_out, uint8_t *prol_len_out, int *used_fallback_out
+) {
+    *fn_va_out = 0;
+    *str_va_out = 0;
+    *prol_len_out = 0;
+    if (used_fallback_out) *used_fallback_out = 0;
+
+    static const char ZLIB_STR1[] = "too many length or distance symbols";
+    static const char ZLIB_STR2[] = "incorrect data check";
+    uint64_t slide = (mapbase >= 0x400000ULL) ? (mapbase - 0x400000ULL) : 0;
+
+    if (tid && strncmp(tid, "CUSA08519", 9) == 0) {
+        uint64_t fast_fn = 0x49b6610ULL + slide;
+        uint64_t fast_lea = 0x49b706eULL + slide;
+        uint64_t fast_str = 0x60c3db9ULL + slide;
+        char sbuf[40] = {0};
+        uint8_t fbuf[16] = {0};
+        uint8_t lbuf[8] = {0};
+        if (mdbg_copyout(pid, (intptr_t)fast_str, sbuf, sizeof(ZLIB_STR1)) == 0 &&
+            memcmp(sbuf, ZLIB_STR1, sizeof(ZLIB_STR1)) == 0 &&
+            mdbg_copyout(pid, (intptr_t)fast_lea, lbuf, 7) == 0 &&
+            (lbuf[0] == 0x48 || lbuf[0] == 0x4C) && lbuf[1] == 0x8D && (lbuf[2] & 0xC7) == 0x05) {
+            int32_t disp = 0;
+            memcpy(&disp, lbuf + 3, 4);
+            if (fast_lea + 7ULL + (int64_t)disp == fast_str &&
+                mdbg_copyout(pid, (intptr_t)fast_fn, fbuf, sizeof(fbuf)) == 0) {
+                if (fbuf[0] == 0xE9 && fbuf[5] == 0x90 && g_rdr2_hook.orig_prol_len[6] >= 6) {
+                    memcpy(prol_out, g_rdr2_hook.orig_prol[6], g_rdr2_hook.orig_prol_len[6]);
+                    *prol_len_out = g_rdr2_hook.orig_prol_len[6];
+                    *fn_va_out = fast_fn;
+                    *str_va_out = fast_str;
+                    return 0;
                 }
-                if (str_va != 0) {
-                    for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz;) {
-                        struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
-                        if (kve->kve_structsize <= 0) break;
-                        vp += kve->kve_structsize;
-                        if (!(kve->kve_protection & KVME_PROT_EXEC)) continue;
-                        uint64_t ssz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
-                        if (ssz == 0 || ssz > 128ULL * 1024 * 1024) continue;
-                        uint64_t fn = synapse_scan_lea_for_str(pid, kve->kve_start, ssz, str_va, io_buf, prol_out, prol_len_out);
-                        if (fn != 0) {
-                            free(vmbuf);
-                            *fn_va_out = fn;
-                            *str_va_out = str_va;
-                            return 0;
-                        }
+                if (fbuf[0] == 0x55 && fbuf[1] == 0x48 && fbuf[2] == 0x89 && fbuf[3] == 0xE5) {
+                    uint8_t plen = synapse_safe_prol_len(fbuf, sizeof(fbuf));
+                    if (plen >= 6) {
+                        memcpy(prol_out, fbuf, plen);
+                        *prol_len_out = plen;
+                        *fn_va_out = fast_fn;
+                        *str_va_out = fast_str;
+                        return 0;
                     }
                 }
             }
-            free(vmbuf);
         }
     }
 
-    /* Temporary CUSA08519-only fallback if string was not directly linked */
+    if (synapse_find_fn_by_rodata_str(pid, mapbase, eh, phdrs, first_vaddr,
+                                      ZLIB_STR1, sizeof(ZLIB_STR1), 8192U, io_buf,
+                                      fn_va_out, str_va_out, prol_out, prol_len_out) == 0 ||
+        synapse_find_fn_by_rodata_str(pid, mapbase, eh, phdrs, first_vaddr,
+                                      ZLIB_STR2, sizeof(ZLIB_STR2), 8192U, io_buf,
+                                      fn_va_out, str_va_out, prol_out, prol_len_out) == 0) {
+        return 0;
+    }
+
     if (tid && strncmp(tid, "CUSA08519", 9) == 0) {
-        uint64_t fb_va = 0x457960ULL + slide;
+        uint64_t fb_va = 0x49b6610ULL + slide;
         uint8_t fb[16] = {0};
-        if (mdbg_copyout(pid, (intptr_t)fb_va, fb, sizeof(fb)) == 0) {
-            if (fb[0] == 0x55 && fb[1] == 0x48 && fb[2] == 0x89 && fb[3] == 0xE5) {
-                uint8_t plen = synapse_safe_prol_len(fb, sizeof(fb));
-                if (plen >= 6) {
-                    memcpy(prol_out, fb, plen);
-                    *prol_len_out = plen;
-                    *fn_va_out = fb_va;
-                    if (used_fallback_out) *used_fallback_out = 1;
-                    return 0;
-                }
+        if (mdbg_copyout(pid, (intptr_t)fb_va, fb, sizeof(fb)) == 0 &&
+            fb[0] == 0x55 && fb[1] == 0x48 && fb[2] == 0x89 && fb[3] == 0xE5) {
+            uint8_t plen = synapse_safe_prol_len(fb, sizeof(fb));
+            if (plen >= 6) {
+                memcpy(prol_out, fb, plen);
+                *prol_len_out = plen;
+                *fn_va_out = fb_va;
+                if (used_fallback_out) *used_fallback_out = 1;
+                return 0;
             }
         }
     }
@@ -4952,7 +5046,15 @@ static void *bridge_thread_fn(void *arg) {
                                 gpid, found_tid, mapbase, &ehdr, phdrs, first_vaddr,
                                 io_buf, &oodle_fn_va, &oodle_str_va, oodle_prol, &oodle_prol_len, &oodle_fb) == 0);
 
-                            /* Find .text tail slack for 12-byte relay (16 bytes aligned) */
+                            uint64_t zlib_fn_va = 0, zlib_str_va = 0;
+                            uint8_t zlib_prol[16] = {0};
+                            uint8_t zlib_prol_len = 0;
+                            int zlib_fb = 0;
+                            int zlib_found = (synapse_find_zlib_inflate(
+                                gpid, found_tid, mapbase, &ehdr, phdrs, first_vaddr,
+                                io_buf, &zlib_fn_va, &zlib_str_va, zlib_prol, &zlib_prol_len, &zlib_fb) == 0);
+
+                            /* Find .text tail slack for 7 x 16-byte relays (112 bytes aligned) */
                             uint64_t tramp_base = 0;
                             for (int pi = 0; pi < ehdr.e_phnum && pi < 64; pi++) {
                                 if (phdrs[pi].p_type == PT_LOAD && (phdrs[pi].p_flags & PF_X)) {
@@ -4960,33 +5062,38 @@ static void *bridge_thread_fn(void *arg) {
                                     uint64_t text_end = seg_va + phdrs[pi].p_memsz;
                                     uint64_t page_end = (text_end + (SYNAPSE_PAGE_SIZE - 1ULL)) & ~(SYNAPSE_PAGE_SIZE - 1ULL);
                                     uint64_t cand = (text_end + 15ULL) & ~15ULL;
-                                    if (cand + 96ULL <= page_end) tramp_base = cand;
+                                    if (cand + 112ULL <= page_end) tramp_base = cand;
                                     break;
                                 }
                             }
 
                             uint64_t arena_tramp_off = (RDR2_MENU_PIC_BLOB_LEN + 15ULL) & ~15ULL;
-                            int arena_fit = (arena_tramp_off + 192ULL <= SYNAPSE_ARENA_RX_SIZE);
+                            int arena_fit = (arena_tramp_off + 224ULL <= SYNAPSE_ARENA_RX_SIZE);
 
-                            if (!oodle_found || oodle_prol_len < 6 || tramp_base == 0 || !arena_fit) {
-                                char resp[384];
+                            if ((!oodle_found && !zlib_found) || tramp_base == 0 || !arena_fit) {
+                                char resp[448];
                                 snprintf(resp, sizeof(resp),
-                                         "{\"ok\":false,\"error\":\"OodleLZ_Decompress/trampoline check failed\","
-                                         "\"oodle_found\":%s,\"oodle_va\":\"0x%llx\",\"prol_len\":%u,\"tramp_va\":\"0x%llx\",\"arena_fit\":%s}\n",
+                                         "{\"ok\":false,\"error\":\"Oodle/zlib/trampoline check failed\","
+                                         "\"oodle_found\":%s,\"oodle_va\":\"0x%llx\",\"zlib_found\":%s,\"zlib_va\":\"0x%llx\","
+                                         "\"tramp_va\":\"0x%llx\",\"arena_fit\":%s}\n",
                                          oodle_found ? "true" : "false", (unsigned long long)oodle_fn_va,
-                                         (unsigned)oodle_prol_len, (unsigned long long)tramp_base,
-                                         arena_fit ? "true" : "false");
+                                         zlib_found ? "true" : "false", (unsigned long long)zlib_fn_va,
+                                         (unsigned long long)tramp_base, arena_fit ? "true" : "false");
                                 send_all(sock, resp, strlen(resp));
                             } else {
                                 uint64_t arena_rx = arena_base;
                                 uint64_t arena_rw = arena_rw_reg;
                                 uint64_t arena_tramp_5 = arena_rx + arena_tramp_off + (5ULL * 32ULL);
+                                uint64_t arena_tramp_6 = arena_rx + arena_tramp_off + (6ULL * 32ULL);
                                 uint64_t tramp_va_5 = tramp_base + (5ULL * 16ULL);
+                                uint64_t tramp_va_6 = tramp_base + (6ULL * 16ULL);
                                 uint64_t entry_va_5 = arena_rx + 0x30ULL;
+                                uint64_t entry_va_6 = arena_rx + 0x38ULL;
 
                                 Rdr2HookState *st_init = (Rdr2HookState *)calloc(1, sizeof(Rdr2HookState));
                                 uint8_t *pic_buf = (uint8_t *)malloc(RDR2_MENU_PIC_BLOB_LEN);
-                                int rw_ok = 0, rx_ok = 0, tramp_ok = 0, patched = 0;
+                                int rw_ok = 0, rx_ok = 0, tramp_ok = 0, patched_cnt = 0;
+                                int target_cnt = (oodle_found ? 1 : 0) + (zlib_found ? 1 : 0);
                                 int arena_prot = 0, rw_prot = 0;
                                 int sigstop_used = 0;
 
@@ -5009,9 +5116,12 @@ static void *bridge_thread_fn(void *arg) {
                                     st_init->text_submode = req_submode;
                                     st_init->arena_rw_base = arena_rw;
                                     st_init->arena_rw_size = rw_total_sz;
-                                    st_init->orig_oodle_decompress = arena_tramp_5;
+                                    st_init->orig_oodle_decompress = oodle_found ? arena_tramp_5 : 0ULL;
+                                    st_init->orig_zlib_inflate = zlib_found ? arena_tramp_6 : 0ULL;
                                     st_init->oodle_hits = 0U;
                                     st_init->gate_hits = 0U;
+                                    st_init->zlib_hits = 0U;
+                                    st_init->zlib_gate_hits = 0U;
 
                                     if (synapse_mdbg_copyin_chunked(gpid, st_init, arena_rw, sizeof(Rdr2HookState)) == 0) {
                                         rw_ok = 1;
@@ -5020,9 +5130,9 @@ static void *bridge_thread_fn(void *arg) {
                                     memcpy(pic_buf, RDR2_MENU_PIC_BLOB, RDR2_MENU_PIC_BLOB_LEN);
                                     memcpy(pic_buf + 8, &arena_rw, sizeof(uint64_t));
 
-                                    uint8_t arena_tramp_buf[192];
+                                    uint8_t arena_tramp_buf[224];
                                     memset(arena_tramp_buf, 0xCC, sizeof(arena_tramp_buf));
-                                    {
+                                    if (oodle_found) {
                                         uint8_t *tp = arena_tramp_buf + (5 * 32);
                                         uint64_t resume_va = oodle_fn_va + (uint64_t)oodle_prol_len;
                                         memcpy(tp, oodle_prol, oodle_prol_len);
@@ -5032,6 +5142,16 @@ static void *bridge_thread_fn(void *arg) {
                                         tp[oodle_prol_len + 10] = 0xFF;
                                         tp[oodle_prol_len + 11] = 0xE0;
                                     }
+                                    if (zlib_found) {
+                                        uint8_t *tp = arena_tramp_buf + (6 * 32);
+                                        uint64_t resume_va = zlib_fn_va + (uint64_t)zlib_prol_len;
+                                        memcpy(tp, zlib_prol, zlib_prol_len);
+                                        tp[zlib_prol_len] = 0x48;
+                                        tp[zlib_prol_len + 1] = 0xB8;
+                                        memcpy(tp + zlib_prol_len + 2, &resume_va, 8);
+                                        tp[zlib_prol_len + 10] = 0xFF;
+                                        tp[zlib_prol_len + 11] = 0xE0;
+                                    }
 
                                     if (rw_ok) {
                                         kernel_set_vmem_protection(gpid, (intptr_t)arena_rx, (size_t)SYNAPSE_ARENA_RX_SIZE, PROT_READ | PROT_WRITE);
@@ -5039,7 +5159,7 @@ static void *bridge_thread_fn(void *arg) {
                                         if (mdbg_copyin(gpid, pic_buf, (intptr_t)arena_rx, RDR2_MENU_PIC_BLOB_LEN) == 0 &&
                                             mdbg_copyin(gpid, arena_tramp_buf, (intptr_t)arena_tramp_0, sizeof(arena_tramp_buf)) == 0) {
                                             uint8_t chk[16] = {0};
-                                            uint8_t tchk[192] = {0};
+                                            uint8_t tchk[224] = {0};
                                             if (mdbg_copyout(gpid, (intptr_t)arena_rx, chk, sizeof(chk)) == 0 &&
                                                 memcmp(chk, pic_buf, sizeof(chk)) == 0 &&
                                                 mdbg_copyout(gpid, (intptr_t)arena_tramp_0, tchk, sizeof(tchk)) == 0 &&
@@ -5057,45 +5177,67 @@ static void *bridge_thread_fn(void *arg) {
                                         }
                                     }
 
-                                    uint8_t orig_tramp_5[12] = {0};
+                                    uint8_t orig_tramp_5[12] = {0}, orig_tramp_6[12] = {0};
                                     if (rx_ok) {
-                                        uint8_t tramp_code[12] = {0x48, 0xB8, 0,0,0,0,0,0,0,0, 0xFF, 0xE0};
-                                        memcpy(tramp_code + 2, &entry_va_5, 8);
-                                        uint8_t tramp_chk[12] = {0};
-                                        if (mdbg_copyout(gpid, (intptr_t)tramp_va_5, orig_tramp_5, 12) == 0 &&
-                                            mdbg_copyin(gpid, tramp_code, (intptr_t)tramp_va_5, 12) == 0 &&
-                                            mdbg_copyout(gpid, (intptr_t)tramp_va_5, tramp_chk, 12) == 0 &&
-                                            memcmp(tramp_code, tramp_chk, 12) == 0) {
-                                            tramp_ok = 1;
+                                        tramp_ok = 1;
+                                        if (oodle_found) {
+                                            uint8_t tc[12] = {0x48, 0xB8, 0,0,0,0,0,0,0,0, 0xFF, 0xE0};
+                                            memcpy(tc + 2, &entry_va_5, 8);
+                                            uint8_t tchk[12] = {0};
+                                            if (mdbg_copyout(gpid, (intptr_t)tramp_va_5, orig_tramp_5, 12) != 0 ||
+                                                mdbg_copyin(gpid, tc, (intptr_t)tramp_va_5, 12) != 0 ||
+                                                mdbg_copyout(gpid, (intptr_t)tramp_va_5, tchk, 12) != 0 ||
+                                                memcmp(tc, tchk, 12) != 0) tramp_ok = 0;
+                                        }
+                                        if (tramp_ok && zlib_found) {
+                                            uint8_t tc[12] = {0x48, 0xB8, 0,0,0,0,0,0,0,0, 0xFF, 0xE0};
+                                            memcpy(tc + 2, &entry_va_6, 8);
+                                            uint8_t tchk[12] = {0};
+                                            if (mdbg_copyout(gpid, (intptr_t)tramp_va_6, orig_tramp_6, 12) != 0 ||
+                                                mdbg_copyin(gpid, tc, (intptr_t)tramp_va_6, 12) != 0 ||
+                                                mdbg_copyout(gpid, (intptr_t)tramp_va_6, tchk, 12) != 0 ||
+                                                memcmp(tc, tchk, 12) != 0) tramp_ok = 0;
                                         }
                                     }
 
                                     if (tramp_ok) {
                                         memset(&g_rdr2_hook, 0, sizeof(g_rdr2_hook));
                                         g_rdr2_hook.pid = gpid;
-                                        g_rdr2_hook.hook_cnt = 6;
-                                        g_rdr2_hook.hook_mask = (1u << 5);
+                                        g_rdr2_hook.hook_cnt = 7;
+                                        g_rdr2_hook.hook_mask = (oodle_found ? (1u << 5) : 0u) | (zlib_found ? (1u << 6) : 0u);
                                         g_rdr2_hook.arena_rx = arena_rx;
                                         g_rdr2_hook.arena_rw = arena_rw;
-                                        g_rdr2_hook.arena_tramp_va[5] = arena_tramp_5;
-                                        g_rdr2_hook.tramp_va[5] = tramp_va_5;
-                                        g_rdr2_hook.orig_get_text_va[5] = oodle_fn_va;
-                                        memcpy(g_rdr2_hook.orig_prol[5], oodle_prol, oodle_prol_len);
-                                        g_rdr2_hook.orig_prol_len[5] = oodle_prol_len;
-                                        memcpy(g_rdr2_hook.orig_tramp[5], orig_tramp_5, 12);
 
-                                        uint8_t detour[16];
-                                        memset(detour, 0x90, sizeof(detour));
-                                        detour[0] = 0xE9;
-                                        int32_t jmp_rel = (int32_t)((int64_t)tramp_va_5 - (int64_t)(oodle_fn_va + 5ULL));
-                                        memcpy(detour + 1, &jmp_rel, 4);
-                                        uint8_t det_chk[16] = {0};
-                                        if (mdbg_copyin(gpid, detour, (intptr_t)oodle_fn_va, oodle_prol_len) == 0 &&
-                                            mdbg_copyout(gpid, (intptr_t)oodle_fn_va, det_chk, oodle_prol_len) == 0 &&
-                                            memcmp(detour, det_chk, oodle_prol_len) == 0) {
-                                            patched = 1;
+                                        struct {
+                                            int en; int slot; uint64_t fn; uint64_t tr; uint64_t atr;
+                                            const uint8_t *pr; uint8_t plen; const uint8_t *otr;
+                                        } slots[2] = {
+                                            {oodle_found, 5, oodle_fn_va, tramp_va_5, arena_tramp_5, oodle_prol, oodle_prol_len, orig_tramp_5},
+                                            {zlib_found,  6, zlib_fn_va,  tramp_va_6, arena_tramp_6, zlib_prol,  zlib_prol_len,  orig_tramp_6}
+                                        };
+                                        for (int si = 0; si < 2; si++) {
+                                            if (!slots[si].en) continue;
+                                            int idx = slots[si].slot;
+                                            g_rdr2_hook.arena_tramp_va[idx] = slots[si].atr;
+                                            g_rdr2_hook.tramp_va[idx] = slots[si].tr;
+                                            g_rdr2_hook.orig_get_text_va[idx] = slots[si].fn;
+                                            memcpy(g_rdr2_hook.orig_prol[idx], slots[si].pr, slots[si].plen);
+                                            g_rdr2_hook.orig_prol_len[idx] = slots[si].plen;
+                                            memcpy(g_rdr2_hook.orig_tramp[idx], slots[si].otr, 12);
+
+                                            uint8_t detour[16];
+                                            memset(detour, 0x90, sizeof(detour));
+                                            detour[0] = 0xE9;
+                                            int32_t jmp_rel = (int32_t)((int64_t)slots[si].tr - (int64_t)(slots[si].fn + 5ULL));
+                                            memcpy(detour + 1, &jmp_rel, 4);
+                                            uint8_t det_chk[16] = {0};
+                                            if (mdbg_copyin(gpid, detour, (intptr_t)slots[si].fn, slots[si].plen) == 0 &&
+                                                mdbg_copyout(gpid, (intptr_t)slots[si].fn, det_chk, slots[si].plen) == 0 &&
+                                                memcmp(detour, det_chk, slots[si].plen) == 0) {
+                                                patched_cnt++;
+                                            }
                                         }
-                                        g_rdr2_hook.active = patched;
+                                        g_rdr2_hook.active = (target_cnt > 0 && patched_cnt == target_cnt);
                                     }
                                 }
 
@@ -5106,21 +5248,21 @@ static void *bridge_thread_fn(void *arg) {
                                 free(st_init);
                                 free(pic_buf);
 
-                                char resp[768];
+                                int all_ok = (target_cnt > 0 && patched_cnt == target_cnt);
+                                char resp[896];
                                 snprintf(resp, sizeof(resp),
-                                         "{\"ok\":%s,\"title_id\":\"%s\",\"pid\":%d,\"gate\":\"universal_oodle_v1\","
+                                         "{\"ok\":%s,\"title_id\":\"%s\",\"pid\":%d,\"gate\":\"universal_oodle_zlib_v1\","
                                          "\"arena_rx\":\"0x%llx\",\"arena_rw\":\"0x%llx\","
                                          "\"rw_ok\":%d,\"rx_ok\":%d,\"tramp_ok\":%d,\"patched_cnt\":%d,"
-                                         "\"oodle_va\":\"0x%llx\",\"oodle_str_va\":\"0x%llx\",\"oodle_fallback\":%d,"
-                                         "\"prol_len\":%u,\"tramp_va\":\"0x%llx\",\"sigstop_used\":%s,"
-                                         "\"mode\":%u,\"pic_bytes\":%zu,\"prologue_patched\":%s}\n",
-                                         patched ? "true" : "false", found_tid, (int)gpid,
+                                         "\"oodle_va\":\"0x%llx\",\"oodle_fb\":%d,\"zlib_va\":\"0x%llx\",\"zlib_fb\":%d,"
+                                         "\"sigstop_used\":%s,\"mode\":%u,\"pic_bytes\":%zu,\"prologue_patched\":%s}\n",
+                                         all_ok ? "true" : "false", found_tid, (int)gpid,
                                          (unsigned long long)arena_rx, (unsigned long long)arena_rw,
-                                         rw_ok, rx_ok, tramp_ok, patched,
-                                         (unsigned long long)oodle_fn_va, (unsigned long long)oodle_str_va, oodle_fb,
-                                         (unsigned)oodle_prol_len, (unsigned long long)tramp_va_5,
+                                         rw_ok, rx_ok, tramp_ok, patched_cnt,
+                                         (unsigned long long)oodle_fn_va, oodle_fb,
+                                         (unsigned long long)zlib_fn_va, zlib_fb,
                                          sigstop_used ? "true" : "false",
-                                         req_mode, RDR2_MENU_PIC_BLOB_LEN, patched ? "true" : "false");
+                                         req_mode, RDR2_MENU_PIC_BLOB_LEN, all_ok ? "true" : "false");
                                 send_all(sock, resp, strlen(resp));
                             }
                         }
@@ -5132,8 +5274,8 @@ static void *bridge_thread_fn(void *arg) {
                     const char *err = "{\"ok\":false,\"error\":\"no active RDR2 hook\"}\n";
                     send_all(sock, err, strlen(err));
                 } else {
-                    int cnt = (g_rdr2_hook.hook_cnt > 0 && g_rdr2_hook.hook_cnt <= 6) ? g_rdr2_hook.hook_cnt : 6;
-                    uint32_t mask = g_rdr2_hook.hook_mask ? g_rdr2_hook.hook_mask : 0x3Fu;
+                    int cnt = (g_rdr2_hook.hook_cnt > 0 && g_rdr2_hook.hook_cnt <= 7) ? g_rdr2_hook.hook_cnt : 7;
+                    uint32_t mask = g_rdr2_hook.hook_mask ? g_rdr2_hook.hook_mask : 0x7Fu;
                     int expected = 0, prol_restored = 0, tramp_restored = 0;
                     int stopped = (kill(g_rdr2_hook.pid, SIGSTOP) == 0);
                     for (int fi = 0; fi < cnt; fi++) {
@@ -5559,6 +5701,7 @@ static void *bridge_thread_fn(void *arg) {
                         snprintf(hdr, sizeof(hdr),
                                  "{\"ok\":true,\"auto_hooked_pid\":%d,\"auto_state\":\"%s\",\"auto_tries\":%d,"
                                  "\"oodle_hits\":%u,\"gate_hits\":%u,\"oodle_va\":\"0x%llx\","
+                                 "\"zlib_hits\":%u,\"zlib_gate_hits\":%u,\"zlib_va\":\"0x%llx\","
                                  "\"font_step_mask\":\"0x%04x\",\"font_attempts\":%u,\"open_any_hits\":%u,\"mtime_hits\":%u,"
                                  "\"release_hits\":%u,\"fwd_open_hits\":%u,\"font_armed\":%u,"
                                  "\"capture_mode\":%u,\"orig_font_captured\":%u,\"orig_font_size\":%u,\"orig_font_addr\":\"0x%llx\","
@@ -5569,6 +5712,7 @@ static void *bridge_thread_fn(void *arg) {
                                  "\"hash_before\":\"0x%08x\",\"hash_after\":\"0x%08x\",\"last_open_url\":",
                                  (int)ah_pid, autohook_state_name(ah_state), g_ah_tries,
                                  st_rd->oodle_hits, st_rd->gate_hits, (unsigned long long)g_rdr2_hook.orig_get_text_va[5],
+                                 st_rd->zlib_hits, st_rd->zlib_gate_hits, (unsigned long long)g_rdr2_hook.orig_get_text_va[6],
                                  (unsigned int)st_rd->font_step_mask, st_rd->font_attempts, st_rd->open_any_hits, st_rd->mtime_hits,
                                  st_rd->release_hits, st_rd->fwd_open_hits, st_rd->font_armed,
                                  st_rd->capture_mode, st_rd->orig_font_captured, st_rd->orig_font_size,

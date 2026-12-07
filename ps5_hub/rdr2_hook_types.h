@@ -151,10 +151,13 @@ typedef struct {
     uint64_t pending_new_mdef;
     volatile uint32_t probe_logged;
     volatile uint32_t load_done;
-    /* --- Universal Decompression Gate v1 (OodleLZ_Decompress) --- */
+    /* --- Universal Decompression Gate v1 (OodleLZ_Decompress + zlib inflate) --- */
     uint64_t orig_oodle_decompress;
     volatile uint32_t oodle_hits;
     volatile uint32_t gate_hits;
+    uint64_t orig_zlib_inflate;
+    volatile uint32_t zlib_hits;
+    volatile uint32_t zlib_gate_hits;
 } Rdr2HookState;
 
 #define RDR2_STEP_HOOK_ENTER   (1u << 0)  /* hook entry_2 reached for font_lib_efigs */
