@@ -671,14 +671,15 @@ int main(void) {
         }
         assert(saw_ok == 1);
 
-        /* Fallback test: p_mgr_global_va = 0 -> must succeed via *(loader_impl + 0x68) + 0x10 */
+        /* Safety test: p_mgr_global_va = 0 -> must defer safely without touching loader_impl + 0x68 */
         impl.count = 1;
         font_arr[0] = 0x11110000ULL;
         font_arr[1] = 0ULL;
         st5.injected_done = 0U;
         st5.p_mgr_global_va = 0ULL;
         assert(rdr2_hook_entry_3((uint64_t)(uintptr_t)mock_ldr, (uint64_t)(uintptr_t)&caller_loc, 0x80041ULL, 0, 0, 0) == 0xCAFEBABEULL);
-        assert(st5.injected_done == 1U && impl.count == 2 && font_arr[0] == 0x33330000ULL && font_arr[1] == 0x11110000ULL);
+        assert(st5.injected_done == 0U && impl.count == 1 && font_arr[0] == 0x11110000ULL);
+        st5.p_mgr_global_va = (uint64_t)(uintptr_t)&p_mgr_global;
 
         /* Failure path: CreateMovie returns MovieDef with NULL data_def -> AR_LOAD_FAIL, GFxFontLib untouched */
         impl.count = 1;
@@ -691,7 +692,7 @@ int main(void) {
         assert(rdr2_hook_entry_3((uint64_t)(uintptr_t)mock_ldr, (uint64_t)(uintptr_t)&caller_loc, 0x80041ULL, 0, 0, 0) == 0xCAFEBABEULL);
         assert(st5.injected_done == 1U);
         assert(st5.in_inject == 0U);
-        assert(g_mock_addfonts_calls == 2);
+        assert(g_mock_addfonts_calls == 1);
         assert(impl.count == 1 && font_arr[0] == 0x11110000ULL);
         int saw_fail = 0;
         for (uint32_t li = 0; li < st5.log_count; li++) {

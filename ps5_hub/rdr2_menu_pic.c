@@ -1062,8 +1062,8 @@ static uint64_t pic_bag_get_fontlib(uint64_t bag_va) {
 
 static void rdr2_try_inject_fontlib(Rdr2HookState *st, uint64_t loader_impl, uint64_t caller_loc_va) {
     if (!st || st->mode == ARABI_MODE_PASSTHROUGH) return;
-    if (!st->font_gfx_va || st->font_gfx_size < 16U) return;
-    if (!st->fn_add_fonts_from || !st->orig_create_movie) return;
+    if (!pic_va_ok(st->font_gfx_va) || st->font_gfx_size < 16U) return;
+    if (!pic_va_ok(st->fn_add_fonts_from) || !pic_va_ok(st->orig_create_movie)) return;
     if (!pic_va_ok(loader_impl)) return;
     if (__atomic_load_n(&st->injected_done, __ATOMIC_ACQUIRE) != 0) return;
 
@@ -1083,14 +1083,6 @@ static void rdr2_try_inject_fontlib(Rdr2HookState *st, uint64_t loader_impl, uin
                     }
                 }
             }
-        }
-    }
-
-    /* Fallback using GFxLoaderImpl->pStateBagImpl (+0x68 -> +0x10), NEVER *(loader_impl + 0x10) GFxLoadStates! */
-    if (!pic_va_ok(p_font_lib)) {
-        uint64_t p_bag_impl = *(const uint64_t *)(uintptr_t)(loader_impl + 0x68ULL);
-        if (pic_va_ok(p_bag_impl)) {
-            p_font_lib = pic_bag_get_fontlib(p_bag_impl + 0x10ULL);
         }
     }
 
