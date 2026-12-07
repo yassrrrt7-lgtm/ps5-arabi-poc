@@ -1761,8 +1761,9 @@ int64_t rdr2_hook_entry_5(
 
         if (pic_va_ok(sbuf) && decBufPos >= 0 && off >= (uint64_t)decBufPos) {
             uint64_t win_base = off - (uint64_t)decBufPos;
-            uint64_t end_need = off + ((decBufAvail > 0) ? (uint64_t)decBufAvail : 0ULL);
-            if (end_need <= ssz) {
+            uint64_t avail_u = (decBufAvail > 0) ? (uint64_t)decBufAvail : 0ULL;
+            if (win_base <= ssz && (uint64_t)decBufPos <= ssz - win_base &&
+                avail_u <= ssz - win_base - (uint64_t)decBufPos) {
                 shadow_decBuf = sbuf + win_base;
                 shadow_ok = 1;
             }
@@ -1775,14 +1776,19 @@ int64_t rdr2_hook_entry_5(
 
         int32_t decoded_cnt = pic_va_ok(out_ptr) ? ((const Rdr2OodleDecodeOut *)(uintptr_t)out_ptr)->decodedCount : 0;
         if (shadow_ok && ((uint32_t)ret != 0U) && decoded_cnt > 0 && pic_va_ok(orig_decBuf) && decBufPos >= 0) {
-            pic_copy_ar_slice(
-                (uint8_t *)(uintptr_t)(orig_decBuf + (uint64_t)decBufPos),
-                (const uint8_t *)(uintptr_t)st->font_gfx_va,
-                (uint64_t)st->font_gfx_size,
-                off,
-                (uint64_t)decoded_cnt);
-            off += (uint64_t)decoded_cnt;
-            st->swap_stream_off = off;
+            uint64_t wr_n = (uint64_t)decoded_cnt;
+            if (decBufAvail > 0 && wr_n > (uint64_t)decBufAvail) wr_n = (uint64_t)decBufAvail;
+            if (off < st->swap_total && wr_n > st->swap_total - off) wr_n = st->swap_total - off;
+            if (wr_n > 0ULL && pic_va_ok(orig_decBuf + (uint64_t)decBufPos)) {
+                pic_copy_ar_slice(
+                    (uint8_t *)(uintptr_t)(orig_decBuf + (uint64_t)decBufPos),
+                    (const uint8_t *)(uintptr_t)st->font_gfx_va,
+                    (uint64_t)st->font_gfx_size,
+                    off,
+                    wr_n);
+                off += wr_n;
+                st->swap_stream_off = off;
+            }
         }
         if (((uint32_t)ret == 0U) || decoded_cnt <= 0 || off >= st->swap_total || !shadow_ok) {
             __atomic_store_n(&st->swap_done, 1U, __ATOMIC_RELEASE);

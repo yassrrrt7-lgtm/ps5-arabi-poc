@@ -211,6 +211,12 @@ static int64_t mock_oodle_decode_some(
             if (memcmp(base_ptr, g_mock_oodle_orig_stream, cur_off) != 0) {
                 g_mock_oodle_lz_dict_ok = 0;
             }
+            /* Simulate Oodle reading a back-reference at decBuf + decBufPos - dist (dist = cur_off) */
+            volatile uint8_t probe_first = *((const uint8_t *)(uintptr_t)(decBuf + (uint64_t)decBufPos - cur_off));
+            volatile uint8_t probe_last  = *((const uint8_t *)(uintptr_t)(decBuf + (uint64_t)decBufPos - 1ULL));
+            if (probe_first != g_mock_oodle_orig_stream[0] || probe_last != g_mock_oodle_orig_stream[cur_off - 1ULL]) {
+                g_mock_oodle_lz_dict_ok = 0;
+            }
         }
         size_t n = (size_t)g_mock_oodle_dec_cnt;
         memcpy((uint8_t *)(uintptr_t)decBuf + (size_t)decBufPos, g_mock_oodle_orig_stream + cur_off, n);
