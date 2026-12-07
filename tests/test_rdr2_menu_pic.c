@@ -174,40 +174,53 @@ static uint64_t mock_inject_create_movie(uint64_t rdi, uint64_t rsi, uint64_t rd
     return 0xCAFEBABEULL;
 }
 
-static uint64_t g_mock_oodle_last_args[14];
+static uint64_t g_mock_oodle_last_args[12];
 static uint8_t g_mock_oodle_fill[4096];
 static size_t g_mock_oodle_fill_len = 0;
-static int64_t g_mock_oodle_ret = 0;
+static int32_t g_mock_oodle_dec_cnt = 0;
+static int32_t g_mock_oodle_comp_used = 77;
+static int64_t g_mock_oodle_ret = 1;
 
-static int64_t mock_oodle_decompress(
-    uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
-    uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8,
-    uint64_t a9, uint64_t a10, uint64_t a11, uint64_t a12,
-    uint64_t a13, uint64_t a14) {
-    g_mock_oodle_last_args[0] = a1; g_mock_oodle_last_args[1] = a2;
-    g_mock_oodle_last_args[2] = a3; g_mock_oodle_last_args[3] = a4;
-    g_mock_oodle_last_args[4] = a5; g_mock_oodle_last_args[5] = a6;
-    g_mock_oodle_last_args[6] = a7; g_mock_oodle_last_args[7] = a8;
-    g_mock_oodle_last_args[8] = a9; g_mock_oodle_last_args[9] = a10;
-    g_mock_oodle_last_args[10] = a11; g_mock_oodle_last_args[11] = a12;
-    g_mock_oodle_last_args[12] = a13; g_mock_oodle_last_args[13] = a14;
-    if (a3 && g_mock_oodle_fill_len > 0) {
-        size_t n = (g_mock_oodle_fill_len <= (size_t)a4) ? g_mock_oodle_fill_len : (size_t)a4;
-        memcpy((void *)(uintptr_t)a3, g_mock_oodle_fill, n);
+static int64_t mock_oodle_decode_some(
+    uint64_t decoder, uint64_t out_ptr, uint64_t decBuf, int64_t decBufPos,
+    int64_t decBufferSize, int64_t decBufAvail, uint64_t compBuf, int64_t compAvail,
+    uint64_t fuzzSafe, uint64_t checkCRC, uint64_t verbosity, uint64_t threadPhase) {
+    g_mock_oodle_last_args[0] = decoder;
+    g_mock_oodle_last_args[1] = out_ptr;
+    g_mock_oodle_last_args[2] = decBuf;
+    g_mock_oodle_last_args[3] = (uint64_t)decBufPos;
+    g_mock_oodle_last_args[4] = (uint64_t)decBufferSize;
+    g_mock_oodle_last_args[5] = (uint64_t)decBufAvail;
+    g_mock_oodle_last_args[6] = compBuf;
+    g_mock_oodle_last_args[7] = (uint64_t)compAvail;
+    g_mock_oodle_last_args[8] = fuzzSafe;
+    g_mock_oodle_last_args[9] = checkCRC;
+    g_mock_oodle_last_args[10] = verbosity;
+    g_mock_oodle_last_args[11] = threadPhase;
+    if (decBuf && g_mock_oodle_fill_len > 0 && decBufPos >= 0) {
+        size_t n = (g_mock_oodle_fill_len <= (size_t)decBufAvail) ? g_mock_oodle_fill_len : (size_t)decBufAvail;
+        memcpy((uint8_t *)(uintptr_t)decBuf + (size_t)decBufPos, g_mock_oodle_fill, n);
+    }
+    if (out_ptr) {
+        Rdr2OodleDecodeOut *out = (Rdr2OodleDecodeOut *)(uintptr_t)out_ptr;
+        out->decodedCount = g_mock_oodle_dec_cnt;
+        out->compBufUsed = g_mock_oodle_comp_used;
     }
     return g_mock_oodle_ret;
 }
 
-static int64_t mock_oodle_mt(
-    uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
-    uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8,
-    uint64_t a9, uint64_t a10, uint64_t a11, uint64_t a12,
-    uint64_t a13, uint64_t a14) {
-    (void)a1; (void)a2; (void)a5; (void)a6; (void)a7; (void)a8;
-    (void)a9; (void)a10; (void)a11; (void)a12; (void)a13; (void)a14;
-    uint8_t *dst = (uint8_t *)(uintptr_t)a3;
+static int64_t mock_oodle_decodesome_mt(
+    uint64_t decoder, uint64_t out_ptr, uint64_t decBuf, int64_t decBufPos,
+    int64_t decBufferSize, int64_t decBufAvail, uint64_t compBuf, int64_t compAvail,
+    uint64_t fuzzSafe, uint64_t checkCRC, uint64_t verbosity, uint64_t threadPhase) {
+    (void)decoder; (void)decBufferSize; (void)compBuf; (void)compAvail;
+    (void)fuzzSafe; (void)checkCRC; (void)verbosity; (void)threadPhase;
+    uint8_t *dst = (uint8_t *)(uintptr_t)decBuf + (size_t)decBufPos;
     dst[0] = '2'; dst[1] = 'T'; dst[2] = 'X'; dst[3] = 'G';
-    return (int64_t)a4;
+    Rdr2OodleDecodeOut *out = (Rdr2OodleDecodeOut *)(uintptr_t)out_ptr;
+    out->decodedCount = (int32_t)decBufAvail;
+    out->compBufUsed = 33;
+    return 1;
 }
 
 static void *gate_mt_worker(void *arg) {
@@ -215,8 +228,14 @@ static void *gate_mt_worker(void *arg) {
     uint8_t local_dst[64];
     memset(local_dst, (int)(0x20 + id), sizeof(local_dst));
     for (int i = 0; i < 16; i++) {
-        assert(rdr2_hook_entry_5(1, 2, (uint64_t)(uintptr_t)local_dst, sizeof(local_dst),
-                                 5, 6, 7, 8, 9, 10, 11, 12, 13, 14) == (int64_t)sizeof(local_dst));
+        Rdr2OodleDecodeOut out = {0, 0};
+        assert(rdr2_hook_entry_5(1, (uint64_t)(uintptr_t)&out,
+                                 (uint64_t)(uintptr_t)local_dst, 0,
+                                 262144, (int64_t)sizeof(local_dst),
+                                 7, 8, 9, 10, 11, 12) == 1);
+        assert(out.decodedCount == (int32_t)sizeof(local_dst));
+        assert(out.compBufUsed == 33);
+        assert(local_dst[0] == '2' && local_dst[1] == 'T' && local_dst[2] == 'X' && local_dst[3] == 'G');
     }
     return NULL;
 }
@@ -819,11 +838,11 @@ int main(void) {
     assert(st.log_count == RDR2_LOG_CAP);
     assert(st.log_write_idx >= 150);
 
-    /* 7. Universal Decompression Gate v1 (14-arg OodleLZ_Decompress, GFX/2TXG/OTTO/.locres, thread-safety) */
+    /* 7. Universal Decompression Gate v2 (12-arg OodleLZDecoder_DecodeSome, decBufPos==0 / >0, GFX/2TXG/OTTO/.locres, first-8 RAW, 4-thread) */
     {
         Rdr2HookState stg;
         memset(&stg, 0, sizeof(stg));
-        stg.orig_oodle_decompress = (uint64_t)(uintptr_t)mock_oodle_decompress;
+        stg.orig_oodle_decompress = (uint64_t)(uintptr_t)mock_oodle_decode_some;
         rdr2_set_state(&stg);
 
         uint8_t dst_buf[512];
@@ -838,50 +857,87 @@ int main(void) {
             memset(g_mock_oodle_fill, (uint8_t)(0x41 + mi), 300);
             memcpy(g_mock_oodle_fill, magics[mi], 4);
             g_mock_oodle_fill_len = 300;
-            g_mock_oodle_ret = 300;
+            g_mock_oodle_dec_cnt = 300;
+            g_mock_oodle_comp_used = 123 + mi;
+            g_mock_oodle_ret = 1;
             memset(dst_buf, 0, sizeof(dst_buf));
+            Rdr2OodleDecodeOut out = {0, 0};
 
             int64_t r = rdr2_hook_entry_5(
-                0xA1, 0xA2, (uint64_t)(uintptr_t)dst_buf, sizeof(dst_buf),
-                0xA5, 0xA6, 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC, 0xAD, 0xAE);
-            assert(r == 300);
+                0xA1, (uint64_t)(uintptr_t)&out, (uint64_t)(uintptr_t)dst_buf, 0,
+                262144, (int64_t)sizeof(dst_buf), 0xA7, 0xA8, 0xA9, 0xAA, 0xAB, 0xAC);
+            assert(r == 1);
+            assert(out.decodedCount == 300 && out.compBufUsed == 123 + mi);
             assert(g_mock_oodle_last_args[0] == 0xA1 && g_mock_oodle_last_args[6] == 0xA7 &&
-                   g_mock_oodle_last_args[13] == 0xAE);
+                   g_mock_oodle_last_args[11] == 0xAC);
             assert(memcmp(dst_buf, g_mock_oodle_fill, 300) == 0);
 
             uint64_t eh = 14695981039346656037ULL;
             for (int k = 0; k < 256; k++) { eh ^= dst_buf[k]; eh *= 1099511628211ULL; }
             for (int b = 0; b < 8; b++) { eh ^= ((uint64_t)300 >> (b * 8)) & 0xFFULL; eh *= 1099511628211ULL; }
-            char expect_log[128];
-            snprintf(expect_log, sizeof(expect_log), "GATE|magic=%s|sz=300|dst=512|h=%016llx",
+            char expect_dec[128], expect_raw[128];
+            snprintf(expect_dec, sizeof(expect_dec), "DEC|magic=%s|out=300|bsz=262144|h=%016llx",
                      expect_hex[mi], (unsigned long long)eh);
-            assert(strcmp(stg.logs[mi].orig, expect_log) == 0);
+            snprintf(expect_raw, sizeof(expect_raw), "RAW|magic=%s|out=300|bsz=262144",
+                     expect_hex[mi]);
+            assert(strcmp(stg.logs[mi * 2].orig, expect_dec) == 0);
+            assert(strcmp(stg.logs[mi * 2 + 1].orig, expect_raw) == 0);
         }
         assert(stg.oodle_hits == 4U);
         assert(stg.gate_hits == 4U);
-        assert(stg.log_count == 4U);
+        assert(stg.oodle_raw_hits == 4U);
+        assert(stg.log_count == 8U);
 
-        /* 5th Oodle call (hit_no == 4 < 5): non-matching magic MUST still log first 4 bytes */
-        memset(g_mock_oodle_fill, 0x99, 64);
-        g_mock_oodle_fill_len = 64;
-        g_mock_oodle_ret = 64;
-        assert(rdr2_hook_entry_5(1, 2, (uint64_t)(uintptr_t)dst_buf, sizeof(dst_buf),
-                                 5, 6, 7, 8, 9, 10, 11, 12, 13, 14) == 64);
-        assert(stg.oodle_hits == 5U);
+        /* decBufPos > 0 must NOT log DEC or RAW and must NOT increment gate_hits or oodle_raw_hits */
+        {
+            Rdr2OodleDecodeOut out = {0, 0};
+            memset(g_mock_oodle_fill, 0x55, 64);
+            memcpy(g_mock_oodle_fill, "GFX\x08", 4);
+            g_mock_oodle_fill_len = 64;
+            g_mock_oodle_dec_cnt = 64;
+            g_mock_oodle_ret = 1;
+            assert(rdr2_hook_entry_5(1, (uint64_t)(uintptr_t)&out, (uint64_t)(uintptr_t)dst_buf, 128,
+                                     262144, 256, 7, 8, 9, 10, 11, 12) == 1);
+            assert(stg.oodle_hits == 5U);
+            assert(stg.gate_hits == 4U);
+            assert(stg.oodle_raw_hits == 4U);
+            assert(stg.log_count == 8U);
+        }
+
+        /* decodedCount < 16 or ret == 0 must NOT log */
+        {
+            Rdr2OodleDecodeOut out = {0, 0};
+            g_mock_oodle_dec_cnt = 12;
+            g_mock_oodle_ret = 1;
+            assert(rdr2_hook_entry_5(1, (uint64_t)(uintptr_t)&out, (uint64_t)(uintptr_t)dst_buf, 0,
+                                     262144, 256, 7, 8, 9, 10, 11, 12) == 1);
+            g_mock_oodle_dec_cnt = 64;
+            g_mock_oodle_ret = 0;
+            assert(rdr2_hook_entry_5(1, (uint64_t)(uintptr_t)&out, (uint64_t)(uintptr_t)dst_buf, 0,
+                                     262144, 256, 7, 8, 9, 10, 11, 12) == 0);
+            assert(stg.oodle_hits == 7U && stg.gate_hits == 4U && stg.oodle_raw_hits == 4U && stg.log_count == 8U);
+        }
+
+        /* Next 4 non-matching calls fill raw_no 4..7 -> RAW| logged; 9th non-matching call -> NOT logged */
+        for (int ri = 0; ri < 5; ri++) {
+            Rdr2OodleDecodeOut out = {0, 0};
+            memset(g_mock_oodle_fill, (uint8_t)(0x80 + ri), 64);
+            g_mock_oodle_fill_len = 64;
+            g_mock_oodle_dec_cnt = 64;
+            g_mock_oodle_ret = 1;
+            assert(rdr2_hook_entry_5(1, (uint64_t)(uintptr_t)&out, (uint64_t)(uintptr_t)dst_buf, 0,
+                                     65536, 256, 7, 8, 9, 10, 11, 12) == 1);
+        }
+        assert(stg.oodle_hits == 12U);
         assert(stg.gate_hits == 4U);
-        assert(stg.log_count == 5U);
-        assert(strncmp(stg.logs[4].orig, "GATE|magic=99999999|sz=64|dst=512|h=", 36) == 0);
+        assert(stg.oodle_raw_hits == 8U);
+        assert(stg.log_count == 12U);
+        assert(strcmp(stg.logs[8].orig, "RAW|magic=80808080|out=64|bsz=65536") == 0);
+        assert(strcmp(stg.logs[11].orig, "RAW|magic=83838383|out=64|bsz=65536") == 0);
 
-        /* 6th Oodle call (hit_no == 5 >= 5): non-matching magic must increment oodle_hits without logging */
-        assert(rdr2_hook_entry_5(1, 2, (uint64_t)(uintptr_t)dst_buf, sizeof(dst_buf),
-                                 5, 6, 7, 8, 9, 10, 11, 12, 13, 14) == 64);
-        assert(stg.oodle_hits == 6U);
-        assert(stg.gate_hits == 4U);
-        assert(stg.log_count == 5U);
-
-        /* Multi-threaded lock-free stress test (4 threads x 16 calls = 64 GATE entries) */
+        /* Multi-threaded lock-free stress test (4 threads x 16 calls = 64 DEC + 8 RAW = 72 entries) */
         memset(&stg, 0, sizeof(stg));
-        stg.orig_oodle_decompress = (uint64_t)(uintptr_t)mock_oodle_mt;
+        stg.orig_oodle_decompress = (uint64_t)(uintptr_t)mock_oodle_decodesome_mt;
         pthread_t th[4];
         for (int ti = 0; ti < 4; ti++) {
             assert(pthread_create(&th[ti], NULL, gate_mt_worker, (void *)(uintptr_t)ti) == 0);
@@ -891,10 +947,15 @@ int main(void) {
         }
         assert(stg.oodle_hits == 64U);
         assert(stg.gate_hits == 64U);
-        assert(stg.log_count == 64U);
-        for (uint32_t li = 0; li < 64U; li++) {
-            assert(strncmp(stg.logs[li].orig, "GATE|magic=32545847|sz=64|dst=64|h=", 35) == 0);
+        assert(stg.oodle_raw_hits >= 8U);
+        assert(stg.log_count == 72U);
+        uint32_t dec_seen = 0, raw_seen = 0;
+        for (uint32_t li = 0; li < 72U; li++) {
+            if (strncmp(stg.logs[li].orig, "DEC|magic=32545847|out=64|bsz=262144|h=", 39) == 0) dec_seen++;
+            else if (strcmp(stg.logs[li].orig, "RAW|magic=32545847|out=64|bsz=262144") == 0) raw_seen++;
+            else assert(0 && "unexpected log entry in DecodeSome MT test");
         }
+        assert(dec_seen == 64U && raw_seen == 8U);
 
         /* 8. Universal zlib inflate hook (rdr2_hook_entry_6): tot_before==0 & total_out>=16 + 4-thread concurrency */
         memset(&stg, 0, sizeof(stg));
@@ -945,6 +1006,6 @@ int main(void) {
         rdr2_set_state(&st);
     }
 
-    printf("PASS: test_rdr2_menu_pic (GFxStyledText::SetText, Universal Gate v1 Oodle+zlib 4-thread, mode 0/1/2/3/4, 128-entry ring)\n");
+    printf("PASS: test_rdr2_menu_pic (GFxStyledText::SetText, Universal Gate v2 DecodeSome 12-arg + zlib 4-thread, mode 0/1/2/3/4, 128-entry ring)\n");
     return 0;
 }

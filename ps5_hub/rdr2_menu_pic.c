@@ -1551,12 +1551,26 @@ uint64_t rdr2_hook_entry(uint64_t rdi, uint64_t rsi, uint64_t rdx,
     return rdr2_hook_entry_0(rdi, rsi, rdx, rcx, r8, r9);
 }
 
-/* ===== Universal Decompression Gate v1 (OodleLZ_Decompress 14-arg hook, 100% read-only) ===== */
-typedef int64_t (*rdr2_oodle_fn_t)(
-    uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
-    uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8,
-    uint64_t a9, uint64_t a10, uint64_t a11, uint64_t a12,
-    uint64_t a13, uint64_t a14);
+/* ===== Universal Decompression Gate v2 (OodleLZDecoder_DecodeSome 12-arg hook, 100% read-only) ===== */
+typedef struct {
+    int32_t decodedCount; /* +0x00 (verified: movsxd rax, DWORD PTR [rbp-0xb0] @ 0x457d97 & [rbp-0x40] @ 0x49e9eb8) */
+    int32_t compBufUsed;  /* +0x04 (verified: movsxd rsi, DWORD PTR [rbp-0x3c] @ 0x49e9eb4) */
+} Rdr2OodleDecodeOut;
+
+typedef int64_t (*rdr2_oodle_decodesome_fn_t)(
+    uint64_t decoder,       /* rdi */
+    uint64_t out_ptr,       /* rsi -> Rdr2OodleDecodeOut* */
+    uint64_t decBuf,        /* rdx */
+    int64_t  decBufPos,     /* rcx */
+    int64_t  decBufferSize, /* r8  */
+    int64_t  decBufAvail,   /* r9  */
+    uint64_t compBuf,       /* stack 1 */
+    int64_t  compAvail,     /* stack 2 */
+    uint64_t fuzzSafe,      /* stack 3 */
+    uint64_t checkCRC,      /* stack 4 */
+    uint64_t verbosity,     /* stack 5 */
+    uint64_t threadPhase    /* stack 6 */
+);
 
 static void pic_append_hex_pad(char *dst, size_t cap, size_t *pos, uint64_t v, int width) {
     static const char hex[] = "0123456789abcdef";
@@ -1610,26 +1624,10 @@ static uint64_t pic_gate_fnv1a_64(const uint8_t *dst, uint64_t ret_sz) {
     return h;
 }
 
-static void pic_gate_log_record(Rdr2HookState *st, const char *tag, uint32_t magic_be,
-                                uint64_t ret_sz, uint64_t dst_sz, int has_dst, uint64_t h64) {
-    char msg[RDR2_LOG_STR_MAX];
-    size_t pos = 0;
-    pic_append_str(msg, sizeof(msg), &pos, tag);
-    pic_append_str(msg, sizeof(msg), &pos, "|magic=");
-    pic_append_hex_pad(msg, sizeof(msg), &pos, (uint64_t)magic_be, 8);
-    pic_append_str(msg, sizeof(msg), &pos, "|sz=");
-    pic_append_u64_dec(msg, sizeof(msg), &pos, ret_sz);
-    if (has_dst) {
-        pic_append_str(msg, sizeof(msg), &pos, "|dst=");
-        pic_append_u64_dec(msg, sizeof(msg), &pos, dst_sz);
-    }
-    pic_append_str(msg, sizeof(msg), &pos, "|h=");
-    pic_append_hex_pad(msg, sizeof(msg), &pos, h64, 16);
-    msg[pos] = '\0';
-
+static void pic_ring_append_lockfree(Rdr2HookState *st, uint32_t hash32, const char *msg) {
     uint32_t widx = __sync_fetch_and_add(&st->log_write_idx, 1U);
     uint32_t idx = widx % RDR2_LOG_CAP;
-    st->logs[idx].hash = (uint32_t)(h64 ^ (h64 >> 32));
+    st->logs[idx].hash = hash32;
     st->logs[idx].seen_count = 1U;
     size_t k = 0;
     while (k + 1 < RDR2_LOG_STR_MAX && msg[k]) {
@@ -1646,31 +1644,89 @@ static void pic_gate_log_record(Rdr2HookState *st, const char *tag, uint32_t mag
     }
 }
 
+static void pic_gate_log_record(Rdr2HookState *st, const char *tag, uint32_t magic_be,
+                                uint64_t ret_sz, uint64_t dst_sz, int has_dst, uint64_t h64) {
+    char msg[RDR2_LOG_STR_MAX];
+    size_t pos = 0;
+    pic_append_str(msg, sizeof(msg), &pos, tag);
+    pic_append_str(msg, sizeof(msg), &pos, "|magic=");
+    pic_append_hex_pad(msg, sizeof(msg), &pos, (uint64_t)magic_be, 8);
+    pic_append_str(msg, sizeof(msg), &pos, "|sz=");
+    pic_append_u64_dec(msg, sizeof(msg), &pos, ret_sz);
+    if (has_dst) {
+        pic_append_str(msg, sizeof(msg), &pos, "|dst=");
+        pic_append_u64_dec(msg, sizeof(msg), &pos, dst_sz);
+    }
+    pic_append_str(msg, sizeof(msg), &pos, "|h=");
+    pic_append_hex_pad(msg, sizeof(msg), &pos, h64, 16);
+    msg[pos] = '\0';
+    pic_ring_append_lockfree(st, (uint32_t)(h64 ^ (h64 >> 32)), msg);
+}
+
+static void pic_gate_log_dec(Rdr2HookState *st, uint32_t magic_be,
+                             uint64_t decoded_cnt, uint64_t bsz, uint64_t h64) {
+    char msg[RDR2_LOG_STR_MAX];
+    size_t pos = 0;
+    pic_append_str(msg, sizeof(msg), &pos, "DEC|magic=");
+    pic_append_hex_pad(msg, sizeof(msg), &pos, (uint64_t)magic_be, 8);
+    pic_append_str(msg, sizeof(msg), &pos, "|out=");
+    pic_append_u64_dec(msg, sizeof(msg), &pos, decoded_cnt);
+    pic_append_str(msg, sizeof(msg), &pos, "|bsz=");
+    pic_append_u64_dec(msg, sizeof(msg), &pos, bsz);
+    pic_append_str(msg, sizeof(msg), &pos, "|h=");
+    pic_append_hex_pad(msg, sizeof(msg), &pos, h64, 16);
+    msg[pos] = '\0';
+    pic_ring_append_lockfree(st, (uint32_t)(h64 ^ (h64 >> 32)), msg);
+}
+
+static void pic_gate_log_raw(Rdr2HookState *st, uint32_t magic_be,
+                             uint64_t decoded_cnt, uint64_t bsz) {
+    char msg[RDR2_LOG_STR_MAX];
+    size_t pos = 0;
+    pic_append_str(msg, sizeof(msg), &pos, "RAW|magic=");
+    pic_append_hex_pad(msg, sizeof(msg), &pos, (uint64_t)magic_be, 8);
+    pic_append_str(msg, sizeof(msg), &pos, "|out=");
+    pic_append_u64_dec(msg, sizeof(msg), &pos, decoded_cnt);
+    pic_append_str(msg, sizeof(msg), &pos, "|bsz=");
+    pic_append_u64_dec(msg, sizeof(msg), &pos, bsz);
+    msg[pos] = '\0';
+    pic_ring_append_lockfree(st, magic_be ^ (uint32_t)decoded_cnt, msg);
+}
+
 int64_t rdr2_hook_entry_5(
-    uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
-    uint64_t a5, uint64_t a6, uint64_t a7, uint64_t a8,
-    uint64_t a9, uint64_t a10, uint64_t a11, uint64_t a12,
-    uint64_t a13, uint64_t a14) {
+    uint64_t decoder, uint64_t out_ptr, uint64_t decBuf, int64_t decBufPos,
+    int64_t decBufferSize, int64_t decBufAvail, uint64_t compBuf, int64_t compAvail,
+    uint64_t fuzzSafe, uint64_t checkCRC, uint64_t verbosity, uint64_t threadPhase) {
     Rdr2HookState *st = rdr2_get_state();
     if (!st || !st->orig_oodle_decompress) return 0;
 
-    uint32_t hit_no = __sync_fetch_and_add(&st->oodle_hits, 1U);
-    int64_t ret = ((rdr2_oodle_fn_t)(uintptr_t)st->orig_oodle_decompress)(
-        a1, a2, a3, a4, a5, a6, a7, a8, a9, a10, a11, a12, a13, a14);
+    (void)__sync_fetch_and_add(&st->oodle_hits, 1U);
+    int64_t ret = ((rdr2_oodle_decodesome_fn_t)(uintptr_t)st->orig_oodle_decompress)(
+        decoder, out_ptr, decBuf, decBufPos, decBufferSize, decBufAvail,
+        compBuf, compAvail, fuzzSafe, checkCRC, verbosity, threadPhase);
 
-    if (ret >= 4 && pic_va_ok(a3)) {
-        const uint8_t *dst = (const uint8_t *)(uintptr_t)a3;
-        uint32_t magic_be = 0;
-        int matched = pic_gate_match_magic(dst, &magic_be);
-        if (matched) {
-            (void)__sync_fetch_and_add(&st->gate_hits, 1U);
-        } else if (hit_no < 5U) {
-            magic_be = ((uint32_t)dst[0] << 24) | ((uint32_t)dst[1] << 16) |
-                       ((uint32_t)dst[2] << 8)  | (uint32_t)dst[3];
-        }
-        if (matched || hit_no < 5U) {
-            uint64_t h64 = pic_gate_fnv1a_64(dst, (uint64_t)ret);
-            pic_gate_log_record(st, "GATE", magic_be, (uint64_t)ret, a4, 1, h64);
+    if (((uint32_t)ret != 0U) && decBufPos == 0 && pic_va_ok(out_ptr) && pic_va_ok(decBuf)) {
+        uint64_t ptr_va = decBuf + (uint64_t)decBufPos;
+        if (pic_va_ok(ptr_va)) {
+            int32_t decoded_cnt = ((const Rdr2OodleDecodeOut *)(uintptr_t)out_ptr)->decodedCount;
+            if (decoded_cnt >= 16) {
+                const uint8_t *ptr = (const uint8_t *)(uintptr_t)ptr_va;
+                uint64_t bsz = (decBufferSize > 0) ? (uint64_t)decBufferSize : 0ULL;
+                uint32_t magic_be = 0;
+                if (pic_gate_match_magic(ptr, &magic_be)) {
+                    (void)__sync_fetch_and_add(&st->gate_hits, 1U);
+                    uint64_t h64 = pic_gate_fnv1a_64(ptr, (uint64_t)decoded_cnt);
+                    pic_gate_log_dec(st, magic_be, (uint64_t)decoded_cnt, bsz, h64);
+                }
+                if (__atomic_load_n(&st->oodle_raw_hits, __ATOMIC_RELAXED) < 8U) {
+                    uint32_t raw_no = __sync_fetch_and_add(&st->oodle_raw_hits, 1U);
+                    if (raw_no < 8U) {
+                        uint32_t raw_magic = ((uint32_t)ptr[0] << 24) | ((uint32_t)ptr[1] << 16) |
+                                             ((uint32_t)ptr[2] << 8)  | (uint32_t)ptr[3];
+                        pic_gate_log_raw(st, raw_magic, (uint64_t)decoded_cnt, bsz);
+                    }
+                }
+            }
         }
     }
     return ret;

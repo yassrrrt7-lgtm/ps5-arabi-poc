@@ -1657,7 +1657,112 @@ static int synapse_find_fn_by_rodata_str(
     return -1;
 }
 
-static int synapse_find_oodle_decompress(
+static int synapse_check_decode_some_target(
+    pid_t pid, uint64_t cal_tgt, uint8_t *prol_out, uint8_t *prol_len_out
+) {
+    uint8_t prol[16] = {0};
+    if (mdbg_copyout(pid, (intptr_t)cal_tgt, prol, sizeof(prol)) != 0) return 0;
+    if (prol[0] == 0xE9 && prol[5] == 0x90 &&
+        g_rdr2_hook.orig_prol_len[5] >= 6 &&
+        g_rdr2_hook.orig_get_text_va[5] == cal_tgt) {
+        memcpy(prol_out, g_rdr2_hook.orig_prol[5], g_rdr2_hook.orig_prol_len[5]);
+        *prol_len_out = g_rdr2_hook.orig_prol_len[5];
+        return 1;
+    }
+    int is_fn_head = (prol[0] == 0x55 && prol[1] == 0x48 && prol[2] == 0x89 && prol[3] == 0xE5) ||
+                     (prol[0] == 0x41 && prol[1] >= 0x54 && prol[1] <= 0x57);
+    if (!is_fn_head) return 0;
+    uint8_t plen = synapse_safe_prol_len(prol, sizeof(prol));
+    if (plen < 6) return 0;
+    memcpy(prol_out, prol, plen);
+    *prol_len_out = plen;
+    return 1;
+}
+
+static uint64_t synapse_resolve_cstr_start(pid_t pid, uint64_t seg_va, uint64_t hit_va) {
+    if (hit_va <= seg_va) return hit_va;
+    uint64_t back = (hit_va - seg_va < 96ULL) ? (hit_va - seg_va) : 96ULL;
+    uint8_t pre[96];
+    if (mdbg_copyout(pid, (intptr_t)(hit_va - back), pre, (size_t)back) != 0) return hit_va;
+    size_t k = (size_t)back;
+    while (k > 0) {
+        uint8_t c = pre[k - 1];
+        if (c == 0 || (c < 0x20 && c != '\t' && c != '\n' && c != '\r') || c > 0x7E) break;
+        k--;
+    }
+    return (hit_va - back) + (uint64_t)k;
+}
+
+static uint64_t synapse_scan_call_before_str_ref(
+    pid_t pid, uint64_t text_va, uint64_t text_sz,
+    uint64_t cstr_va, uint64_t hit_va, size_t back_win,
+    uint8_t *io_buf, uint8_t *prol_out, uint8_t *prol_len_out
+) {
+    if (!io_buf || text_sz < 32 || (cstr_va == 0 && hit_va == 0)) return 0;
+    if (back_win < 128U) back_win = 128U;
+    if (back_win > 2048U) back_win = 2048U;
+    uint8_t *win = (uint8_t *)malloc(back_win);
+    if (!win) return 0;
+
+    uint64_t off = 0;
+    while (off < text_sz) {
+        size_t to_rd = CHUNK_BUF_SIZE;
+        if (off + to_rd > text_sz) to_rd = (size_t)(text_sz - off);
+        if (mdbg_copyout(pid, (intptr_t)(text_va + off), io_buf, to_rd) != 0) break;
+        for (size_t i = 0; i + 7 <= to_rd; i++) {
+            if ((io_buf[i] == 0x48 || io_buf[i] == 0x4C) && io_buf[i + 1] == 0x8D &&
+                (io_buf[i + 2] & 0xC7) == 0x05) {
+                int32_t disp = 0;
+                memcpy(&disp, io_buf + i + 3, 4);
+                uint64_t cur_va = text_va + off + i;
+                uint64_t tgt = cur_va + 7ULL + (int64_t)disp;
+                if (tgt == cstr_va || tgt == hit_va) {
+                    uint64_t win_start = (cur_va > text_va + back_win) ? (cur_va - back_win) : text_va;
+                    size_t win_sz = (size_t)(cur_va - win_start);
+                    if (win_sz >= 8 && win_sz <= back_win &&
+                        mdbg_copyout(pid, (intptr_t)win_start, win, win_sz) == 0) {
+                        for (int pass = 0; pass < 2; pass++) {
+                            for (size_t k = win_sz - 5; ; k--) {
+                                if (win[k] == 0xE8) {
+                                    int32_t rel = 0;
+                                    memcpy(&rel, win + k + 1, 4);
+                                    uint64_t call_va = win_start + (uint64_t)k;
+                                    uint64_t cal_tgt = call_va + 5ULL + (int64_t)rel;
+                                    if (cal_tgt >= text_va && cal_tgt + 16ULL <= text_va + text_sz) {
+                                        int pass_ok = (pass == 1);
+                                        if (pass == 0 && (cal_tgt & 0xFULL) == 0ULL) {
+                                            size_t post_end = (k + 17 < win_sz) ? (k + 17) : win_sz;
+                                            for (size_t p = k + 5; p + 2 <= post_end; p++) {
+                                                if ((p + 4 <= post_end && win[p] == 0x48 && win[p + 1] == 0x83 &&
+                                                     win[p + 2] == 0xC4 && win[p + 3] == 0x30) ||
+                                                    ((win[p] == 0x85 || win[p] == 0x84) && win[p + 1] == 0xC0)) {
+                                                    pass_ok = 1;
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                        if (pass_ok &&
+                                            synapse_check_decode_some_target(pid, cal_tgt, prol_out, prol_len_out)) {
+                                            free(win);
+                                            return cal_tgt;
+                                        }
+                                    }
+                                }
+                                if (k == 0) break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if (off + to_rd >= text_sz) break;
+        off += (to_rd > 8) ? (to_rd - 8) : to_rd;
+    }
+    free(win);
+    return 0;
+}
+
+static int synapse_find_oodle_decode_some(
     pid_t pid, const char *tid, uint64_t mapbase,
     const Elf64_Ehdr *eh, const Elf64_Phdr *phdrs, uint64_t first_vaddr,
     uint8_t *io_buf, uint64_t *fn_va_out, uint64_t *str_va_out,
@@ -1668,62 +1773,122 @@ static int synapse_find_oodle_decompress(
     *prol_len_out = 0;
     if (used_fallback_out) *used_fallback_out = 0;
 
-    static const char OODLE_STR[] = "OodleLZ_Decompress";
-    size_t oodle_str_len = sizeof(OODLE_STR);
+    static const char DEC_STR[] = "DecodeSome wanted more";
+    size_t dec_str_len = sizeof(DEC_STR) - 1;
     uint64_t slide = (mapbase >= 0x400000ULL) ? (mapbase - 0x400000ULL) : 0;
 
+    /* Fast verified path for CUSA08519: verifies "DecodeSome wanted more" -> LEA -> call rel32 */
     if (tid && strncmp(tid, "CUSA08519", 9) == 0) {
-        uint64_t fast_fn = 0x457960ULL + slide;
-        uint64_t fast_str = 0x5e9c454ULL + slide;
-        char sbuf[24] = {0};
-        uint8_t fbuf[40] = {0};
-        if (mdbg_copyout(pid, (intptr_t)fast_str, sbuf, oodle_str_len) == 0 &&
-            memcmp(sbuf, OODLE_STR, oodle_str_len) == 0 &&
-            mdbg_copyout(pid, (intptr_t)fast_fn, fbuf, sizeof(fbuf)) == 0) {
-            if (fbuf[0] == 0xE9 && fbuf[5] == 0x90 && g_rdr2_hook.orig_prol_len[5] >= 6) {
-                memcpy(prol_out, g_rdr2_hook.orig_prol[5], g_rdr2_hook.orig_prol_len[5]);
-                *prol_len_out = g_rdr2_hook.orig_prol_len[5];
-                *fn_va_out = fast_fn;
-                *str_va_out = fast_str;
-                return 0;
-            }
-            if (fbuf[0] == 0x55 && fbuf[1] == 0x48 && fbuf[2] == 0x89 && fbuf[3] == 0xE5 &&
-                fbuf[0x1b] == 0x48 && fbuf[0x1c] == 0x8D) {
-                int32_t disp = 0;
-                memcpy(&disp, fbuf + 0x1e, 4);
-                if (fast_fn + 0x1bULL + 7ULL + (int64_t)disp == fast_str) {
-                    uint8_t plen = synapse_safe_prol_len(fbuf, sizeof(fbuf));
-                    if (plen >= 6) {
-                        memcpy(prol_out, fbuf, plen);
-                        *prol_len_out = plen;
-                        *fn_va_out = fast_fn;
-                        *str_va_out = fast_str;
-                        return 0;
-                    }
+        uint64_t fast_str = 0x5e9c54bULL + slide;
+        uint64_t fast_lea = 0x457f41ULL + slide;
+        uint64_t fast_call = 0x457e6fULL + slide;
+        char sbuf[64] = {0};
+        uint8_t lbuf[8] = {0};
+        uint8_t cbuf[8] = {0};
+        if (mdbg_copyout(pid, (intptr_t)fast_str, sbuf, sizeof(sbuf) - 1) == 0 &&
+            strstr(sbuf, DEC_STR) != NULL &&
+            mdbg_copyout(pid, (intptr_t)fast_lea, lbuf, 7) == 0 &&
+            (lbuf[0] == 0x48 || lbuf[0] == 0x4C) && lbuf[1] == 0x8D && (lbuf[2] & 0xC7) == 0x05 &&
+            mdbg_copyout(pid, (intptr_t)fast_call, cbuf, 5) == 0 &&
+            cbuf[0] == 0xE8) {
+            int32_t ldisp = 0, crel = 0;
+            memcpy(&ldisp, lbuf + 3, 4);
+            memcpy(&crel, cbuf + 1, 4);
+            if (fast_lea + 7ULL + (int64_t)ldisp == fast_str) {
+                uint64_t cal_tgt = fast_call + 5ULL + (int64_t)crel;
+                if (synapse_check_decode_some_target(pid, cal_tgt, prol_out, prol_len_out)) {
+                    *fn_va_out = cal_tgt;
+                    *str_va_out = fast_str;
+                    return 0;
                 }
             }
         }
     }
 
-    if (synapse_find_fn_by_rodata_str(pid, mapbase, eh, phdrs, first_vaddr,
-                                      OODLE_STR, oodle_str_len, 128U, io_buf,
-                                      fn_va_out, str_va_out, prol_out, prol_len_out) == 0) {
-        return 0;
+    /* Universal Oodle scan: find "DecodeSome wanted more" -> LEA xref -> preceding call rel32 */
+    uint64_t hit_va = 0, cstr_va = 0;
+    for (int pass = 0; pass < 2 && hit_va == 0; pass++) {
+        for (int pi = 0; pi < eh->e_phnum && pi < 64; pi++) {
+            if (phdrs[pi].p_type != PT_LOAD || phdrs[pi].p_memsz == 0) continue;
+            if (!(phdrs[pi].p_flags & PF_R) || (phdrs[pi].p_flags & PF_W)) continue;
+            int is_exec = (phdrs[pi].p_flags & PF_X) ? 1 : 0;
+            if ((pass == 0 && is_exec) || (pass == 1 && !is_exec)) continue;
+            uint64_t seg_va = mapbase + (phdrs[pi].p_vaddr - first_vaddr);
+            uint64_t seg_sz = phdrs[pi].p_filesz ? phdrs[pi].p_filesz : phdrs[pi].p_memsz;
+            hit_va = synapse_scan_str_range(pid, seg_va, seg_sz, DEC_STR, dec_str_len, io_buf);
+            if (hit_va != 0) {
+                cstr_va = synapse_resolve_cstr_start(pid, seg_va, hit_va);
+                break;
+            }
+        }
     }
-
-    if (tid && strncmp(tid, "CUSA08519", 9) == 0) {
-        uint64_t fb_va = 0x457960ULL + slide;
-        uint8_t fb[16] = {0};
-        if (mdbg_copyout(pid, (intptr_t)fb_va, fb, sizeof(fb)) == 0 &&
-            fb[0] == 0x55 && fb[1] == 0x48 && fb[2] == 0x89 && fb[3] == 0xE5) {
-            uint8_t plen = synapse_safe_prol_len(fb, sizeof(fb));
-            if (plen >= 6) {
-                memcpy(prol_out, fb, plen);
-                *prol_len_out = plen;
-                *fn_va_out = fb_va;
-                if (used_fallback_out) *used_fallback_out = 1;
+    if (hit_va != 0) {
+        for (int pi = 0; pi < eh->e_phnum && pi < 64; pi++) {
+            if (phdrs[pi].p_type != PT_LOAD || phdrs[pi].p_memsz == 0) continue;
+            if (!(phdrs[pi].p_flags & PF_X)) continue;
+            uint64_t seg_va = mapbase + (phdrs[pi].p_vaddr - first_vaddr);
+            uint64_t seg_sz = phdrs[pi].p_filesz ? phdrs[pi].p_filesz : phdrs[pi].p_memsz;
+            uint64_t fn = synapse_scan_call_before_str_ref(
+                pid, seg_va, seg_sz, cstr_va, hit_va, 512U, io_buf, prol_out, prol_len_out);
+            if (fn != 0) {
+                *fn_va_out = fn;
+                *str_va_out = cstr_va;
                 return 0;
             }
+        }
+    }
+
+    int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
+    size_t vmsz = 0;
+    if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) == 0 && vmsz > 0) {
+        void *vmbuf = malloc(vmsz);
+        if (vmbuf) {
+            if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
+                if (hit_va == 0) {
+                    for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz;) {
+                        struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+                        if (kve->kve_structsize <= 0) break;
+                        vp += kve->kve_structsize;
+                        if (!(kve->kve_protection & KVME_PROT_READ) || (kve->kve_protection & KVME_PROT_WRITE)) continue;
+                        uint64_t ssz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
+                        if (ssz == 0 || ssz > 32ULL * 1024 * 1024) continue;
+                        hit_va = synapse_scan_str_range(pid, kve->kve_start, ssz, DEC_STR, dec_str_len, io_buf);
+                        if (hit_va != 0) {
+                            cstr_va = synapse_resolve_cstr_start(pid, kve->kve_start, hit_va);
+                            break;
+                        }
+                    }
+                }
+                if (hit_va != 0) {
+                    for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz;) {
+                        struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+                        if (kve->kve_structsize <= 0) break;
+                        vp += kve->kve_structsize;
+                        if (!(kve->kve_protection & KVME_PROT_EXEC)) continue;
+                        uint64_t ssz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
+                        if (ssz == 0 || ssz > 128ULL * 1024 * 1024) continue;
+                        uint64_t fn = synapse_scan_call_before_str_ref(
+                            pid, kve->kve_start, ssz, cstr_va, hit_va, 512U, io_buf, prol_out, prol_len_out);
+                        if (fn != 0) {
+                            free(vmbuf);
+                            *fn_va_out = fn;
+                            *str_va_out = cstr_va;
+                            return 0;
+                        }
+                    }
+                }
+            }
+            free(vmbuf);
+        }
+    }
+
+    /* Fallback ELF offset 0x56260 for CUSA08519 */
+    if (tid && strncmp(tid, "CUSA08519", 9) == 0) {
+        uint64_t fb_va = mapbase + (0x56260ULL - first_vaddr);
+        if (synapse_check_decode_some_target(pid, fb_va, prol_out, prol_len_out)) {
+            *fn_va_out = fb_va;
+            if (used_fallback_out) *used_fallback_out = 1;
+            return 0;
         }
     }
     return -1;
@@ -5042,7 +5207,7 @@ static void *bridge_thread_fn(void *arg) {
                             uint8_t oodle_prol[16] = {0};
                             uint8_t oodle_prol_len = 0;
                             int oodle_fb = 0;
-                            int oodle_found = (synapse_find_oodle_decompress(
+                            int oodle_found = (synapse_find_oodle_decode_some(
                                 gpid, found_tid, mapbase, &ehdr, phdrs, first_vaddr,
                                 io_buf, &oodle_fn_va, &oodle_str_va, oodle_prol, &oodle_prol_len, &oodle_fb) == 0);
 
@@ -5122,6 +5287,7 @@ static void *bridge_thread_fn(void *arg) {
                                     st_init->gate_hits = 0U;
                                     st_init->zlib_hits = 0U;
                                     st_init->zlib_gate_hits = 0U;
+                                    st_init->oodle_raw_hits = 0U;
 
                                     if (synapse_mdbg_copyin_chunked(gpid, st_init, arena_rw, sizeof(Rdr2HookState)) == 0) {
                                         rw_ok = 1;
@@ -5251,7 +5417,7 @@ static void *bridge_thread_fn(void *arg) {
                                 int all_ok = (target_cnt > 0 && patched_cnt == target_cnt);
                                 char resp[896];
                                 snprintf(resp, sizeof(resp),
-                                         "{\"ok\":%s,\"title_id\":\"%s\",\"pid\":%d,\"gate\":\"universal_oodle_zlib_v1\","
+                                         "{\"ok\":%s,\"title_id\":\"%s\",\"pid\":%d,\"gate\":\"universal_decodesome_zlib_v2\","
                                          "\"arena_rx\":\"0x%llx\",\"arena_rw\":\"0x%llx\","
                                          "\"rw_ok\":%d,\"rx_ok\":%d,\"tramp_ok\":%d,\"patched_cnt\":%d,"
                                          "\"oodle_va\":\"0x%llx\",\"oodle_fb\":%d,\"zlib_va\":\"0x%llx\",\"zlib_fb\":%d,"
