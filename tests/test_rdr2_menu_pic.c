@@ -163,7 +163,7 @@ static uint64_t mock_inject_create_movie(uint64_t rdi, uint64_t rsi, uint64_t rd
         assert((fn_desc->size & 0x7fffffffffffffffULL) == strlen(fn_desc->data));
         assert(fn_desc->ref == 0x10000000);
         const Rdr2GStringDesc *par_desc = (const Rdr2GStringDesc *)(uintptr_t)(loc->parent_path_pdata & ~3ULL);
-        assert(par_desc->size == 0x8000000000000000ULL && par_desc->ref == 0x10000000);
+        assert((par_desc->size & 0x8000000000000000ULL) != 0 && par_desc->data[0] == '\0' && par_desc->ref > 0);
         Rdr2HookState *cur_st = rdr2_get_state();
         assert(cur_st && cur_st->in_inject == 1U);
         /* Simulate fiDeviceMemory::Open firing on the internal font_lib_efigs_ar.gfx load */
@@ -637,7 +637,8 @@ int main(void) {
         uint8_t menu_desc[128];
         memset(menu_desc, 0, sizeof(menu_desc));
         snprintf((char *)(menu_desc + 0x0C), sizeof(menu_desc) - 0x0C, "pause_menu.gfx");
-        Rdr2LocationInfo caller_loc = {3ULL, (uint64_t)(uintptr_t)menu_desc, (uint64_t)(uintptr_t)menu_desc};
+        Rdr2GStringDesc par_null = {0x8000000000000000ULL, 0x1a6, {0}};
+        Rdr2LocationInfo caller_loc = {3ULL, (uint64_t)(uintptr_t)menu_desc, (uint64_t)(uintptr_t)&par_null};
         uint64_t mock_ldr[16] = {0};
         mock_ldr[2] = (uint64_t)(uintptr_t)&mock_load_states_ptr; /* +0x10 = trapped GFxLoadStates */
         mock_ldr[13] = (uint64_t)(uintptr_t)&mock_state_bag_impl; /* +0x68 = pStateBagImpl */

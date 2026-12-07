@@ -1122,7 +1122,8 @@ static uint64_t pic_resolve_fontlib(Rdr2HookState *st, uint64_t *out_mgr) {
     return p_font_lib;
 }
 
-static uint64_t pic_load_ar_font_movie(Rdr2HookState *st, uint64_t loader_impl, uint64_t caller_loc_va) {
+static uint64_t pic_load_ar_font_movie(Rdr2HookState *st, uint64_t loader_impl,
+                                       uint64_t caller_loc_va, uint64_t caller_flags) {
     pic_fmt_ar_mem_url(st->ar_url_desc.data, sizeof(st->ar_url_desc.data),
                        st->font_gfx_va, st->font_gfx_size);
     st->ar_url_desc.size = ((uint64_t)pic_strlen(st->ar_url_desc.data)) | 0x8000000000000000ULL;
@@ -1135,15 +1136,19 @@ static uint64_t pic_load_ar_font_movie(Rdr2HookState *st, uint64_t loader_impl, 
     Rdr2LocationInfo loc;
     if (pic_va_ok(caller_loc_va)) {
         loc = *(const Rdr2LocationInfo *)(uintptr_t)caller_loc_va;
+        if (!pic_va_ok(loc.parent_path_pdata)) {
+            loc.parent_path_pdata = (uint64_t)(uintptr_t)&st->empty_str_desc;
+        }
     } else {
         loc.use_flag = 3ULL;
+        loc.parent_path_pdata = (uint64_t)(uintptr_t)&st->empty_str_desc;
     }
     loc.file_name_pdata = (uint64_t)(uintptr_t)&st->ar_url_desc;
-    loc.parent_path_pdata = (uint64_t)(uintptr_t)&st->empty_str_desc;
 
+    uint64_t flags = caller_flags ? caller_flags : 0x80041ULL;
     typedef uint64_t (*create_movie_fn_t)(uint64_t, const Rdr2LocationInfo *, uint64_t, uint64_t);
     uint64_t new_mdef = ((create_movie_fn_t)(uintptr_t)st->orig_create_movie)(
-        loader_impl, &loc, 0x80041ULL, 0ULL);
+        loader_impl, &loc, flags, 0ULL);
 
     uint64_t bind_states = pic_va_ok(new_mdef) ? *(const uint64_t *)(uintptr_t)(new_mdef + 0x38ULL) : 0ULL;
     uint64_t data_def = pic_va_ok(bind_states) ? *(const uint64_t *)(uintptr_t)(bind_states + 0x18ULL) : 0ULL;
@@ -1173,7 +1178,8 @@ static void pic_insert_fontlib_first(Rdr2HookState *st, uint64_t impl, uint64_t 
     rdr2_log_record(st, pic_joaat(ok_log), ok_log);
 }
 
-static void rdr2_try_inject_fontlib(Rdr2HookState *st, uint64_t loader_impl, uint64_t caller_loc_va) {
+static void rdr2_try_inject_fontlib(Rdr2HookState *st, uint64_t loader_impl,
+                                    uint64_t caller_loc_va, uint64_t caller_flags) {
     if (!st) return;
     uint32_t mode = __atomic_load_n(&st->mode, __ATOMIC_ACQUIRE);
     if (mode == ARABI_MODE_PASSTHROUGH) return;
@@ -1212,7 +1218,7 @@ static void rdr2_try_inject_fontlib(Rdr2HookState *st, uint64_t loader_impl, uin
             __atomic_store_n(&st->in_inject, 0U, __ATOMIC_RELEASE);
             return;
         }
-        uint64_t new_mdef = pic_load_ar_font_movie(st, loader_impl, caller_loc_va);
+        uint64_t new_mdef = pic_load_ar_font_movie(st, loader_impl, caller_loc_va, caller_flags);
         if (!pic_va_ok(new_mdef)) {
             rdr2_log_record(st, pic_joaat("AR_LOAD_FAIL"), "AR_LOAD_FAIL");
         } else {
@@ -1275,7 +1281,7 @@ static void rdr2_try_inject_fontlib(Rdr2HookState *st, uint64_t loader_impl, uin
         __atomic_store_n(&st->in_inject, 0U, __ATOMIC_RELEASE);
         return;
     }
-    uint64_t new_mdef = pic_load_ar_font_movie(st, loader_impl, caller_loc_va);
+    uint64_t new_mdef = pic_load_ar_font_movie(st, loader_impl, caller_loc_va, caller_flags);
     if (!pic_va_ok(new_mdef)) {
         rdr2_log_record(st, pic_joaat("AR_LOAD_FAIL"), "AR_LOAD_FAIL");
         __atomic_store_n(&st->in_inject, 0U, __ATOMIC_RELEASE);
@@ -1286,20 +1292,23 @@ static void rdr2_try_inject_fontlib(Rdr2HookState *st, uint64_t loader_impl, uin
     __atomic_store_n(&st->in_inject, 0U, __ATOMIC_RELEASE);
 }
 
-/* +0x20: 0x54d7bb0 — GFxLoaderImpl::CreateMovie_LoadState(this, const GFxURLBuilder::LocationInfo& loc, ...)
- * Pure read-only capture hook in Mode 0 (NO fake_opener, NO state_bag modification).
- * Disassembly proven (0x54d7bb0+0x2090): rsi = LocationInfo*, GString pData at *(rsi + 0x08),
+/* +0x20: 0x54d7bb0 — GFxLoaderImpl::CreateMovie_LoadState(this, const GFxURLBuilder::LocationInfo& loc, loadFlags, pLoadArg)
+ * Post-hook: calls orig_create_movie first, then runs PROBE (mode 0) or Stage 2/3 font load/insert (modes 2/3/4).
+ * Disassembly proven (0x54d7bb0): rsi = LocationInfo* (+0x00 UseFormat, +0x08 FileName, +0x10 ParentPath),
  * DataDesc* = pData & ~3ULL, const char* at desc + 0x0C. */
-uint64_t rdr2_createmovie_inspect(uint64_t rdi, uint64_t rsi, uint64_t rdx) {
-    (void)rdx;
+__attribute__((used))
+uint64_t rdr2_createmovie_hook(uint64_t rdi, uint64_t rsi, uint64_t rdx,
+                               uint64_t rcx, uint64_t r8, uint64_t r9) {
     Rdr2HookState *st = rdr2_get_state();
     if (!st || !st->orig_create_movie) return 0;
 
+    uint64_t ret = ((rdr2_gfx_fn_t)(uintptr_t)st->orig_create_movie)(rdi, rsi, rdx, rcx, r8, r9);
+
     if (__atomic_load_n(&st->in_inject, __ATOMIC_ACQUIRE) != 0) {
-        return st->orig_create_movie;
+        return ret;
     }
 
-    rdr2_try_inject_fontlib(st, rdi, rsi);
+    rdr2_try_inject_fontlib(st, rdi, rsi, rdx);
 
     if (rsi >= 0x10000ULL && rsi < 0x800000000000ULL) {
         uint64_t raw_p = *(const uint64_t *)(uintptr_t)(rsi + 8ULL);
@@ -1355,7 +1364,8 @@ uint64_t rdr2_createmovie_inspect(uint64_t rdi, uint64_t rsi, uint64_t rdx) {
             }
         }
     }
-    return st->orig_create_movie;
+
+    return ret;
 }
 
 #ifdef RDR2_PIC_FLAT
@@ -1377,7 +1387,7 @@ void rdr2_hook_entry_3(void) {
         "movdqu %xmm5, 80(%rsp)\n\t"
         "movdqu %xmm6, 96(%rsp)\n\t"
         "movdqu %xmm7, 112(%rsp)\n\t"
-        "call rdr2_createmovie_inspect\n\t"
+        "call rdr2_createmovie_hook\n\t"
         "movdqu 0(%rsp), %xmm0\n\t"
         "movdqu 16(%rsp), %xmm1\n\t"
         "movdqu 32(%rsp), %xmm2\n\t"
@@ -1393,19 +1403,13 @@ void rdr2_hook_entry_3(void) {
         "pop %rdx\n\t"
         "pop %rsi\n\t"
         "pop %rdi\n\t"
-        "test %rax, %rax\n\t"
-        "jz 1f\n\t"
-        "jmp *%rax\n\t"
-        "1:\n\t"
         "ret\n\t"
     );
 }
 #else
 uint64_t rdr2_hook_entry_3(uint64_t rdi, uint64_t rsi, uint64_t rdx,
                            uint64_t rcx, uint64_t r8, uint64_t r9) {
-    uint64_t orig_fn = rdr2_createmovie_inspect(rdi, rsi, rdx);
-    if (!orig_fn) return 0;
-    return ((rdr2_gfx_fn_t)(uintptr_t)orig_fn)(rdi, rsi, rdx, rcx, r8, r9);
+    return rdr2_createmovie_hook(rdi, rsi, rdx, rcx, r8, r9);
 }
 #endif
 
