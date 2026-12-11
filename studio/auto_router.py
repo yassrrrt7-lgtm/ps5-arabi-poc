@@ -1,0 +1,947 @@
+#!/usr/bin/env python3
+"""Game-Agnostic Blind Localization Router (Extract, Rebuild, Probe) for PS5 Arabi Studio.
+
+Inspects any folder or file pulled from Google Drive using both file extensions
+and binary Magic Bytes without relying on the game's title.
+
+Supported engines & formats:
+  - Unreal Engine (.locres v1/v2/v3+, plus unencrypted .pak inspection & .locres extraction)
+  - Unity (.assets, .bundle via UnityPy TextAsset extraction & re-injection)
+  - Standard text formats (.json, .xml, .csv, .tsv, .po, .ini, .srt, .yaml/.yml, .txt)
+
+Unknown or encrypted files never crash the router; instead a technical report is
+written to outbox/<job_id>_probe.json with extensions, Hex headers, and suspected engine.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import io
+import json
+import re
+import struct
+import sys
+import xml.etree.ElementTree as ET
+import zlib
+from pathlib import Path
+from typing import Any
+
+# ─────────────────────────── CONSTANTS & SIGNATURES ───────────────────────────
+
+LOCRES_MAGIC = bytes([
+    0x0E, 0x14, 0x74, 0x75, 0x67, 0x4A, 0x03, 0xFC,
+    0x4A, 0x15, 0x90, 0x9D, 0xC3, 0x37, 0x7F, 0x1B,
+])
+UE_PAK_MAGIC = b"\xe1\x12\x6f\x5a"  # 0x5A6F12E1 little-endian
+UNITY_SIGNATURES = (b"UnityFS", b"UnityWeb", b"UnityRaw", b"UnityArchive")
+
+ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
+TOKEN_RE = re.compile(
+    r"(~[^~\r\n]{1,40}~"
+    r"|\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}"
+    r"|<[^>]+>"
+    r"|%(?:\d+\$)?[+-]?(?:\d+)?(?:\.\d+)?[diuoxXfFeEgGaAcspn%]"
+    r"|\[[A-Za-z0-9_:\-]+\])"
+)
+TECH_ONLY_RE = re.compile(r"^(?:[0-9]+(?:\.[0-9]+)?|#[0-9a-fA-F]{3,8}|[0-9a-fA-F]{16,}|https?://\S+)$")
+
+TEXT_EXTS = {
+    ".json": "json",
+    ".xml": "xml",
+    ".csv": "csv",
+    ".tsv": "tsv",
+    ".po": "po",
+    ".pot": "po",
+    ".ini": "ini",
+    ".srt": "srt",
+    ".yaml": "yaml",
+    ".yml": "yaml",
+    ".txt": "txt",
+}
+
+MEDIA_SKIP_EXTS = {
+    ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tga", ".dds",
+    ".wav", ".ogg", ".mp3", ".flac", ".wem", ".bnk",
+    ".mp4", ".bk2", ".bik", ".webm", ".avi",
+    ".ttf", ".otf", ".woff", ".woff2",
+}
+
+KNOWN_MAGIC_HINTS: list[tuple[bytes, str]] = [
+    (b"GDPC", "Godot Engine (.pck)"),
+    (b"PSARC", "PlayStation Archive (.psarc)"),
+    (b"GMSG", "Capcom RE Engine (.msg)"),
+    (b"SQLite format 3", "SQLite Database"),
+    (b"PK\x03\x04", "ZIP / Archive"),
+    (b"Rar!", "RAR Archive"),
+    (b"7z\xbc\xaf\x27\x1c", "7-Zip Archive"),
+    (b"utoc", "Unreal Engine IoStore (.utoc/.ucas)"),
+    (b"\x7fELF", "ELF Executable / Shared Library"),
+    (b"MZ", "Windows PE Executable / DLL"),
+]
+
+
+# ─────────────────────────── ARABIC SHAPING (OPTIONAL) ───────────────────────────
+
+def maybe_shape_arabic(text: str, shape_rtl: bool) -> str:
+    """Optionally reshape and apply BiDi visual ordering while protecting format tokens."""
+    if not shape_rtl or not text or not ARABIC_RE.search(text):
+        return text
+
+    try:
+        import arabic_reshaper
+        from bidi.algorithm import get_display
+    except ImportError as exc:
+        raise RuntimeError(
+            "arabic-reshaper and python-bidi are required when --shape-rtl is enabled"
+        ) from exc
+
+    lines = text.splitlines()
+    had_trailing_nl = text.endswith("\n")
+    shaped_lines: list[str] = []
+
+    for line in lines:
+        if not line or not ARABIC_RE.search(line):
+            shaped_lines.append(line)
+            continue
+        tokens: list[str] = []
+
+        def _protect(match: re.Match[str]) -> str:
+            idx = len(tokens)
+            tokens.append(match.group(0))
+            return "\u200F" + chr(0xE000 + idx) + "\u200F"
+
+        protected = TOKEN_RE.sub(_protect, line)
+        reshaped = arabic_reshaper.reshape(protected)
+        visual = get_display(reshaped)
+        for idx, tok in enumerate(tokens):
+            visual = visual.replace("\u200F" + chr(0xE000 + idx) + "\u200F", tok)
+            visual = visual.replace(chr(0xE000 + idx), tok)
+        shaped_lines.append(visual)
+
+    result = "\n".join(shaped_lines)
+    if had_trailing_nl:
+        result += "\n"
+    return result
+
+
+# ─────────────────────────── FILE & MAGIC DETECTION ───────────────────────────
+
+def read_header_footer(path: Path, head_bytes: int = 64, tail_bytes: int = 512) -> tuple[bytes, bytes]:
+    size = path.stat().st_size
+    with path.open("rb") as fh:
+        head = fh.read(head_bytes)
+        if size > tail_bytes:
+            fh.seek(size - tail_bytes)
+            tail = fh.read(tail_bytes)
+        else:
+            fh.seek(0)
+            tail = fh.read(size)
+    return head, tail
+
+
+def suspect_engine(ext: str, head: bytes, tail: bytes) -> str:
+    if ext == ".pak" or UE_PAK_MAGIC in tail:
+        return "Unreal Engine (.pak)"
+    if ext in (".ucas", ".utoc"):
+        return "Unreal Engine IoStore (.ucas/.utoc)"
+    if ext == ".locres" or head.startswith(LOCRES_MAGIC):
+        return "Unreal Engine (.locres)"
+    if ext in (".assets", ".bundle", ".unity3d", ".ress") or any(head.startswith(s) for s in UNITY_SIGNATURES):
+        return "Unity Engine"
+    if ext == ".fmg":
+        return "FromSoftware (.fmg)"
+    if ext == ".msg" or head.startswith(b"GMSG"):
+        return "Capcom RE Engine (.msg)"
+    if ext == ".pck" or head.startswith(b"GDPC"):
+        return "Godot Engine (.pck)"
+    for sig, label in KNOWN_MAGIC_HINTS:
+        if head.startswith(sig):
+            return label
+    return "Unknown / Custom Proprietary"
+
+
+def detect_file_type(path: Path) -> tuple[str, str]:
+    """Return (kind, detail) using binary signatures first, then extension."""
+    ext = path.suffix.lower()
+    if ext in MEDIA_SKIP_EXTS:
+        return "media_skip", f"Media/font asset ({ext})"
+
+    head, tail = read_header_footer(path)
+
+    if head.startswith(LOCRES_MAGIC):
+        return "locres", "Unreal Engine .locres (Magic Bytes)"
+    if any(head.startswith(sig) for sig in UNITY_SIGNATURES):
+        return "unity", "Unity Bundle (Magic Bytes)"
+    if UE_PAK_MAGIC in tail:
+        return "pak", "Unreal Engine .pak (Footer Magic)"
+
+    if ext == ".locres":
+        return "locres", "Unreal Engine .locres (Extension)"
+    if ext == ".pak":
+        return "pak", "Unreal Engine .pak (Extension)"
+    if ext in (".assets", ".bundle", ".unity3d"):
+        return "unity", f"Unity Container ({ext})"
+    if ext in TEXT_EXTS:
+        # Check if binary garbage masquerading as text
+        if b"\x00" in head and not head.startswith((b"\xff\xfe", b"\xfe\xff")):
+            return "unknown", "Binary content with text extension"
+        return TEXT_EXTS[ext], f"Text format ({ext})"
+
+    return "unknown", f"Unsupported or proprietary format ({ext or 'no-ext'})"
+
+
+def is_translatable_string(val: str) -> bool:
+    s = val.strip()
+    if not s or len(s) < 2:
+        return False
+    if TECH_ONLY_RE.match(s):
+        return False
+    return any(ch.isalpha() for ch in s)
+
+
+# ─────────────────────────── UE4/UE5 .LOCRES PARSER/REBUILDER ───────────────────────────
+
+def _read_fstring(data: bytes, off: int) -> tuple[str, int]:
+    (length,) = struct.unpack_from("<i", data, off)
+    off += 4
+    if length == 0:
+        return "", off
+    if length < 0:
+        byte_len = (-length) * 2
+        raw = data[off:off + byte_len]
+        return raw.decode("utf-16-le", errors="replace").rstrip("\x00"), off + byte_len
+    raw = data[off:off + length]
+    return raw.decode("utf-8", errors="replace").rstrip("\x00"), off + length
+
+
+def _write_fstring(text: str, force_utf16: bool = False) -> bytes:
+    if not text:
+        return struct.pack("<i", 0)
+    if force_utf16 or any(ord(c) > 127 for c in text):
+        enc = (text + "\x00").encode("utf-16-le")
+        return struct.pack("<i", -(len(enc) // 2)) + enc
+    enc = (text + "\x00").encode("utf-8")
+    return struct.pack("<i", len(enc)) + enc
+
+
+def parse_locres(data: bytes) -> tuple[dict[str, Any], dict[str, str]]:
+    if not data.startswith(LOCRES_MAGIC):
+        raise ValueError("Invalid UE4/UE5 .locres magic header")
+    off = 16
+    version = data[off]
+    off += 1
+    (str_arr_off,) = struct.unpack_from("<q", data, off)
+    off += 8
+
+    sa_off = str_arr_off
+    (sa_count,) = struct.unpack_from("<I", data, sa_off)
+    sa_off += 4
+    strings_arr: list[str] = []
+    ref_counts: list[int] = []
+    for _ in range(sa_count):
+        s, sa_off = _read_fstring(data, sa_off)
+        strings_arr.append(s)
+        if version >= 2:
+            (rc,) = struct.unpack_from("<i", data, sa_off)
+            sa_off += 4
+            ref_counts.append(rc)
+        else:
+            ref_counts.append(1)
+
+    entries_count = 0
+    if version >= 2:
+        (entries_count,) = struct.unpack_from("<I", data, off)
+        off += 4
+
+    (ns_count,) = struct.unpack_from("<I", data, off)
+    off += 4
+    namespaces: list[dict[str, Any]] = []
+    flat: dict[str, str] = {}
+    for _ in range(ns_count):
+        ns_hash = 0
+        if version >= 3:
+            (ns_hash,) = struct.unpack_from("<I", data, off)
+            off += 4
+        ns_name, off = _read_fstring(data, off)
+        (k_count,) = struct.unpack_from("<I", data, off)
+        off += 4
+        k_list: list[dict[str, Any]] = []
+        for _ in range(k_count):
+            k_hash = 0
+            if version >= 3:
+                (k_hash,) = struct.unpack_from("<I", data, off)
+                off += 4
+            k_name, off = _read_fstring(data, off)
+            (src_hash,) = struct.unpack_from("<I", data, off)
+            off += 4
+            (str_idx,) = struct.unpack_from("<i", data, off)
+            off += 4
+            k_list.append({"hash": k_hash, "key": k_name, "src_hash": src_hash, "idx": str_idx})
+            if 0 <= str_idx < len(strings_arr) and strings_arr[str_idx].strip():
+                flat[f"{ns_name}::{k_name}"] = strings_arr[str_idx]
+        namespaces.append({"hash": ns_hash, "name": ns_name, "keys": k_list})
+
+    meta = {
+        "version": version,
+        "entries_count": entries_count,
+        "namespaces": namespaces,
+        "strings_arr": strings_arr,
+        "ref_counts": ref_counts,
+    }
+    return meta, flat
+
+
+def rebuild_locres(orig_data: bytes, translations: dict[str, str], shape_rtl: bool = False) -> tuple[bytes, int]:
+    meta, _ = parse_locres(orig_data)
+    version = meta["version"]
+    strings_arr = list(meta["strings_arr"])
+    ref_counts = list(meta["ref_counts"])
+    patched_cnt = 0
+
+    for ns in meta["namespaces"]:
+        for k in ns["keys"]:
+            full_key = f"{ns['name']}::{k['key']}"
+            if full_key in translations and translations[full_key].strip():
+                val = maybe_shape_arabic(translations[full_key], shape_rtl)
+                k["idx"] = len(strings_arr)
+                strings_arr.append(val)
+                ref_counts.append(1)
+                patched_cnt += 1
+
+    body = bytearray()
+    if version >= 2:
+        body += struct.pack("<I", meta["entries_count"])
+    body += struct.pack("<I", len(meta["namespaces"]))
+    for ns in meta["namespaces"]:
+        if version >= 3:
+            body += struct.pack("<I", ns["hash"])
+        body += _write_fstring(ns["name"])
+        body += struct.pack("<I", len(ns["keys"]))
+        for k in ns["keys"]:
+            if version >= 3:
+                body += struct.pack("<I", k["hash"])
+            body += _write_fstring(k["key"])
+            body += struct.pack("<I", k["src_hash"])
+            body += struct.pack("<i", k["idx"])
+
+    out = bytearray(LOCRES_MAGIC)
+    out.append(version)
+    out += struct.pack("<q", 25 + len(body))
+    out += body
+    out += struct.pack("<I", len(strings_arr))
+    for i, s in enumerate(strings_arr):
+        out += _write_fstring(s, force_utf16=bool(ARABIC_RE.search(s)))
+        if version >= 2:
+            out += struct.pack("<i", ref_counts[i])
+
+    # Integrity roundtrip verification
+    parse_locres(bytes(out))
+    return bytes(out), patched_cnt
+
+
+# ─────────────────────────── UE4/UE5 .PAK INSPECTOR ───────────────────────────
+
+def inspect_and_extract_pak(pak_path: Path) -> tuple[dict[str, bytes], str | None]:
+    """Inspect an unencrypted UE4/UE5 .pak and extract any .locres payloads.
+
+    Returns (extracted_locres_map, error_or_encrypted_reason).
+    """
+    file_size = pak_path.stat().st_size
+    if file_size < 64:
+        return {}, "File too small to be a valid .pak"
+
+    _, tail = read_header_footer(pak_path, head_bytes=32, tail_bytes=512)
+    magic_idx = tail.rfind(UE_PAK_MAGIC)
+    if magic_idx == -1:
+        return {}, "UE .pak footer magic (0x5A6F12E1) not found (encrypted or non-UE .pak)"
+
+    if magic_idx + 24 > len(tail):
+        return {}, "Truncated FPakInfo footer"
+
+    version, index_offset, index_size = struct.unpack_from("<iqq", tail, magic_idx + 4)
+    encrypted_index = tail[magic_idx - 1] if (version >= 4 and magic_idx >= 1) else 0
+    if encrypted_index != 0:
+        return {}, f"Encrypted .pak index (version={version}, bEncryptedIndex={encrypted_index})"
+
+    if index_offset <= 0 or index_offset >= file_size or index_size <= 0:
+        return {}, f"Invalid or obfuscated .pak index (version={version}, offset={index_offset})"
+
+    extracted: dict[str, bytes] = {}
+    with pak_path.open("rb") as fh:
+        fh.seek(index_offset)
+        idx_data = fh.read(min(index_size, 64 * 1024 * 1024))
+
+        try:
+            pos = 0
+            mount_point, pos = _read_fstring(idx_data, pos)
+            (num_entries,) = struct.unpack_from("<I", idx_data, pos)
+            pos += 4
+
+            # Standard v1-v9 unencrypted index entry parsing
+            if version <= 9 and num_entries <= 200000:
+                for _ in range(num_entries):
+                    if pos >= len(idx_data):
+                        break
+                    name, pos = _read_fstring(idx_data, pos)
+                    offset, comp_size, uncomp_size, comp_method = struct.unpack_from("<qqqI", idx_data, pos)
+                    pos += 28
+                    pos += 20  # SHA1 hash
+                    if version >= 3:
+                        if comp_method != 0:
+                            (block_cnt,) = struct.unpack_from("<I", idx_data, pos)
+                            pos += 4 + block_cnt * 16
+                        pos += 1  # bEncrypted
+                        pos += 4  # CompressionBlockSize
+                    if name.lower().endswith(".locres"):
+                        if comp_method == 0 and 0 <= offset < file_size:
+                            # Skip FPakEntry header before payload (variable, locate LOCRES_MAGIC nearby)
+                            fh.seek(offset)
+                            chunk = fh.read(min(uncomp_size + 256, 8 * 1024 * 1024))
+                            m = chunk.find(LOCRES_MAGIC)
+                            if m != -1:
+                                extracted[name.lstrip("/")] = chunk[m:m + uncomp_size]
+                        elif comp_method == 1 and 0 <= offset < file_size:
+                            # Zlib compressed: try reading blocks or raw stream
+                            fh.seek(offset)
+                            chunk = fh.read(min(comp_size + 256, 8 * 1024 * 1024))
+                            for z_sig in (b"\x78\x9c", b"\x78\xda", b"\x78\x01"):
+                                z_pos = chunk.find(z_sig)
+                                if z_pos != -1:
+                                    try:
+                                        dec = zlib.decompress(chunk[z_pos:])
+                                        if dec.startswith(LOCRES_MAGIC):
+                                            extracted[name.lstrip("/")] = dec
+                                            break
+                                    except zlib.error:
+                                        pass
+        except Exception:
+            # Fall back to scanning for uncompressed LOCRES_MAGIC if index format differs (e.g. UE5 v11)
+            pass
+
+        if not extracted and file_size <= 256 * 1024 * 1024:
+            # Lightweight chunked scan for uncompressed .locres inside .pak
+            fh.seek(0)
+            buf = b""
+            base_off = 0
+            idx_cnt = 0
+            while True:
+                block = fh.read(4 * 1024 * 1024)
+                if not block:
+                    break
+                data_win = buf + block
+                search_from = 0
+                while True:
+                    hit = data_win.find(LOCRES_MAGIC, search_from)
+                    if hit == -1:
+                        break
+                    abs_off = base_off - len(buf) + hit
+                    fh.seek(abs_off)
+                    candidate = fh.read(8 * 1024 * 1024)
+                    try:
+                        parse_locres(candidate)
+                        extracted[f"extracted_{idx_cnt}.locres"] = candidate
+                        idx_cnt += 1
+                    except Exception:
+                        pass
+                    search_from = hit + len(LOCRES_MAGIC)
+                base_off += len(block)
+                buf = data_win[-32:]
+
+    if not extracted:
+        return {}, f"Unencrypted .pak (version={version}) contains no readable .locres or uses unsupported compression"
+    return extracted, None
+
+
+# ─────────────────────────── TEXT FORMAT EXTRACT & REBUILD ───────────────────────────
+
+def _extract_json_obj(obj: Any, prefix: str, out: dict[str, str]) -> None:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            _extract_json_obj(v, f"{prefix}.{k}" if prefix else str(k), out)
+    elif isinstance(obj, list):
+        for idx, v in enumerate(obj):
+            _extract_json_obj(v, f"{prefix}[{idx}]", out)
+    elif isinstance(obj, str) and is_translatable_string(obj):
+        out[prefix] = obj
+
+
+def _rebuild_json_obj(obj: Any, prefix: str, translations: dict[str, str], shape_rtl: bool) -> Any:
+    if isinstance(obj, dict):
+        return {k: _rebuild_json_obj(v, f"{prefix}.{k}" if prefix else str(k), translations, shape_rtl) for k, v in obj.items()}
+    if isinstance(obj, list):
+        return [_rebuild_json_obj(v, f"{prefix}[{idx}]", translations, shape_rtl) for idx, v in enumerate(obj)]
+    if isinstance(obj, str) and prefix in translations:
+        return maybe_shape_arabic(translations[prefix], shape_rtl)
+    return obj
+
+
+def extract_text_format(kind: str, raw_text: str) -> dict[str, str]:
+    extracted: dict[str, str] = {}
+    if kind == "json":
+        data = json.loads(raw_text)
+        _extract_json_obj(data, "", extracted)
+    elif kind == "yaml":
+        import yaml
+        data = yaml.safe_load(raw_text)
+        _extract_json_obj(data, "", extracted)
+    elif kind == "xml":
+        root = ET.fromstring(raw_text)
+        for idx, elem in enumerate(root.iter()):
+            if elem.text and is_translatable_string(elem.text):
+                extracted[f"xml_{idx}::{elem.tag}"] = elem.text.strip()
+    elif kind in ("csv", "tsv"):
+        delim = "\t" if kind == "tsv" else ","
+        reader = csv.reader(io.StringIO(raw_text), delimiter=delim)
+        for r_idx, row in enumerate(reader):
+            for c_idx, cell in enumerate(row):
+                if is_translatable_string(cell):
+                    extracted[f"r{r_idx}_c{c_idx}"] = cell
+    elif kind == "po":
+        blocks = re.split(r"\r?\n\r?\n", raw_text)
+        for b_idx, blk in enumerate(blocks):
+            m_id = re.search(r'^msgid\s+"(.*)"\s*$', blk, re.MULTILINE)
+            if m_id and is_translatable_string(m_id.group(1)):
+                extracted[f"po_{b_idx}"] = m_id.group(1)
+    elif kind == "ini":
+        section = "DEFAULT"
+        for l_idx, line in enumerate(raw_text.splitlines()):
+            stripped = line.strip()
+            if not stripped or stripped.startswith((";", "#")):
+                continue
+            if stripped.startswith("[") and stripped.endswith("]"):
+                section = stripped[1:-1]
+                continue
+            if "=" in line:
+                k, v = line.split("=", 1)
+                if is_translatable_string(v):
+                    extracted[f"{section}::{k.strip()}::{l_idx}"] = v.strip()
+    elif kind == "srt":
+        blocks = re.split(r"\r?\n\r?\n", raw_text.strip())
+        for b_idx, blk in enumerate(blocks):
+            lines = blk.splitlines()
+            if len(lines) >= 3 and "-->" in lines[1]:
+                sub_text = "\n".join(lines[2:])
+                if is_translatable_string(sub_text):
+                    extracted[f"srt_{b_idx}"] = sub_text
+    elif kind == "txt":
+        for l_idx, line in enumerate(raw_text.splitlines()):
+            if is_translatable_string(line):
+                extracted[f"line_{l_idx}"] = line
+    return extracted
+
+
+def rebuild_text_format(kind: str, raw_text: str, translations: dict[str, str], shape_rtl: bool) -> str:
+    if kind == "json":
+        data = json.loads(raw_text)
+        rebuilt = _rebuild_json_obj(data, "", translations, shape_rtl)
+        return json.dumps(rebuilt, ensure_ascii=False, indent=2)
+    if kind == "yaml":
+        import yaml
+        data = yaml.safe_load(raw_text)
+        rebuilt = _rebuild_json_obj(data, "", translations, shape_rtl)
+        return yaml.safe_dump(rebuilt, allow_unicode=True, sort_keys=False)
+    if kind == "xml":
+        root = ET.fromstring(raw_text)
+        for idx, elem in enumerate(root.iter()):
+            key = f"xml_{idx}::{elem.tag}"
+            if key in translations:
+                elem.text = maybe_shape_arabic(translations[key], shape_rtl)
+        return ET.tostring(root, encoding="unicode")
+    if kind in ("csv", "tsv"):
+        delim = "\t" if kind == "tsv" else ","
+        rows = list(csv.reader(io.StringIO(raw_text), delimiter=delim))
+        for r_idx, row in enumerate(rows):
+            for c_idx in range(len(row)):
+                key = f"r{r_idx}_c{c_idx}"
+                if key in translations:
+                    row[c_idx] = maybe_shape_arabic(translations[key], shape_rtl)
+        buf = io.StringIO()
+        writer = csv.writer(buf, delimiter=delim, lineterminator="\n")
+        writer.writerows(rows)
+        return buf.getvalue()
+    if kind == "po":
+        blocks = re.split(r"(\r?\n\r?\n)", raw_text)
+        out_blocks: list[str] = []
+        b_idx = 0
+        for part in blocks:
+            if not part.strip():
+                out_blocks.append(part)
+                continue
+            key = f"po_{b_idx}"
+            b_idx += 1
+            if key in translations:
+                ar_val = maybe_shape_arabic(translations[key], shape_rtl).replace('"', '\\"')
+                if re.search(r'^msgstr\s+".*"\s*$', part, re.MULTILINE):
+                    part = re.sub(r'^msgstr\s+".*"\s*$', f'msgstr "{ar_val}"', part, flags=re.MULTILINE)
+                else:
+                    part = part + f'\nmsgstr "{ar_val}"'
+            out_blocks.append(part)
+        return "".join(out_blocks)
+    if kind == "ini":
+        section = "DEFAULT"
+        out_lines: list[str] = []
+        for l_idx, line in enumerate(raw_text.splitlines()):
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                section = stripped[1:-1]
+                out_lines.append(line)
+                continue
+            if "=" in line and not stripped.startswith((";", "#")):
+                k, _ = line.split("=", 1)
+                key = f"{section}::{k.strip()}::{l_idx}"
+                if key in translations:
+                    out_lines.append(f"{k}={maybe_shape_arabic(translations[key], shape_rtl)}")
+                    continue
+            out_lines.append(line)
+        return "\n".join(out_lines) + ("\n" if raw_text.endswith("\n") else "")
+    if kind == "srt":
+        blocks = re.split(r"\r?\n\r?\n", raw_text.strip())
+        out_blocks = []
+        for b_idx, blk in enumerate(blocks):
+            lines = blk.splitlines()
+            key = f"srt_{b_idx}"
+            if len(lines) >= 3 and "-->" in lines[1] and key in translations:
+                out_blocks.append(f"{lines[0]}\n{lines[1]}\n{maybe_shape_arabic(translations[key], shape_rtl)}")
+            else:
+                out_blocks.append(blk)
+        return "\n\n".join(out_blocks) + "\n"
+    if kind == "txt":
+        out_lines = []
+        for l_idx, line in enumerate(raw_text.splitlines()):
+            key = f"line_{l_idx}"
+            if key in translations:
+                out_lines.append(maybe_shape_arabic(translations[key], shape_rtl))
+            else:
+                out_lines.append(line)
+        return "\n".join(out_lines) + ("\n" if raw_text.endswith("\n") else "")
+    return raw_text
+
+
+# ─────────────────────────── UNITY EXTRACT & REBUILD ───────────────────────────
+
+def extract_unity_file(path: Path) -> dict[str, str]:
+    import UnityPy
+    env = UnityPy.load(str(path))
+    extracted: dict[str, str] = {}
+    for obj in env.objects:
+        if obj.type.name != "TextAsset":
+            continue
+        try:
+            data = obj.read()
+            name = getattr(data, "m_Name", None) or getattr(data, "name", f"obj_{obj.path_id}")
+            script = getattr(data, "m_Script", None)
+            if script is None:
+                continue
+            raw_bytes = script if isinstance(script, (bytes, bytearray)) else str(script).encode("utf-8", errors="replace")
+            text = raw_bytes.decode("utf-8", errors="strict")
+            if not is_translatable_string(text):
+                continue
+            # Detect structured TextAsset (JSON/XML/CSV) or plain lines
+            stripped = text.lstrip()
+            if stripped.startswith(("{", "[")):
+                try:
+                    sub = extract_text_format("json", text)
+                    for k, v in sub.items():
+                        extracted[f"TextAsset::{obj.path_id}::{name}::json::{k}"] = v
+                    continue
+                except Exception:
+                    pass
+            for l_idx, line in enumerate(text.splitlines()):
+                if is_translatable_string(line):
+                    extracted[f"TextAsset::{obj.path_id}::{name}::line::{l_idx}"] = line
+        except Exception:
+            continue
+    return extracted
+
+
+def rebuild_unity_file(path: Path, translations: dict[str, str], shape_rtl: bool, out_path: Path) -> int:
+    import UnityPy
+    env = UnityPy.load(str(path))
+    patched = 0
+    by_pid: dict[int, dict[str, str]] = {}
+    for k, v in translations.items():
+        parts = k.split("::", 4)
+        if len(parts) == 5 and parts[0] == "TextAsset":
+            pid = int(parts[1])
+            by_pid.setdefault(pid, {})[f"{parts[3]}::{parts[4]}"] = v
+
+    for obj in env.objects:
+        if obj.type.name != "TextAsset" or obj.path_id not in by_pid:
+            continue
+        data = obj.read()
+        script = getattr(data, "m_Script", None)
+        if script is None:
+            continue
+        raw_bytes = script if isinstance(script, (bytes, bytearray)) else str(script).encode("utf-8", errors="replace")
+        text = raw_bytes.decode("utf-8", errors="replace")
+        sub_map = by_pid[obj.path_id]
+
+        json_sub = {k[6:]: v for k, v in sub_map.items() if k.startswith("json::")}
+        if json_sub:
+            new_text = rebuild_text_format("json", text, json_sub, shape_rtl)
+        else:
+            line_sub = {k[6:]: v for k, v in sub_map.items() if k.startswith("line::")}
+            out_lines = []
+            for l_idx, line in enumerate(text.splitlines()):
+                out_lines.append(maybe_shape_arabic(line_sub[str(l_idx)], shape_rtl) if str(l_idx) in line_sub else line)
+            new_text = "\n".join(out_lines) + ("\n" if text.endswith("\n") else "")
+
+        data.m_Script = new_text.encode("utf-8") if isinstance(script, (bytes, bytearray)) else new_text
+        data.save()
+        patched += 1
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    if path.suffix.lower() == ".bundle":
+        out_path.write_bytes(env.file.save(packer="lz4"))
+    else:
+        out_path.write_bytes(env.file.save())
+    return patched
+
+
+# ─────────────────────────── PIPELINE COMMANDS ───────────────────────────
+
+def collect_files(input_path: Path) -> list[Path]:
+    if input_path.is_file():
+        return [input_path]
+    return sorted(p for p in input_path.rglob("*") if p.is_file())
+
+
+def make_entry_id(file_idx: int, rel_path: str, local_key: str) -> str:
+    return f"{file_idx}::{rel_path}::{local_key}"
+
+
+def load_translations_map(path: Path) -> dict[str, str]:
+    data = json.loads(path.read_text(encoding="utf-8"))
+    if isinstance(data, dict):
+        if "results" in data and isinstance(data["results"], list):
+            return {str(r["id"]): str(r.get("ar") or r.get("text") or "") for r in data["results"] if isinstance(r, dict)}
+        if "entries" in data and isinstance(data["entries"], list):
+            return {str(r["id"]): str(r.get("ar") or r.get("text") or "") for r in data["entries"] if isinstance(r, dict)}
+        return {str(k): str(v) for k, v in data.items()}
+    return {}
+
+
+def cmd_extract(args: argparse.Namespace) -> int:
+    input_path = Path(args.input).resolve()
+    out_dir = Path(args.out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+    base_dir = input_path.parent if input_path.is_file() else input_path
+
+    entries: list[dict[str, str]] = []
+    files_manifest: list[dict[str, Any]] = []
+    probe_items: list[dict[str, Any]] = []
+    ext_counts: dict[str, int] = {}
+
+    for file_idx, fpath in enumerate(collect_files(input_path)):
+        rel = str(fpath.relative_to(base_dir)).replace("\\", "/")
+        ext = fpath.suffix.lower() or "<none>"
+        ext_counts[ext] = ext_counts.get(ext, 0) + 1
+        kind, detail = detect_file_type(fpath)
+
+        if kind == "media_skip":
+            continue
+
+        try:
+            if kind == "locres":
+                _, flat = parse_locres(fpath.read_bytes())
+                files_manifest.append({"file_idx": file_idx, "rel_path": rel, "kind": "locres", "count": len(flat)})
+                for k, v in flat.items():
+                    entries.append({"id": make_entry_id(file_idx, rel, k), "text": v})
+
+            elif kind == "pak":
+                extracted_map, err = inspect_and_extract_pak(fpath)
+                if err or not extracted_map:
+                    head, tail = read_header_footer(fpath)
+                    probe_items.append({
+                        "path": rel,
+                        "extension": ext,
+                        "size": fpath.stat().st_size,
+                        "hex_header": head[:32].hex(" "),
+                        "suspected_engine": suspect_engine(ext, head, tail),
+                        "reason": err or "No .locres found in .pak",
+                    })
+                    continue
+                for sub_name, loc_bytes in extracted_map.items():
+                    _, flat = parse_locres(loc_bytes)
+                    cache_name = f"pak_{file_idx}_{Path(sub_name).name}"
+                    cache_file = out_dir / "pak_cache" / cache_name
+                    cache_file.parent.mkdir(parents=True, exist_ok=True)
+                    cache_file.write_bytes(loc_bytes)
+                    files_manifest.append({
+                        "file_idx": file_idx,
+                        "rel_path": sub_name,
+                        "source_pak": rel,
+                        "cache_file": str(cache_file.relative_to(out_dir)),
+                        "kind": "pak_locres",
+                        "count": len(flat),
+                    })
+                    for k, v in flat.items():
+                        entries.append({"id": make_entry_id(file_idx, sub_name, k), "text": v})
+
+            elif kind == "unity":
+                flat = extract_unity_file(fpath)
+                if flat:
+                    files_manifest.append({"file_idx": file_idx, "rel_path": rel, "kind": "unity", "count": len(flat)})
+                    for k, v in flat.items():
+                        entries.append({"id": make_entry_id(file_idx, rel, k), "text": v})
+
+            elif kind in TEXT_EXTS.values():
+                raw_text = fpath.read_text(encoding="utf-8-sig")
+                flat = extract_text_format(kind, raw_text)
+                if flat:
+                    files_manifest.append({"file_idx": file_idx, "rel_path": rel, "kind": kind, "count": len(flat)})
+                    for k, v in flat.items():
+                        entries.append({"id": make_entry_id(file_idx, rel, k), "text": v})
+
+            else:
+                head, tail = read_header_footer(fpath)
+                probe_items.append({
+                    "path": rel,
+                    "extension": ext,
+                    "size": fpath.stat().st_size,
+                    "hex_header": head[:32].hex(" "),
+                    "suspected_engine": suspect_engine(ext, head, tail),
+                    "reason": detail,
+                })
+        except Exception as exc:
+            head, tail = read_header_footer(fpath)
+            probe_items.append({
+                "path": rel,
+                "extension": ext,
+                "size": fpath.stat().st_size,
+                "hex_header": head[:32].hex(" "),
+                "suspected_engine": suspect_engine(ext, head, tail),
+                "reason": f"Parser error ({type(exc).__name__}): {exc}",
+            })
+
+    job_payload = {
+        "job_id": args.job_id,
+        "mode": "translate",
+        "model_mode": "qwen7b",
+        "checkpoint_every": 500,
+        "glossary": {},
+        "entries": entries,
+    }
+    (out_dir / "extracted.json").write_text(json.dumps(job_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    manifest_payload = {
+        "job_id": args.job_id,
+        "input_root": str(base_dir),
+        "files": files_manifest,
+        "total_entries": len(entries),
+        "unknown_count": len(probe_items),
+    }
+    (out_dir / "manifest.json").write_text(json.dumps(manifest_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    if probe_items:
+        probe_payload = {
+            "job_id": args.job_id,
+            "summary": {
+                "supported_files": len(files_manifest),
+                "unknown_or_encrypted_files": len(probe_items),
+                "extensions": ext_counts,
+            },
+            "unknown_or_encrypted_files": probe_items,
+        }
+        probe_path = Path(args.probe_out) if args.probe_out else (out_dir / f"{args.job_id}_probe.json")
+        probe_path.parent.mkdir(parents=True, exist_ok=True)
+        probe_path.write_text(json.dumps(probe_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        print(f"PROBE_WRITTEN: {probe_path} ({len(probe_items)} unknown/encrypted files)")
+
+    print(f"EXTRACT_OK: files={len(files_manifest)} entries={len(entries)} unknown={len(probe_items)}")
+    return 0
+
+
+def cmd_rebuild(args: argparse.Namespace) -> int:
+    input_path = Path(args.input).resolve()
+    base_dir = input_path.parent if input_path.is_file() else input_path
+    manifest_path = Path(args.manifest).resolve()
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_dir = manifest_path.parent
+    translations = load_translations_map(Path(args.translations).resolve())
+    out_dir = Path(args.out_dir).resolve()
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    # Group translations by (file_idx, rel_path) -> {local_key: ar_text}
+    grouped: dict[tuple[int, str], dict[str, str]] = {}
+    for full_id, ar_text in translations.items():
+        if not ar_text.strip():
+            continue
+        parts = full_id.split("::", 2)
+        if len(parts) != 3:
+            continue
+        f_idx, rel_path, local_key = int(parts[0]), parts[1], parts[2]
+        grouped.setdefault((f_idx, rel_path), {})[local_key] = ar_text
+
+    rebuilt_files = 0
+    total_patched = 0
+
+    for item in manifest.get("files", []):
+        f_idx = int(item["file_idx"])
+        rel_path = item["rel_path"]
+        kind = item["kind"]
+        local_map = grouped.get((f_idx, rel_path), {})
+        if not local_map:
+            continue
+
+        out_file = out_dir / rel_path
+        out_file.parent.mkdir(parents=True, exist_ok=True)
+
+        if kind == "locres":
+            orig_bytes = (base_dir / rel_path).read_bytes()
+            rebuilt_bytes, cnt = rebuild_locres(orig_bytes, local_map, shape_rtl=args.shape_rtl)
+            out_file.write_bytes(rebuilt_bytes)
+            rebuilt_files += 1
+            total_patched += cnt
+        elif kind == "pak_locres":
+            orig_bytes = (manifest_dir / item["cache_file"]).read_bytes()
+            rebuilt_bytes, cnt = rebuild_locres(orig_bytes, local_map, shape_rtl=args.shape_rtl)
+            out_file.write_bytes(rebuilt_bytes)
+            rebuilt_files += 1
+            total_patched += cnt
+        elif kind == "unity":
+            cnt = rebuild_unity_file(base_dir / rel_path, local_map, args.shape_rtl, out_file)
+            rebuilt_files += 1
+            total_patched += cnt
+        elif kind in TEXT_EXTS.values():
+            raw_text = (base_dir / rel_path).read_text(encoding="utf-8-sig")
+            rebuilt_text = rebuild_text_format(kind, raw_text, local_map, args.shape_rtl)
+            out_file.write_text(rebuilt_text, encoding="utf-8")
+            rebuilt_files += 1
+            total_patched += len(local_map)
+
+    print(f"REBUILD_OK: files={rebuilt_files} patched={total_patched} shape_rtl={args.shape_rtl} -> {out_dir}")
+    return 0
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="Game-Agnostic Blind Localization Auto-Router")
+    sub = parser.add_subparsers(dest="command", required=True)
+
+    ex = sub.add_parser("extract", help="Auto-detect and extract translatable strings")
+    ex.add_argument("--input", required=True, help="Input file or directory")
+    ex.add_argument("--out-dir", required=True, help="Working directory for extracted.json & manifest.json")
+    ex.add_argument("--job-id", default="auto_job", help="Job ID")
+    ex.add_argument("--probe-out", default=None, help="Optional path for probe report JSON")
+    ex.set_defaults(func=cmd_extract)
+
+    rb = sub.add_parser("rebuild", help="Rebuild localized game files from translated JSON")
+    rb.add_argument("--input", required=True, help="Original input file or directory")
+    rb.add_argument("--manifest", required=True, help="Path to manifest.json from extract")
+    rb.add_argument("--translations", required=True, help="Translated JSON (Kaggle results or flat dict)")
+    rb.add_argument("--out-dir", required=True, help="Output directory for rebuilt files")
+    rb.add_argument("--shape-rtl", action="store_true", help="Apply Arabic reshaping and BiDi visual reversal")
+    rb.set_defaults(func=cmd_rebuild)
+
+    return parser
+
+
+def main() -> int:
+    parser = build_parser()
+    args = parser.parse_args()
+    return args.func(args)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -19,6 +19,8 @@ on:
           - make_canary
           - dispatch_kaggle
           - sync_status
+          - auto_canary
+          - auto_localize
       drive_input_path:
         description: "Relative path inside gdrive:PS5_Arabi_Workshop/ (e.g. inbox/extracted.json)"
         required: false
@@ -32,6 +34,11 @@ on:
         options:
           - qwen7b
           - nllb
+      shape_rtl:
+        description: "Apply Arabic reshaping & RTL reversal (for games without native RTL)"
+        required: false
+        default: false
+        type: boolean
 
 jobs:
   arabi-pipeline:
@@ -54,7 +61,7 @@ jobs:
           sudo install -m 0755 /tmp/rclone-bin/rclone-*/rclone /usr/local/bin/rclone
           rm -rf /tmp/rclone.zip /tmp/rclone-bin
           rclone version
-          pip install --quiet --upgrade pip kaggle six
+          pip install --quiet --upgrade pip kaggle six UnityPy arabic-reshaper python-bidi pyyaml
           kaggle --version
 
       - name: Configure rclone and Kaggle credentials
@@ -191,6 +198,133 @@ jobs:
           python3 studio/gdrive_sync.py ls "${DRIVE_INPUT_PATH}"
           echo "=== Kaggle Kernel Status ==="
           kaggle kernels status yasserps5/ps5-arabi-translate-worker || true
+
+      - name: Action - auto_canary
+        if: ${{ inputs.action == 'auto_canary' }}
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          DRIVE_INPUT_PATH: ${{ inputs.drive_input_path }}
+          MODEL_MODE: ${{ inputs.model_mode }}
+          SHAPE_RTL: ${{ inputs.shape_rtl }}
+        run: |
+          if [ -z "$DRIVE_INPUT_PATH" ]; then
+            echo "::error::drive_input_path is required for auto_canary"
+            exit 1
+          fi
+          mkdir -p /tmp/arabi_work/input /tmp/arabi_work/extract /tmp/arabi_work/rebuilt
+          rclone copy "gdrive:PS5_Arabi_Workshop/${DRIVE_INPUT_PATH}" /tmp/arabi_work/input
+
+          python3 studio/auto_router.py extract \
+            --input /tmp/arabi_work/input \
+            --out-dir /tmp/arabi_work/extract \
+            --job-id "${JOB_ID}_canary" \
+            --probe-out "/tmp/arabi_work/${JOB_ID}_probe.json"
+
+          if [ -f "/tmp/arabi_work/${JOB_ID}_probe.json" ]; then
+            python3 studio/gdrive_sync.py upload "/tmp/arabi_work/${JOB_ID}_probe.json" "outbox/${JOB_ID}_probe.json"
+          fi
+
+          ENTRY_COUNT=$(python3 -c 'import json; print(len(json.load(open("/tmp/arabi_work/extract/extracted.json", encoding="utf-8"))["entries"]))')
+          if [ "$ENTRY_COUNT" -eq 0 ]; then
+            echo "No extractable entries found; probe report uploaded if applicable."
+            exit 0
+          fi
+
+          python3 studio/canary_gate.py \
+            --extracted /tmp/arabi_work/extract/extracted.json \
+            --out-job /tmp/arabi_work/canary_translate_job.json \
+            --job-id "${JOB_ID}_canary" \
+            --count 40
+
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          p = Path("/tmp/arabi_work/canary_translate_job.json")
+          data = json.loads(p.read_text(encoding="utf-8"))
+          data["model_mode"] = os.environ["MODEL_MODE"]
+          p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+          PY
+
+          python3 studio/kaggle_dispatch.py \
+            --job-file /tmp/arabi_work/canary_translate_job.json \
+            --model-mode "$MODEL_MODE" \
+            --out-file "/tmp/arabi_work/${JOB_ID}_canary_ar.json"
+
+          SHAPE_FLAG=""
+          if [ "$SHAPE_RTL" = "true" ]; then
+            SHAPE_FLAG="--shape-rtl"
+          fi
+
+          python3 studio/auto_router.py rebuild \
+            --input /tmp/arabi_work/input \
+            --manifest /tmp/arabi_work/extract/manifest.json \
+            --translations "/tmp/arabi_work/${JOB_ID}_canary_ar.json" \
+            --out-dir /tmp/arabi_work/rebuilt \
+            $SHAPE_FLAG
+
+          rclone copy /tmp/arabi_work/rebuilt "gdrive:PS5_Arabi_Workshop/outbox/${JOB_ID}_canary_ar/"
+          echo "AUTO_CANARY_OK: outbox/${JOB_ID}_canary_ar/"
+
+      - name: Action - auto_localize
+        if: ${{ inputs.action == 'auto_localize' }}
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          DRIVE_INPUT_PATH: ${{ inputs.drive_input_path }}
+          MODEL_MODE: ${{ inputs.model_mode }}
+          SHAPE_RTL: ${{ inputs.shape_rtl }}
+        run: |
+          if [ -z "$DRIVE_INPUT_PATH" ]; then
+            echo "::error::drive_input_path is required for auto_localize"
+            exit 1
+          fi
+          mkdir -p /tmp/arabi_work/input /tmp/arabi_work/extract /tmp/arabi_work/rebuilt
+          rclone copy "gdrive:PS5_Arabi_Workshop/${DRIVE_INPUT_PATH}" /tmp/arabi_work/input
+
+          python3 studio/auto_router.py extract \
+            --input /tmp/arabi_work/input \
+            --out-dir /tmp/arabi_work/extract \
+            --job-id "${JOB_ID}_full" \
+            --probe-out "/tmp/arabi_work/${JOB_ID}_probe.json"
+
+          if [ -f "/tmp/arabi_work/${JOB_ID}_probe.json" ]; then
+            python3 studio/gdrive_sync.py upload "/tmp/arabi_work/${JOB_ID}_probe.json" "outbox/${JOB_ID}_probe.json"
+          fi
+
+          ENTRY_COUNT=$(python3 -c 'import json; print(len(json.load(open("/tmp/arabi_work/extract/extracted.json", encoding="utf-8"))["entries"]))')
+          if [ "$ENTRY_COUNT" -eq 0 ]; then
+            echo "No extractable entries found; probe report uploaded if applicable."
+            exit 0
+          fi
+
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          p = Path("/tmp/arabi_work/extract/extracted.json")
+          data = json.loads(p.read_text(encoding="utf-8"))
+          data["model_mode"] = os.environ["MODEL_MODE"]
+          data["checkpoint_every"] = 500
+          p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+          PY
+
+          python3 studio/kaggle_dispatch.py \
+            --job-file /tmp/arabi_work/extract/extracted.json \
+            --model-mode "$MODEL_MODE" \
+            --out-file "/tmp/arabi_work/${JOB_ID}_full_ar.json"
+
+          SHAPE_FLAG=""
+          if [ "$SHAPE_RTL" = "true" ]; then
+            SHAPE_FLAG="--shape-rtl"
+          fi
+
+          python3 studio/auto_router.py rebuild \
+            --input /tmp/arabi_work/input \
+            --manifest /tmp/arabi_work/extract/manifest.json \
+            --translations "/tmp/arabi_work/${JOB_ID}_full_ar.json" \
+            --out-dir /tmp/arabi_work/rebuilt \
+            $SHAPE_FLAG
+
+          rclone copy /tmp/arabi_work/rebuilt "gdrive:PS5_Arabi_Workshop/outbox/${JOB_ID}_full_ar/"
+          echo "AUTO_LOCALIZE_OK: outbox/${JOB_ID}_full_ar/"
 
       - name: Upload workflow outputs (if any)
         if: ${{ always() }}
