@@ -1,0 +1,202 @@
+name: PS5 Arabi Cloud Pipeline
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Job identifier (e.g. test_pipeline)"
+        required: true
+        default: "test_pipeline"
+        type: string
+      action:
+        description: "Workshop action to execute"
+        required: true
+        default: "selftest"
+        type: choice
+        options:
+          - selftest
+          - match_pc
+          - make_canary
+          - dispatch_kaggle
+          - sync_status
+      drive_input_path:
+        description: "Relative path inside gdrive:PS5_Arabi_Workshop/ (e.g. inbox/extracted.json)"
+        required: false
+        default: ""
+        type: string
+      model_mode:
+        description: "Translation model mode for Kaggle GPU"
+        required: true
+        default: "qwen7b"
+        type: choice
+        options:
+          - qwen7b
+          - nllb
+
+jobs:
+  arabi-pipeline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install rclone and kaggle-cli
+        run: |
+          curl -fsSL https://downloads.rclone.org/rclone-current-linux-amd64.zip -o /tmp/rclone.zip
+          unzip -q /tmp/rclone.zip -d /tmp/rclone-bin
+          sudo install -m 0755 /tmp/rclone-bin/rclone-*/rclone /usr/local/bin/rclone
+          rm -rf /tmp/rclone.zip /tmp/rclone-bin
+          rclone version
+          pip install --quiet --upgrade pip kaggle
+          kaggle --version
+
+      - name: Configure rclone and Kaggle credentials
+        env:
+          RCLONE_CONFIG_B64: ${{ secrets.RCLONE_CONFIG_B64 }}
+          KAGGLE_JSON_B64: ${{ secrets.KAGGLE_JSON_B64 }}
+        run: |
+          set +x
+          if [ -z "${RCLONE_CONFIG_B64:-}" ]; then
+            echo "::error::Secret RCLONE_CONFIG_B64 is empty or not set."
+            exit 1
+          fi
+          if [ -z "${KAGGLE_JSON_B64:-}" ]; then
+            echo "::error::Secret KAGGLE_JSON_B64 is empty or not set."
+            exit 1
+          fi
+          mkdir -p ~/.config/rclone ~/.kaggle
+          printf '%s' "$RCLONE_CONFIG_B64" | tr -d '[:space:]' | base64 -d > ~/.config/rclone/rclone.conf
+          printf '%s' "$KAGGLE_JSON_B64" | tr -d '[:space:]' | base64 -d > ~/.kaggle/kaggle.json
+          chmod 600 ~/.config/rclone/rclone.conf ~/.kaggle/kaggle.json
+          echo "Credentials configured with 600 permissions."
+
+      - name: Action - selftest
+        if: ${{ inputs.action == 'selftest' }}
+        run: |
+          echo "=== Verifying rclone -> Google Drive ==="
+          rclone lsd gdrive: >/dev/null
+          python3 studio/gdrive_sync.py init
+          python3 studio/gdrive_sync.py ls
+          echo "RCLONE_DRIVE_OK"
+
+          echo "=== Verifying kaggle-cli -> Kaggle ==="
+          kaggle kernels list --mine --page-size 5
+          echo "KAGGLE_CLI_OK"
+
+      - name: Action - match_pc
+        if: ${{ inputs.action == 'match_pc' }}
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          DRIVE_INPUT_PATH: ${{ inputs.drive_input_path }}
+          MODEL_MODE: ${{ inputs.model_mode }}
+        run: |
+          mkdir -p /tmp/arabi_work/match_out
+          INPUT_REL="${DRIVE_INPUT_PATH:-inbox/${JOB_ID}_extracted.json}"
+          python3 studio/gdrive_sync.py download "$INPUT_REL" /tmp/arabi_work/extracted.json
+
+          if rclone lsf "gdrive:PS5_Arabi_Workshop/glossary/${JOB_ID}_pc_port.json" | grep -q .; then
+            PC_PORT_REMOTE="glossary/${JOB_ID}_pc_port.json"
+          else
+            PC_PORT_REMOTE="glossary/pc_port.json"
+          fi
+
+          python3 studio/pc_port_matcher.py \
+            --extracted /tmp/arabi_work/extracted.json \
+            --pc-port "$PC_PORT_REMOTE" \
+            --out-dir /tmp/arabi_work/match_out \
+            --job-id "$JOB_ID"
+
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          p = Path("/tmp/arabi_work/match_out/remaining_translate_job.json")
+          data = json.loads(p.read_text(encoding="utf-8"))
+          data["model_mode"] = os.environ["MODEL_MODE"]
+          p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+          PY
+
+          python3 studio/gdrive_sync.py upload /tmp/arabi_work/match_out/matched_ar.json "outbox/${JOB_ID}_matched_ar.json"
+          python3 studio/gdrive_sync.py upload /tmp/arabi_work/match_out/remaining_translate_job.json "inbox/${JOB_ID}_remaining_translate_job.json"
+
+      - name: Action - make_canary
+        if: ${{ inputs.action == 'make_canary' }}
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          DRIVE_INPUT_PATH: ${{ inputs.drive_input_path }}
+          MODEL_MODE: ${{ inputs.model_mode }}
+        run: |
+          mkdir -p /tmp/arabi_work
+          INPUT_REL="${DRIVE_INPUT_PATH:-inbox/${JOB_ID}_extracted.json}"
+          python3 studio/gdrive_sync.py download "$INPUT_REL" /tmp/arabi_work/extracted.json
+
+          python3 studio/canary_gate.py \
+            --extracted /tmp/arabi_work/extracted.json \
+            --out-job /tmp/arabi_work/canary_translate_job.json \
+            --job-id "${JOB_ID}_canary"
+
+          python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          p = Path("/tmp/arabi_work/canary_translate_job.json")
+          data = json.loads(p.read_text(encoding="utf-8"))
+          data["model_mode"] = os.environ["MODEL_MODE"]
+          p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+          PY
+
+          python3 studio/gdrive_sync.py upload /tmp/arabi_work/canary_translate_job.json "inbox/${JOB_ID}_canary_job.json"
+
+      - name: Action - dispatch_kaggle
+        if: ${{ inputs.action == 'dispatch_kaggle' }}
+        env:
+          JOB_ID: ${{ inputs.job_id }}
+          DRIVE_INPUT_PATH: ${{ inputs.drive_input_path }}
+          MODEL_MODE: ${{ inputs.model_mode }}
+        run: |
+          mkdir -p /tmp/arabi_work
+          OUT_FILE="/tmp/arabi_work/${JOB_ID}_ar.json"
+          if [ -n "$DRIVE_INPUT_PATH" ]; then
+            python3 studio/gdrive_sync.py download "$DRIVE_INPUT_PATH" /tmp/arabi_work/translate_job.json
+            python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          p = Path("/tmp/arabi_work/translate_job.json")
+          data = json.loads(p.read_text(encoding="utf-8"))
+          data["model_mode"] = os.environ["MODEL_MODE"]
+          p.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+          PY
+            python3 studio/kaggle_dispatch.py \
+              --job-file /tmp/arabi_work/translate_job.json \
+              --model-mode "$MODEL_MODE" \
+              --out-file "$OUT_FILE"
+          else
+            python3 studio/kaggle_dispatch.py \
+              --selftest \
+              --model-mode "$MODEL_MODE" \
+              --out-file "$OUT_FILE"
+          fi
+
+      - name: Action - sync_status
+        if: ${{ inputs.action == 'sync_status' }}
+        env:
+          DRIVE_INPUT_PATH: ${{ inputs.drive_input_path }}
+        run: |
+          echo "=== Google Drive Workshop Contents ==="
+          python3 studio/gdrive_sync.py ls "${DRIVE_INPUT_PATH}"
+          echo "=== Kaggle Kernel Status ==="
+          kaggle kernels status yasserps5/ps5-arabi-translate-worker || true
+
+      - name: Upload workflow outputs (if any)
+        if: ${{ always() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: arabi-pipeline-${{ inputs.job_id }}-${{ inputs.action }}
+          path: /tmp/arabi_work/
+          if-no-files-found: ignore
+          retention-days: 7
