@@ -6,8 +6,19 @@ __pycache__/
 
 # Packages, temporary build artifacts & test workspaces
 *.pkg
+*.rpf
+*.pak
+*.ipk
 *.tmp
 workspace/*_test/
+workspace/dumps/
+inbox/
+outbox/
+
+# Secrets & credentials (NEVER commit)
+rclone.conf
+kaggle.json
+.env
 
 # Studio transient chat/session state & logs
 .studio_chat_state.json

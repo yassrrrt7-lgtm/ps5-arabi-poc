@@ -1,0 +1,123 @@
+name: Windows Cloud Worker
+
+on:
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Unique job identifier"
+        required: true
+        default: "init_test"
+        type: string
+      tool:
+        description: "Worker tool to execute"
+        required: true
+        default: "selftest"
+        type: choice
+        options:
+          - selftest
+          - rpkg
+          - neat
+          - custom_cmd
+      drive_input_path:
+        description: "Input path on gdrive (e.g. PS5_Arabi_Workshop/inbox/file.bin)"
+        required: false
+        default: ""
+        type: string
+      drive_output_path:
+        description: "Output path on gdrive (e.g. PS5_Arabi_Workshop/outbox/result)"
+        required: false
+        default: ""
+        type: string
+      extra_args:
+        description: "Extra arguments for the selected tool"
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  run-worker:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install official rclone for Windows
+        shell: pwsh
+        run: |
+          $rcloneZip = "$env:TEMP\rclone.zip"
+          $rcloneDir = "$env:TEMP\rclone-bin"
+          Invoke-WebRequest -Uri "https://downloads.rclone.org/rclone-current-windows-amd64.zip" -OutFile $rcloneZip
+          Expand-Archive -Path $rcloneZip -DestinationPath $rcloneDir -Force
+          $exe = Get-ChildItem -Path $rcloneDir -Filter "rclone.exe" -Recurse | Select-Object -First 1
+          if (-not $exe) { throw "rclone.exe not found after extraction" }
+          $exe.DirectoryName | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          & $exe.FullName version
+
+      - name: Configure rclone from RCLONE_CONFIG_B64
+        shell: pwsh
+        env:
+          RCLONE_CONFIG_B64: ${{ secrets.RCLONE_CONFIG_B64 }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:RCLONE_CONFIG_B64)) {
+            throw "Secret RCLONE_CONFIG_B64 is empty or not set."
+          }
+          $confDir = Join-Path $env:APPDATA "rclone"
+          New-Item -ItemType Directory -Force -Path $confDir | Out-Null
+          $confPath = Join-Path $confDir "rclone.conf"
+          $bytes = [Convert]::FromBase64String($env:RCLONE_CONFIG_B64.Trim())
+          [IO.File]::WriteAllBytes($confPath, $bytes)
+          rclone lsd gdrive: | Out-Null
+          Write-Host "rclone configured successfully."
+
+      - name: Run selftest
+        if: ${{ inputs.tool == 'selftest' }}
+        shell: pwsh
+        run: |
+          $jobId = "${{ inputs.job_id }}"
+          $inputRel = "${{ inputs.drive_input_path }}"
+          if ([string]::IsNullOrWhiteSpace($inputRel)) {
+            $inputRel = "PS5_Arabi_Workshop/inbox/init_test.txt"
+          }
+          $inputRemote = if ($inputRel -match "^gdrive:") { $inputRel } else { "gdrive:$inputRel" }
+          $workDir = Join-Path $env:TEMP "win_worker_$jobId"
+          New-Item -ItemType Directory -Force -Path $workDir | Out-Null
+
+          $localInput = Join-Path $workDir "input_test.bin"
+          rclone copyto $inputRemote $localInput
+          if (-not (Test-Path $localInput)) {
+            throw "Failed to download $inputRemote"
+          }
+
+          $hash = (Get-FileHash -Path $localInput -Algorithm SHA256).Hash.ToLower()
+          $size = (Get-Item $localInput).Length
+
+          $result = [ordered]@{
+            status     = "OK"
+            job_id     = $jobId
+            tool       = "selftest"
+            runner_os  = $env:RUNNER_OS
+            input      = $inputRemote
+            size_bytes = $size
+            sha256     = $hash
+            timestamp  = (Get-Date).ToUniversalTime().ToString("o")
+          }
+          $jsonFile = Join-Path $workDir "${jobId}_win.json"
+          $result | ConvertTo-Json -Depth 4 | Set-Content -Path $jsonFile -Encoding utf8
+
+          $outRel = "${{ inputs.drive_output_path }}"
+          if ([string]::IsNullOrWhiteSpace($outRel)) {
+            $outRemote = "gdrive:PS5_Arabi_Workshop/outbox/${jobId}_win.json"
+          } else {
+            $outRemote = if ($outRel -match "^gdrive:") { $outRel } else { "gdrive:$outRel" }
+          }
+          rclone copyto $jsonFile $outRemote
+          Write-Host "SELFTEST_OK sha256=$hash uploaded=$outRemote"
+
+      - name: Run tool dispatch (rpkg / neat / custom_cmd)
+        if: ${{ inputs.tool != 'selftest' }}
+        shell: pwsh
+        run: |
+          Write-Host "Tool '${{ inputs.tool }}' requested for job '${{ inputs.job_id }}'."
+          Write-Host "Input: ${{ inputs.drive_input_path }} | Output: ${{ inputs.drive_output_path }}"
+          Write-Host "Extra args: ${{ inputs.extra_args }}"
+          throw "Tool '${{ inputs.tool }}' adapter will be wired in Phase 2."
