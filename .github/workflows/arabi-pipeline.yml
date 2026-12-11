@@ -54,7 +54,7 @@ jobs:
           sudo install -m 0755 /tmp/rclone-bin/rclone-*/rclone /usr/local/bin/rclone
           rm -rf /tmp/rclone.zip /tmp/rclone-bin
           rclone version
-          pip install --quiet --upgrade pip kaggle
+          pip install --quiet --upgrade pip kaggle six
           kaggle --version
 
       - name: Configure rclone and Kaggle credentials
