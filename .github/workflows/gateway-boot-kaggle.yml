@@ -12,12 +12,13 @@ jobs:
       - name: Install Kaggle CLI
         run: pip install -q kaggle
 
-      - name: Build and Push Kaggle Runner
+      - name: Build and Push Kaggle Runner V2
         env:
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
           GATEWAY_PASS: ${{ secrets.GATEWAY_PASS }}
           GH_PAT: ${{ secrets.GH_PAT }}
+          AGY_AUTH_B64: ${{ secrets.AGY_AUTH_B64 }}
           RCLONE_CONFIG_B64: ${{ secrets.RCLONE_CONFIG_B64 }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
@@ -29,6 +30,7 @@ jobs:
           key = os.environ["KAGGLE_KEY"].strip()
           gpass = os.environ["GATEWAY_PASS"].strip()
           gh_pat = os.environ.get("GH_PAT", "").strip()
+          agy_b64 = os.environ.get("AGY_AUTH_B64", "").strip()
           rclone_b64 = os.environ.get("RCLONE_CONFIG_B64", "").strip()
           tg_token = os.environ.get("TG_BOT_TOKEN", "").strip()
           tg_chat = os.environ.get("TG_CHAT_ID", "").strip()
@@ -41,8 +43,8 @@ jobs:
 
           os.makedirs("kaggle_boot", exist_ok=True)
           meta = {
-              "id": f"{user.lower()}/ps5-arabi-studio-runner",
-              "title": "PS5 Arabi Studio Runner",
+              "id": f"{user.lower()}/ps5-arabi-studio-v2",
+              "title": "PS5 Arabi Studio V2",
               "code_file": "runner.py",
               "language": "python",
               "kernel_type": "script",
@@ -58,12 +60,14 @@ jobs:
               json.dump(meta, f, indent=2)
 
           runner = textwrap.dedent(r'''
-          import base64, json, os, re, shutil, signal, socket, subprocess, sys, threading, time, urllib.request, zipfile
+          import base64, io, json, os, re, shutil, signal, socket, subprocess, sys, tarfile, threading, time, zipfile
           from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+          import urllib.request
 
           GATEWAY_URL = "https://ps5-arabic.hghh64843.workers.dev/api/update"
           GATEWAY_PASS = __GATEWAY_PASS__
           GH_PAT = __GH_PAT__
+          AGY_AUTH_B64 = __AGY_AUTH_B64__
           RCLONE_B64 = __RCLONE_B64__
           TG_BOT_TOKEN = __TG_BOT_TOKEN__
           TG_CHAT_ID = __TG_CHAT_ID__
@@ -78,7 +82,7 @@ jobs:
                   headers={
                       "Authorization": f"Bearer {GATEWAY_PASS}",
                       "Content-Type": "application/json",
-                      "User-Agent": "Kaggle-Runner"
+                      "User-Agent": "Kaggle-Runner-V2"
                   },
                   method="POST"
               )
@@ -154,6 +158,25 @@ jobs:
 
               return cf_path
 
+          def restore_agy_auth():
+              if not AGY_AUTH_B64:
+                  return
+              try:
+                  raw = base64.b64decode("".join(AGY_AUTH_B64.split()))
+                  home = os.path.expanduser("~")
+                  with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
+                      for member in tf.getmembers():
+                          rel = os.path.normpath(member.name)
+                          if rel.startswith("..") or os.path.isabs(rel):
+                              continue
+                          target = os.path.join(home, rel)
+                          tf.extract(member, path=home)
+                          if member.isfile():
+                              os.chmod(target, 0o600)
+                  print("AGY_AUTH_B64 restored successfully", flush=True)
+              except Exception as e:
+                  print("AGY_AUTH_B64 restore warning:", e, flush=True)
+
           def find_open_port(ports):
               for p in ports:
                   try:
@@ -169,16 +192,85 @@ jobs:
               threading.Thread(target=server.serve_forever, daemon=True).start()
               return port
 
+          def drain_pipe(pipe):
+              try:
+                  for _ in pipe:
+                      pass
+              except Exception:
+                  pass
+
+          def start_tunnel(cf_path, port):
+              # 1. Try Cloudflare Quick Tunnel up to 3 times
+              for attempt in range(1, 4):
+                  print(f"CF tunnel attempt {attempt}/3...", flush=True)
+                  proc = subprocess.Popen(
+                      [cf_path, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
+                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+                  )
+                  deadline = time.time() + 35
+                  url = ""
+                  while time.time() < deadline:
+                      line = proc.stdout.readline()
+                      if not line:
+                          break
+                      m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
+                      if m:
+                          url = m.group(0)
+                          break
+                      if "status 429" in line:
+                          print("CF rate limited (429), retrying...", flush=True)
+                          break
+                  if url:
+                      threading.Thread(target=drain_pipe, args=(proc.stdout,), daemon=True).start()
+                      return proc, url
+                  proc.terminate()
+                  time.sleep(5)
+
+              # 2. Automatic fallback tunnel (localhost.run via SSH)
+              if not shutil.which("ssh"):
+                  subprocess.run(
+                      ["bash", "-c", "apt-get update -qq && apt-get install -y -qq openssh-client"],
+                      check=False
+                  )
+              if shutil.which("ssh"):
+                  print("Switching to backup tunnel (localhost.run)...", flush=True)
+                  proc = subprocess.Popen(
+                      [
+                          "ssh", "-o", "StrictHostKeyChecking=no",
+                          "-o", "UserKnownHostsFile=/dev/null",
+                          "-o", "ServerAliveInterval=30",
+                          "-R", f"80:127.0.0.1:{port}", "nokey@localhost.run"
+                      ],
+                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+                  )
+                  deadline = time.time() + 35
+                  url = ""
+                  while time.time() < deadline:
+                      line = proc.stdout.readline()
+                      if not line:
+                          break
+                      m = re.search(r"https://[a-zA-Z0-9-]+\.lhr\.life", line)
+                      if m:
+                          url = m.group(0)
+                          break
+                  if url:
+                      threading.Thread(target=drain_pipe, args=(proc.stdout,), daemon=True).start()
+                      return proc, url
+                  proc.terminate()
+
+              return None, ""
+
           def main():
               bin_dir = setup_bin_dir()
               cf_path = install_tools(bin_dir)
+              restore_agy_auth()
 
               if RCLONE_B64:
                   try:
                       rc_dir = os.path.expanduser("~/.config/rclone")
                       os.makedirs(rc_dir, exist_ok=True)
                       with open(os.path.join(rc_dir, "rclone.conf"), "wb") as f:
-                          f.write(base64.b64decode(RCLONE_B64))
+                          f.write(base64.b64decode("".join(RCLONE_B64.split())))
                   except Exception as e:
                       print("rclone conf warning:", e, flush=True)
 
@@ -210,6 +302,8 @@ jobs:
               if GH_PAT:
                   env["GH_PAT"] = GH_PAT
                   env["GITHUB_TOKEN"] = GH_PAT
+              if AGY_AUTH_B64:
+                  env["AGY_AUTH_B64"] = "".join(AGY_AUTH_B64.split())
               if TG_BOT_TOKEN:
                   env["TG_BOT_TOKEN"] = TG_BOT_TOKEN
               if TG_CHAT_ID:
@@ -244,30 +338,14 @@ jobs:
               if not active_port:
                   active_port = start_fallback(8080)
 
-              cf_proc = subprocess.Popen(
-                  [cf_path, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{active_port}"],
-                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-              )
-
-              tunnel_url = ""
-              deadline = time.time() + 60
-              while time.time() < deadline:
-                  line = cf_proc.stdout.readline()
-                  if not line:
-                      break
-                  print("CF:", line.strip(), flush=True)
-                  m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
-                  if m:
-                      tunnel_url = m.group(0)
-                      break
-
+              tunnel_proc, tunnel_url = start_tunnel(cf_path, active_port)
               if not tunnel_url:
-                  print("ERROR: Failed to obtain tunnel URL", flush=True)
+                  print("ERROR: All tunnel attempts failed", flush=True)
                   update_gateway("offline", "")
                   sys.exit(1)
 
               update_gateway("online", tunnel_url)
-              print("Studio online:", tunnel_url, flush=True)
+              print("Studio V2 online:", tunnel_url, flush=True)
 
               def cleanup(*_):
                   update_gateway("offline", "")
@@ -278,8 +356,16 @@ jobs:
 
               try:
                   end_time = time.time() + 11 * 3600
-                  while time.time() < end_time and cf_proc.poll() is None:
-                      time.sleep(30)
+                  while time.time() < end_time:
+                      if tunnel_proc.poll() is not None:
+                          print("Tunnel dropped, reconnecting...", flush=True)
+                          tunnel_proc, tunnel_url = start_tunnel(cf_path, active_port)
+                          if tunnel_url:
+                              update_gateway("online", tunnel_url)
+                              print("Studio V2 reconnected:", tunnel_url, flush=True)
+                          else:
+                              break
+                      time.sleep(20)
               finally:
                   update_gateway("offline", "")
 
@@ -291,6 +377,7 @@ jobs:
               runner
               .replace("__GATEWAY_PASS__", json.dumps(gpass))
               .replace("__GH_PAT__", json.dumps(gh_pat))
+              .replace("__AGY_AUTH_B64__", json.dumps(agy_b64))
               .replace("__RCLONE_B64__", json.dumps(rclone_b64))
               .replace("__TG_BOT_TOKEN__", json.dumps(tg_token))
               .replace("__TG_CHAT_ID__", json.dumps(tg_chat))
