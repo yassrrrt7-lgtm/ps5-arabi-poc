@@ -107,27 +107,31 @@ jobs:
 
               cf_path = os.path.join(bin_dir, "cloudflared")
               if not os.path.isfile(cf_path):
-                  urllib.request.urlretrieve(
-                      "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
-                      cf_path
+                  subprocess.run(
+                      ["curl", "-fsSL", "-o", cf_path,
+                       "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"],
+                      check=False
                   )
-                  os.chmod(cf_path, 0o755)
+                  if os.path.isfile(cf_path):
+                      os.chmod(cf_path, 0o755)
 
               if not shutil.which("rclone"):
                   try:
                       rc_zip = "/tmp/rclone.zip"
-                      urllib.request.urlretrieve(
-                          "https://downloads.rclone.org/rclone-current-linux-amd64.zip",
-                          rc_zip
+                      subprocess.run(
+                          ["curl", "-fsSL", "-o", rc_zip,
+                           "https://downloads.rclone.org/rclone-current-linux-amd64.zip"],
+                          check=False
                       )
-                      with zipfile.ZipFile(rc_zip) as zf:
-                          for name in zf.namelist():
-                              if name.endswith("/rclone"):
-                                  rc_path = os.path.join(bin_dir, "rclone")
-                                  with zf.open(name) as src, open(rc_path, "wb") as dst:
-                                      shutil.copyfileobj(src, dst)
-                                  os.chmod(rc_path, 0o755)
-                                  break
+                      if os.path.isfile(rc_zip) and zipfile.is_zipfile(rc_zip):
+                          with zipfile.ZipFile(rc_zip) as zf:
+                              for name in zf.namelist():
+                                  if name.endswith("/rclone"):
+                                      rc_path = os.path.join(bin_dir, "rclone")
+                                      with zf.open(name) as src, open(rc_path, "wb") as dst:
+                                          shutil.copyfileobj(src, dst)
+                                      os.chmod(rc_path, 0o755)
+                                      break
                   except Exception as e:
                       print("rclone install warning:", e, flush=True)
 
@@ -135,7 +139,7 @@ jobs:
                   try:
                       subprocess.run(
                           ["bash", "-c", "curl -fsSL https://antigravity.google/cli/install.sh | bash"],
-                          check=False
+                          timeout=45, check=False
                       )
                   except Exception as e:
                       print("agy install warning:", e, flush=True)
@@ -170,10 +174,13 @@ jobs:
               cf_path = install_tools(bin_dir)
 
               if RCLONE_B64:
-                  rc_dir = os.path.expanduser("~/.config/rclone")
-                  os.makedirs(rc_dir, exist_ok=True)
-                  with open(os.path.join(rc_dir, "rclone.conf"), "wb") as f:
-                      f.write(base64.b64decode(RCLONE_B64))
+                  try:
+                      rc_dir = os.path.expanduser("~/.config/rclone")
+                      os.makedirs(rc_dir, exist_ok=True)
+                      with open(os.path.join(rc_dir, "rclone.conf"), "wb") as f:
+                          f.write(base64.b64decode(RCLONE_B64))
+                  except Exception as e:
+                      print("rclone conf warning:", e, flush=True)
 
               try:
                   os.makedirs("/mnt/ps5_game", exist_ok=True)
@@ -248,12 +255,14 @@ jobs:
                   line = cf_proc.stdout.readline()
                   if not line:
                       break
+                  print("CF:", line.strip(), flush=True)
                   m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
                   if m:
                       tunnel_url = m.group(0)
                       break
 
               if not tunnel_url:
+                  print("ERROR: Failed to obtain tunnel URL", flush=True)
                   update_gateway("offline", "")
                   sys.exit(1)
 
