@@ -18,6 +18,8 @@ jobs:
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
           GATEWAY_PASS: ${{ secrets.GATEWAY_PASS }}
           RCLONE_CONFIG_B64: ${{ secrets.RCLONE_CONFIG_B64 }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: |
           python3 - << 'PYEOF'
           import json, os, textwrap
@@ -26,6 +28,8 @@ jobs:
           key = os.environ["KAGGLE_KEY"].strip()
           gpass = os.environ["GATEWAY_PASS"].strip()
           rclone_b64 = os.environ.get("RCLONE_CONFIG_B64", "").strip()
+          tg_token = os.environ.get("TG_BOT_TOKEN", "").strip()
+          tg_chat = os.environ.get("TG_CHAT_ID", "").strip()
 
           os.makedirs(os.path.expanduser("~/.kaggle"), exist_ok=True)
           kjson = os.path.expanduser("~/.kaggle/kaggle.json")
@@ -51,32 +55,77 @@ jobs:
           with open("kaggle_boot/kernel-metadata.json", "w") as f:
               json.dump(meta, f, indent=2)
 
-          runner = textwrap.dedent(f"""\
-          import base64, json, os, re, signal, socket, subprocess, sys, threading, time, urllib.request
+          runner = textwrap.dedent(r'''
+          import base64, json, os, re, shutil, signal, socket, subprocess, sys, threading, time, urllib.request, zipfile
           from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
           GATEWAY_URL = "https://ps5-arabic.hghh64843.workers.dev/api/update"
-          GATEWAY_PASS = {json.dumps(gpass)}
-          RCLONE_B64 = {json.dumps(rclone_b64)}
+          GATEWAY_PASS = __GATEWAY_PASS__
+          RCLONE_B64 = __RCLONE_B64__
+          TG_BOT_TOKEN = __TG_BOT_TOKEN__
+          TG_CHAT_ID = __TG_CHAT_ID__
           REPO_URL = "https://github.com/yassrrrt7-lgtm/ps5-arabi-poc.git"
           WORK_DIR = "/kaggle/working/ps5-arabi-poc"
 
           def update_gateway(status, tunnel_url=""):
-              data = json.dumps({{"status": status, "tunnel_url": tunnel_url}}).encode()
+              data = json.dumps({"status": status, "tunnel_url": tunnel_url}).encode()
               req = urllib.request.Request(
                   GATEWAY_URL,
                   data=data,
-                  headers={{
-                      "Authorization": f"Bearer {{GATEWAY_PASS}}",
+                  headers={
+                      "Authorization": f"Bearer {GATEWAY_PASS}",
                       "Content-Type": "application/json",
                       "User-Agent": "Kaggle-Runner"
-                  }},
+                  },
                   method="POST"
               )
               try:
                   urllib.request.urlopen(req, timeout=15)
               except Exception as e:
-                  print("Gateway update error:", e)
+                  print("Gateway update error:", e, flush=True)
+
+          def setup_bin_dir():
+              for d in ("/usr/local/bin", "/tmp/arabi_bin"):
+                  try:
+                      os.makedirs(d, exist_ok=True)
+                      probe = os.path.join(d, ".wtest")
+                      with open(probe, "w") as f:
+                          f.write("1")
+                      os.remove(probe)
+                      return d
+                  except OSError:
+                      continue
+              return "/tmp"
+
+          def install_tools(bin_dir):
+              os.environ["PATH"] = bin_dir + ":" + os.environ.get("PATH", "")
+
+              cf_path = os.path.join(bin_dir, "cloudflared")
+              if not os.path.isfile(cf_path):
+                  urllib.request.urlretrieve(
+                      "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
+                      cf_path
+                  )
+                  os.chmod(cf_path, 0o755)
+
+              if not shutil.which("rclone"):
+                  try:
+                      rc_zip = "/tmp/rclone.zip"
+                      urllib.request.urlretrieve(
+                          "https://downloads.rclone.org/rclone-current-linux-amd64.zip",
+                          rc_zip
+                      )
+                      with zipfile.ZipFile(rc_zip) as zf:
+                          for name in zf.namelist():
+                              if name.endswith("/rclone"):
+                                  rc_path = os.path.join(bin_dir, "rclone")
+                                  with zf.open(name) as src, open(rc_path, "wb") as dst:
+                                      shutil.copyfileobj(src, dst)
+                                  os.chmod(rc_path, 0o755)
+                                  break
+                  except Exception as e:
+                      print("rclone install warning:", e, flush=True)
+              return cf_path
 
           def find_open_port(ports):
               for p in ports:
@@ -94,17 +143,30 @@ jobs:
               return port
 
           def main():
+              bin_dir = setup_bin_dir()
+              cf_path = install_tools(bin_dir)
+
               if RCLONE_B64:
                   rc_dir = os.path.expanduser("~/.config/rclone")
                   os.makedirs(rc_dir, exist_ok=True)
                   with open(os.path.join(rc_dir, "rclone.conf"), "wb") as f:
                       f.write(base64.b64decode(RCLONE_B64))
 
+              try:
+                  os.makedirs("/mnt/ps5_game", exist_ok=True)
+              except OSError:
+                  pass
+
               if not os.path.isdir(WORK_DIR):
                   subprocess.run(["git", "clone", "--depth", "1", REPO_URL, WORK_DIR], check=False)
 
               env = os.environ.copy()
               env["PORT"] = "8080"
+              if TG_BOT_TOKEN:
+                  env["TG_BOT_TOKEN"] = TG_BOT_TOKEN
+              if TG_CHAT_ID:
+                  env["TG_CHAT_ID"] = TG_CHAT_ID
+
               root_req = os.path.join(WORK_DIR, "requirements.txt")
               if os.path.isfile(root_req):
                   subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", root_req], check=False)
@@ -125,7 +187,7 @@ jobs:
 
               active_port = None
               if app_proc:
-                  for _ in range(20):
+                  for _ in range(25):
                       active_port = find_open_port([8080, 8000, 5000, 7860, 8501, 3000])
                       if active_port:
                           break
@@ -134,14 +196,8 @@ jobs:
               if not active_port:
                   active_port = start_fallback(8080)
 
-              cf_path = "/tmp/cloudflared"
-              urllib.request.urlretrieve(
-                  "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
-                  cf_path
-              )
-              os.chmod(cf_path, 0o755)
               cf_proc = subprocess.Popen(
-                  [cf_path, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{{active_port}}"],
+                  [cf_path, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{active_port}"],
                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
               )
 
@@ -151,7 +207,7 @@ jobs:
                   line = cf_proc.stdout.readline()
                   if not line:
                       break
-                  m = re.search(r"https://[a-zA-Z0-9-]+\\.trycloudflare\\.com", line)
+                  m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
                   if m:
                       tunnel_url = m.group(0)
                       break
@@ -179,7 +235,15 @@ jobs:
 
           if __name__ == "__main__":
               main()
-          """)
+          ''').lstrip("\n")
+
+          runner = (
+              runner
+              .replace("__GATEWAY_PASS__", json.dumps(gpass))
+              .replace("__RCLONE_B64__", json.dumps(rclone_b64))
+              .replace("__TG_BOT_TOKEN__", json.dumps(tg_token))
+              .replace("__TG_CHAT_ID__", json.dumps(tg_chat))
+          )
           with open("kaggle_boot/runner.py", "w") as f:
               f.write(runner)
           PYEOF
