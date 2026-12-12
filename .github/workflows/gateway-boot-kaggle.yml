@@ -1,0 +1,196 @@
+name: PS5 Arabi Gateway Boot
+
+on:
+  repository_dispatch:
+    types: [start-kaggle]
+  workflow_dispatch:
+
+jobs:
+  boot-kaggle:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Install Kaggle CLI
+        run: pip install -q kaggle
+
+      - name: Build and Push Kaggle Runner
+        env:
+          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
+          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          GATEWAY_PASS: ${{ secrets.GATEWAY_PASS }}
+          RCLONE_CONFIG_B64: ${{ secrets.RCLONE_CONFIG_B64 }}
+        run: |
+          python3 - << 'PYEOF'
+          import json, os, textwrap
+
+          user = os.environ["KAGGLE_USERNAME"].strip()
+          key = os.environ["KAGGLE_KEY"].strip()
+          gpass = os.environ["GATEWAY_PASS"].strip()
+          rclone_b64 = os.environ.get("RCLONE_CONFIG_B64", "").strip()
+
+          os.makedirs(os.path.expanduser("~/.kaggle"), exist_ok=True)
+          kjson = os.path.expanduser("~/.kaggle/kaggle.json")
+          with open(kjson, "w") as f:
+              json.dump({"username": user, "key": key}, f)
+          os.chmod(kjson, 0o600)
+
+          os.makedirs("kaggle_boot", exist_ok=True)
+          meta = {
+              "id": f"{user.lower()}/ps5-arabi-studio-runner",
+              "title": "PS5 Arabi Studio Runner",
+              "code_file": "runner.py",
+              "language": "python",
+              "kernel_type": "script",
+              "is_private": True,
+              "enable_gpu": False,
+              "enable_tpu": False,
+              "enable_internet": True,
+              "dataset_sources": [],
+              "competition_sources": [],
+              "kernel_sources": []
+          }
+          with open("kaggle_boot/kernel-metadata.json", "w") as f:
+              json.dump(meta, f, indent=2)
+
+          runner = textwrap.dedent(f"""\
+          import base64, json, os, re, signal, socket, subprocess, sys, threading, time, urllib.request
+          from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+          GATEWAY_URL = "https://ps5-arabic.hghh64843.workers.dev/api/update"
+          GATEWAY_PASS = {json.dumps(gpass)}
+          RCLONE_B64 = {json.dumps(rclone_b64)}
+          REPO_URL = "https://github.com/yassrrrt7-lgtm/ps5-arabi-poc.git"
+          WORK_DIR = "/kaggle/working/ps5-arabi-poc"
+
+          def update_gateway(status, tunnel_url=""):
+              data = json.dumps({{"status": status, "tunnel_url": tunnel_url}}).encode()
+              req = urllib.request.Request(
+                  GATEWAY_URL,
+                  data=data,
+                  headers={{
+                      "Authorization": f"Bearer {{GATEWAY_PASS}}",
+                      "Content-Type": "application/json",
+                      "User-Agent": "Kaggle-Runner"
+                  }},
+                  method="POST"
+              )
+              try:
+                  urllib.request.urlopen(req, timeout=15)
+              except Exception as e:
+                  print("Gateway update error:", e)
+
+          def find_open_port(ports):
+              for p in ports:
+                  try:
+                      with socket.create_connection(("127.0.0.1", p), timeout=0.5):
+                          return p
+                  except OSError:
+                      pass
+              return None
+
+          def start_fallback(port=8080):
+              os.chdir(WORK_DIR if os.path.isdir(WORK_DIR) else "/kaggle/working")
+              server = ThreadingHTTPServer(("127.0.0.1", port), SimpleHTTPRequestHandler)
+              threading.Thread(target=server.serve_forever, daemon=True).start()
+              return port
+
+          def main():
+              if RCLONE_B64:
+                  rc_dir = os.path.expanduser("~/.config/rclone")
+                  os.makedirs(rc_dir, exist_ok=True)
+                  with open(os.path.join(rc_dir, "rclone.conf"), "wb") as f:
+                      f.write(base64.b64decode(RCLONE_B64))
+
+              if not os.path.isdir(WORK_DIR):
+                  subprocess.run(["git", "clone", "--depth", "1", REPO_URL, WORK_DIR], check=False)
+
+              env = os.environ.copy()
+              env["PORT"] = "8080"
+              root_req = os.path.join(WORK_DIR, "requirements.txt")
+              if os.path.isfile(root_req):
+                  subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", root_req], check=False)
+
+              candidates = [
+                  "studio/app.py", "studio/server.py", "studio/main.py",
+                  "ps5_hub/app.py", "ps5_hub/server.py", "ps5_hub/main.py"
+              ]
+              app_proc = None
+              for rel in candidates:
+                  full = os.path.join(WORK_DIR, rel)
+                  if os.path.isfile(full):
+                      sub_req = os.path.join(os.path.dirname(full), "requirements.txt")
+                      if os.path.isfile(sub_req):
+                          subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", sub_req], check=False)
+                      app_proc = subprocess.Popen([sys.executable, full], cwd=WORK_DIR, env=env)
+                      break
+
+              active_port = None
+              if app_proc:
+                  for _ in range(20):
+                      active_port = find_open_port([8080, 8000, 5000, 7860, 8501, 3000])
+                      if active_port:
+                          break
+                      time.sleep(1)
+
+              if not active_port:
+                  active_port = start_fallback(8080)
+
+              cf_path = "/tmp/cloudflared"
+              urllib.request.urlretrieve(
+                  "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64",
+                  cf_path
+              )
+              os.chmod(cf_path, 0o755)
+              cf_proc = subprocess.Popen(
+                  [cf_path, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{{active_port}}"],
+                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+              )
+
+              tunnel_url = ""
+              deadline = time.time() + 60
+              while time.time() < deadline:
+                  line = cf_proc.stdout.readline()
+                  if not line:
+                      break
+                  m = re.search(r"https://[a-zA-Z0-9-]+\\.trycloudflare\\.com", line)
+                  if m:
+                      tunnel_url = m.group(0)
+                      break
+
+              if not tunnel_url:
+                  update_gateway("offline", "")
+                  sys.exit(1)
+
+              update_gateway("online", tunnel_url)
+              print("Studio online:", tunnel_url, flush=True)
+
+              def cleanup(*_):
+                  update_gateway("offline", "")
+                  sys.exit(0)
+
+              signal.signal(signal.SIGTERM, cleanup)
+              signal.signal(signal.SIGINT, cleanup)
+
+              try:
+                  end_time = time.time() + 11 * 3600
+                  while time.time() < end_time and cf_proc.poll() is None:
+                      time.sleep(30)
+              finally:
+                  update_gateway("offline", "")
+
+          if __name__ == "__main__":
+              main()
+          """)
+          with open("kaggle_boot/runner.py", "w") as f:
+              f.write(runner)
+          PYEOF
+          kaggle kernels push -p kaggle_boot
+
+      - name: Reset Gateway Status on Failure
+        if: failure()
+        env:
+          GATEWAY_PASS: ${{ secrets.GATEWAY_PASS }}
+        run: |
+          curl -s -X POST "https://ps5-arabic.hghh64843.workers.dev/api/update" \
+            -H "Authorization: Bearer ${GATEWAY_PASS}" \
+            -H "Content-Type: application/json" \
+            -d '{"status":"offline","tunnel_url":""}'
