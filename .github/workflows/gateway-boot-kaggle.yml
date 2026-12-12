@@ -17,6 +17,7 @@ jobs:
           KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
           KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
           GATEWAY_PASS: ${{ secrets.GATEWAY_PASS }}
+          GH_PAT: ${{ secrets.GH_PAT }}
           RCLONE_CONFIG_B64: ${{ secrets.RCLONE_CONFIG_B64 }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
@@ -27,6 +28,7 @@ jobs:
           user = os.environ["KAGGLE_USERNAME"].strip()
           key = os.environ["KAGGLE_KEY"].strip()
           gpass = os.environ["GATEWAY_PASS"].strip()
+          gh_pat = os.environ.get("GH_PAT", "").strip()
           rclone_b64 = os.environ.get("RCLONE_CONFIG_B64", "").strip()
           tg_token = os.environ.get("TG_BOT_TOKEN", "").strip()
           tg_chat = os.environ.get("TG_CHAT_ID", "").strip()
@@ -61,6 +63,7 @@ jobs:
 
           GATEWAY_URL = "https://ps5-arabic.hghh64843.workers.dev/api/update"
           GATEWAY_PASS = __GATEWAY_PASS__
+          GH_PAT = __GH_PAT__
           RCLONE_B64 = __RCLONE_B64__
           TG_BOT_TOKEN = __TG_BOT_TOKEN__
           TG_CHAT_ID = __TG_CHAT_ID__
@@ -98,7 +101,9 @@ jobs:
               return "/tmp"
 
           def install_tools(bin_dir):
-              os.environ["PATH"] = bin_dir + ":" + os.environ.get("PATH", "")
+              local_bin = os.path.expanduser("~/.local/bin")
+              os.makedirs(local_bin, exist_ok=True)
+              os.environ["PATH"] = f"{local_bin}:{bin_dir}:" + os.environ.get("PATH", "")
 
               cf_path = os.path.join(bin_dir, "cloudflared")
               if not os.path.isfile(cf_path):
@@ -125,6 +130,24 @@ jobs:
                                   break
                   except Exception as e:
                       print("rclone install warning:", e, flush=True)
+
+              if not shutil.which("agy"):
+                  try:
+                      subprocess.run(
+                          ["bash", "-c", "curl -fsSL https://antigravity.google/cli/install.sh | bash"],
+                          check=False
+                      )
+                  except Exception as e:
+                      print("agy install warning:", e, flush=True)
+
+              agy_local = os.path.join(local_bin, "agy")
+              agy_bin = os.path.join(bin_dir, "agy")
+              if os.path.isfile(agy_local) and not os.path.exists(agy_bin):
+                  try:
+                      os.symlink(agy_local, agy_bin)
+                  except OSError:
+                      pass
+
               return cf_path
 
           def find_open_port(ports):
@@ -157,11 +180,29 @@ jobs:
               except OSError:
                   pass
 
+              subprocess.run(["git", "config", "--global", "user.name", "yassrrrt7-lgtm"], check=False)
+              subprocess.run(["git", "config", "--global", "user.email", "yassrrrt7-lgtm@users.noreply.github.com"], check=False)
+
+              if GH_PAT:
+                  subprocess.run(["git", "config", "--global", "credential.helper", "store"], check=False)
+                  cred_file = os.path.expanduser("~/.git-credentials")
+                  with open(cred_file, "w") as f:
+                      f.write(f"https://x-access-token:{GH_PAT}@github.com\n")
+                  os.chmod(cred_file, 0o600)
+                  clone_url = f"https://x-access-token:{GH_PAT}@github.com/yassrrrt7-lgtm/ps5-arabi-poc.git"
+              else:
+                  clone_url = REPO_URL
+
               if not os.path.isdir(WORK_DIR):
-                  subprocess.run(["git", "clone", "--depth", "1", REPO_URL, WORK_DIR], check=False)
+                  subprocess.run(["git", "clone", "--depth", "1", clone_url, WORK_DIR], check=False)
+              elif GH_PAT:
+                  subprocess.run(["git", "-C", WORK_DIR, "remote", "set-url", "origin", clone_url], check=False)
 
               env = os.environ.copy()
               env["PORT"] = "8080"
+              if GH_PAT:
+                  env["GH_PAT"] = GH_PAT
+                  env["GITHUB_TOKEN"] = GH_PAT
               if TG_BOT_TOKEN:
                   env["TG_BOT_TOKEN"] = TG_BOT_TOKEN
               if TG_CHAT_ID:
@@ -240,6 +281,7 @@ jobs:
           runner = (
               runner
               .replace("__GATEWAY_PASS__", json.dumps(gpass))
+              .replace("__GH_PAT__", json.dumps(gh_pat))
               .replace("__RCLONE_B64__", json.dumps(rclone_b64))
               .replace("__TG_BOT_TOKEN__", json.dumps(tg_token))
               .replace("__TG_CHAT_ID__", json.dumps(tg_chat))
