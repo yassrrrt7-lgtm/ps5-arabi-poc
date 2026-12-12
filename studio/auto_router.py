@@ -45,6 +45,80 @@ TOKEN_RE = re.compile(
     r"|\[[A-Za-z0-9_:\-]+\])"
 )
 TECH_ONLY_RE = re.compile(r"^(?:[0-9]+(?:\.[0-9]+)?|#[0-9a-fA-F]{3,8}|[0-9a-fA-F]{16,}|https?://\S+)$")
+_B64_CHARS_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
+PROG_CLASS_RE = re.compile(
+    r"^(?:UnityEngine|UnityEditor|Unity|System|Microsoft|Mono|TMPro|I2\.Loc|Newtonsoft|Rewired|Sony)\.[A-Za-z0-9_.+`\[\]]+(?:,\s*.*)?$"
+)
+GUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
+ISO_DATETIME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})?$")
+PATH_OR_ASSET_RE = re.compile(
+    r"^(?:(?:[A-Za-z]:)?[/\\]?[^\s]+\.(?:json|bundle|assets|dll|exe|xml|txt|ini|png|jpg|jpeg|tga|dds|wav|ogg|mp3|mp4|shader|mat|prefab|asset)|/?(?:Media|StreamingAssets|Assets|Prefabs)/[^\s]*)$",
+    re.IGNORECASE,
+)
+DOTTED_IDENT_RE = re.compile(r"^[A-Z][A-Za-z0-9_]*(?:\.[A-Za-z0-9_+`\[\]]+)+$")
+PASCAL_IDENT_RE = re.compile(r"^(?:[A-Z][a-z0-9]+){3,}$")
+
+WORKSHOP_SKIP_FILES = {
+    "path_map.json",
+    "scan_report.txt",
+    "manifest.json",
+    "extracted.json",
+    "original_hashes.json",
+    "glossary.json",
+    "progress.md",
+    "readme_ar.txt",
+    "ofl.txt",
+}
+WORKSHOP_SKIP_SUFFIXES = (
+    "_probe.json",
+    "_canary.json",
+    "_canary_ar.json",
+    "_extracted.json",
+    "_translated.json",
+)
+WORKSHOP_SKIP_DIRS = {"pak_cache", "backups", ".git", "__pycache__", ".venv"}
+
+UNITY_SKIP_FILES = {
+    "catalog.bundle",
+    "catalog.json",
+    "settings.json",
+    "runtimeinitializeonloads.json",
+    "scriptingassemblies.json",
+    "unityservicesprojectconfiguration.json",
+    "platform_native_link.xml",
+    "link.xml",
+}
+SKIP_TEXTASSET_NAMES = ("catalog", "linebreaking", "billingmode")
+SKIP_JSON_KEYS = {
+    "m_keydatastring",
+    "m_bucketdatastring",
+    "m_entrydatastring",
+    "m_extradatastring",
+    "m_internalids",
+    "m_providerids",
+    "m_classname",
+    "m_assemblyname",
+    "assemblyname",
+    "namespace",
+    "classname",
+    "methodname",
+    "relative_path",
+    "original_path",
+    "screenshottextureguid",
+    "minigamenametoken",
+    "descriptiontoken",
+    "lastmodified",
+    "guid",
+    "m_guid",
+    "references",
+    "refids",
+    "class",
+    "ns",
+    "asm",
+    "assembly",
+    "selectedlightingpreset",
+    "selectedpostprocessingpreset",
+}
 
 TEXT_EXTS = {
     ".json": "json",
@@ -191,11 +265,41 @@ def detect_file_type(path: Path) -> tuple[str, str]:
     return "unknown", f"Unsupported or proprietary format ({ext or 'no-ext'})"
 
 
+def _is_base64_blob(s: str) -> bool:
+    if len(s) < 24 or any(ch.isspace() for ch in s):
+        return False
+    if not _B64_CHARS_RE.match(s):
+        return False
+    if "+" in s or "/" in s or s.endswith("="):
+        return True
+    return len(s) % 4 == 0 and (any(c.isdigit() for c in s) or len(s) >= 32)
+
+
+def should_skip_file(path: Path, rel_path: str) -> bool:
+    name_low = path.name.lower()
+    if name_low in WORKSHOP_SKIP_FILES or name_low in UNITY_SKIP_FILES:
+        return True
+    if any(name_low.endswith(suf) for suf in WORKSHOP_SKIP_SUFFIXES):
+        return True
+    parts_low = {p.lower() for p in Path(rel_path).parts[:-1]}
+    if parts_low & WORKSHOP_SKIP_DIRS:
+        return True
+    return False
+
+
 def is_translatable_string(val: str) -> bool:
     s = val.strip()
     if not s or len(s) < 2:
         return False
     if TECH_ONLY_RE.match(s):
+        return False
+    if _is_base64_blob(s):
+        return False
+    if PROG_CLASS_RE.match(s) or ("Version=" in s and "PublicKeyToken=" in s):
+        return False
+    if DOTTED_IDENT_RE.match(s) or PASCAL_IDENT_RE.match(s) or s == "Assembly-CSharp":
+        return False
+    if GUID_RE.match(s) or ISO_DATETIME_RE.match(s) or PATH_OR_ASSET_RE.match(s):
         return False
     return any(ch.isalpha() for ch in s)
 
@@ -458,6 +562,11 @@ def inspect_and_extract_pak(pak_path: Path) -> tuple[dict[str, bytes], str | Non
 def _extract_json_obj(obj: Any, prefix: str, out: dict[str, str]) -> None:
     if isinstance(obj, dict):
         for k, v in obj.items():
+            kl = str(k).lower()
+            if kl in SKIP_JSON_KEYS:
+                continue
+            if isinstance(v, str) and (kl.endswith("token") or kl.endswith("guid")) and not any(c.isspace() for c in v):
+                continue
             _extract_json_obj(v, f"{prefix}.{k}" if prefix else str(k), out)
     elif isinstance(obj, list):
         for idx, v in enumerate(obj):
@@ -620,16 +729,189 @@ def rebuild_text_format(kind: str, raw_text: str, translations: dict[str, str], 
 
 # ─────────────────────────── UNITY EXTRACT & REBUILD ───────────────────────────
 
+def _read_unity_str(buf: bytes, off: int) -> tuple[str, int]:
+    if off + 4 > len(buf):
+        raise ValueError("EOF reading Unity string length")
+    (n,) = struct.unpack_from("<i", buf, off)
+    if n < 0 or n > 100000 or off + 4 + n > len(buf):
+        raise ValueError(f"Invalid Unity string length {n} at {off}")
+    off += 4
+    s = buf[off:off + n].decode("utf-8", errors="strict")
+    off += n
+    if off % 4 != 0:
+        off += 4 - (off % 4)
+    return s, off
+
+
+def _write_unity_str(text: str) -> bytes:
+    raw = text.encode("utf-8")
+    pad = (4 - (len(raw) % 4)) % 4
+    return struct.pack("<i", len(raw)) + raw + (b"\x00" * pad)
+
+
+def _parse_i2_binary(raw: bytes) -> dict[str, Any] | None:
+    """Parse stripped-TypeTree I2.Loc.LanguageSourceAsset MonoBehaviour binary."""
+    if len(raw) < 48:
+        return None
+    try:
+        name, name_end = _read_unity_str(raw, 28)
+    except Exception:
+        return None
+
+    for delta in (12, 8, 16, 4):
+        terms_start = name_end + delta
+        if terms_start + 4 > len(raw):
+            continue
+        (term_count,) = struct.unpack_from("<i", raw, terms_start)
+        if not (1 <= term_count <= 200000):
+            continue
+        off = terms_start + 4
+        terms: list[dict[str, Any]] = []
+        ok = True
+        try:
+            for _ in range(term_count):
+                term, off = _read_unity_str(raw, off)
+                if off + 8 > len(raw):
+                    ok = False
+                    break
+                (term_type, lang_cnt) = struct.unpack_from("<ii", raw, off)
+                off += 8
+                if not (0 <= term_type <= 32 and 0 <= lang_cnt <= 200):
+                    ok = False
+                    break
+                langs: list[str] = []
+                for _ in range(lang_cnt):
+                    ls, off = _read_unity_str(raw, off)
+                    langs.append(ls)
+                if off + 4 > len(raw):
+                    ok = False
+                    break
+                (flags_cnt,) = struct.unpack_from("<i", raw, off)
+                off += 4
+                if not (0 <= flags_cnt <= 200) or off + flags_cnt > len(raw):
+                    ok = False
+                    break
+                flags = raw[off:off + flags_cnt]
+                off += flags_cnt
+                if off % 4 != 0:
+                    off += 4 - (off % 4)
+                if off + 4 > len(raw):
+                    ok = False
+                    break
+                (touch_cnt,) = struct.unpack_from("<i", raw, off)
+                off += 4
+                if not (0 <= touch_cnt <= 200):
+                    ok = False
+                    break
+                touch_langs: list[str] = []
+                for _ in range(touch_cnt):
+                    tl, off = _read_unity_str(raw, off)
+                    touch_langs.append(tl)
+                terms.append({
+                    "term": term,
+                    "term_type": term_type,
+                    "langs": langs,
+                    "flags": flags,
+                    "touch_langs": touch_langs,
+                })
+        except Exception:
+            ok = False
+        if ok and len(terms) == term_count:
+            return {
+                "name": name,
+                "terms_start": terms_start,
+                "terms_end": off,
+                "terms": terms,
+            }
+    return None
+
+
+def _rebuild_i2_binary(raw: bytes, local_map: dict[str, str], shape_rtl: bool) -> tuple[bytes, int]:
+    parsed = _parse_i2_binary(raw)
+    if not parsed:
+        return raw, 0
+    patched = 0
+    buf = bytearray()
+    terms = parsed["terms"]
+    buf += struct.pack("<i", len(terms))
+    for idx, item in enumerate(terms):
+        key = f"{idx}::{item['term']}"
+        langs = list(item["langs"])
+        if key in local_map and langs:
+            langs[0] = maybe_shape_arabic(local_map[key], shape_rtl)
+            patched += 1
+        buf += _write_unity_str(item["term"])
+        buf += struct.pack("<ii", item["term_type"], len(langs))
+        for ls in langs:
+            buf += _write_unity_str(ls)
+        flags = item["flags"]
+        buf += struct.pack("<i", len(flags))
+        buf += flags
+        pad = (4 - (len(flags) % 4)) % 4
+        if pad:
+            buf += b"\x00" * pad
+        touch_langs = item["touch_langs"]
+        buf += struct.pack("<i", len(touch_langs))
+        for tl in touch_langs:
+            buf += _write_unity_str(tl)
+    new_raw = raw[:parsed["terms_start"]] + bytes(buf) + raw[parsed["terms_end"]:]
+    return new_raw, patched
+
+
+def _extract_i2_typetree(tree: dict[str, Any], pid: int, extracted: dict[str, str]) -> None:
+    src = tree.get("mSource") or tree
+    for idx, t in enumerate(src.get("mTerms") or []):
+        if isinstance(t, dict):
+            langs = t.get("Languages") or []
+            if langs and isinstance(langs[0], str) and is_translatable_string(langs[0]):
+                term_name = t.get("Term") or f"idx{idx}"
+                extracted[f"I2::{pid}::{idx}::{term_name}"] = langs[0]
+
+
+def _patch_i2_typetree(tree: dict[str, Any], local_map: dict[str, str], shape_rtl: bool) -> int:
+    src = tree.get("mSource") or tree
+    patched = 0
+    for idx, t in enumerate(src.get("mTerms") or []):
+        if isinstance(t, dict):
+            langs = t.get("Languages") or []
+            term_name = t.get("Term") or f"idx{idx}"
+            key = f"{idx}::{term_name}"
+            if langs and key in local_map:
+                langs[0] = maybe_shape_arabic(local_map[key], shape_rtl)
+                patched += 1
+    return patched
+
+
 def extract_unity_file(path: Path) -> dict[str, str]:
     import UnityPy
     env = UnityPy.load(str(path))
     extracted: dict[str, str] = {}
     for obj in env.objects:
+        if obj.type.name == "MonoBehaviour":
+            try:
+                tree = obj.read_typetree()
+                if isinstance(tree, dict) and ("mSource" in tree or "mTerms" in tree):
+                    _extract_i2_typetree(tree, obj.path_id, extracted)
+            except Exception:
+                try:
+                    parsed = _parse_i2_binary(obj.get_raw_data())
+                except Exception:
+                    parsed = None
+                if parsed:
+                    for idx, item in enumerate(parsed["terms"]):
+                        langs = item["langs"]
+                        if langs and is_translatable_string(langs[0]):
+                            term_name = item["term"] or f"idx{idx}"
+                            extracted[f"I2::{obj.path_id}::{idx}::{term_name}"] = langs[0]
+            continue
+
         if obj.type.name != "TextAsset":
             continue
         try:
             data = obj.read()
             name = getattr(data, "m_Name", None) or getattr(data, "name", f"obj_{obj.path_id}")
+            if any(skip in str(name).lower() for skip in SKIP_TEXTASSET_NAMES):
+                continue
             script = getattr(data, "m_Script", None)
             if script is None:
                 continue
@@ -659,15 +941,39 @@ def rebuild_unity_file(path: Path, translations: dict[str, str], shape_rtl: bool
     import UnityPy
     env = UnityPy.load(str(path))
     patched = 0
-    by_pid: dict[int, dict[str, str]] = {}
+    ta_by_pid: dict[int, dict[str, str]] = {}
+    i2_by_pid: dict[int, dict[str, str]] = {}
     for k, v in translations.items():
         parts = k.split("::", 4)
         if len(parts) == 5 and parts[0] == "TextAsset":
             pid = int(parts[1])
-            by_pid.setdefault(pid, {})[f"{parts[3]}::{parts[4]}"] = v
+            ta_by_pid.setdefault(pid, {})[f"{parts[3]}::{parts[4]}"] = v
+        else:
+            i2_parts = k.split("::", 3)
+            if len(i2_parts) == 4 and i2_parts[0] == "I2":
+                pid = int(i2_parts[1])
+                i2_by_pid.setdefault(pid, {})[f"{i2_parts[2]}::{i2_parts[3]}"] = v
 
     for obj in env.objects:
-        if obj.type.name != "TextAsset" or obj.path_id not in by_pid:
+        if obj.type.name == "MonoBehaviour" and obj.path_id in i2_by_pid:
+            local_i2 = i2_by_pid[obj.path_id]
+            try:
+                tree = obj.read_typetree()
+                if isinstance(tree, dict) and ("mSource" in tree or "mTerms" in tree):
+                    c = _patch_i2_typetree(tree, local_i2, shape_rtl)
+                    if c:
+                        obj.save_typetree(tree)
+                        patched += c
+                    continue
+            except Exception:
+                pass
+            new_raw, c = _rebuild_i2_binary(obj.get_raw_data(), local_i2, shape_rtl)
+            if c:
+                obj.set_raw_data(new_raw)
+                patched += c
+            continue
+
+        if obj.type.name != "TextAsset" or obj.path_id not in ta_by_pid:
             continue
         data = obj.read()
         script = getattr(data, "m_Script", None)
@@ -675,7 +981,7 @@ def rebuild_unity_file(path: Path, translations: dict[str, str], shape_rtl: bool
             continue
         raw_bytes = script if isinstance(script, (bytes, bytearray)) else str(script).encode("utf-8", errors="replace")
         text = raw_bytes.decode("utf-8", errors="replace")
-        sub_map = by_pid[obj.path_id]
+        sub_map = ta_by_pid[obj.path_id]
 
         json_sub = {k[6:]: v for k, v in sub_map.items() if k.startswith("json::")}
         if json_sub:
@@ -735,6 +1041,8 @@ def cmd_extract(args: argparse.Namespace) -> int:
 
     for file_idx, fpath in enumerate(collect_files(input_path)):
         rel = str(fpath.relative_to(base_dir)).replace("\\", "/")
+        if should_skip_file(fpath, rel):
+            continue
         ext = fpath.suffix.lower() or "<none>"
         ext_counts[ext] = ext_counts.get(ext, 0) + 1
         kind, detail = detect_file_type(fpath)
