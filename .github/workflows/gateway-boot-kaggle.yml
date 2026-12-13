@@ -2,20 +2,31 @@ name: PS5 Arabi Gateway Boot
 
 on:
   repository_dispatch:
-    types: [start-kaggle]
+    types: [start-studio, stop-studio, start-kaggle]
   workflow_dispatch:
+    inputs:
+      action:
+        description: "Action to perform (start or stop)"
+        required: false
+        default: "start"
+
+concurrency:
+  group: ps5-arabi-lightning
+  cancel-in-progress: true
 
 jobs:
-  boot-kaggle:
+  lightning-control:
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     steps:
-      - name: Install Kaggle CLI
-        run: pip install -q kaggle
+      - name: Install Lightning SDK
+        run: pip install -q --upgrade lightning-sdk
 
-      - name: Build and Push Kaggle Runner V2
+      - name: Control Lightning AI Studio
         env:
-          KAGGLE_USERNAME: ${{ secrets.KAGGLE_USERNAME }}
-          KAGGLE_KEY: ${{ secrets.KAGGLE_KEY }}
+          ACTION: ${{ github.event.action || github.event.inputs.action || 'start-studio' }}
+          LIGHTNING_API_KEY: ${{ secrets.LIGHTNING_API_KEY }}
+          LIGHTNING_TEAMSPACE: ${{ secrets.LIGHTNING_TEAMSPACE }}
           GATEWAY_PASS: ${{ secrets.GATEWAY_PASS }}
           GH_PAT: ${{ secrets.GH_PAT }}
           AGY_AUTH_B64: ${{ secrets.AGY_AUTH_B64 }}
@@ -24,55 +35,14 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: |
           python3 - << 'PYEOF'
-          import json, os, textwrap
+          import json, os, sys, textwrap, time, urllib.request
+          from lightning_sdk import Machine, Studio
 
-          user = os.environ["KAGGLE_USERNAME"].strip()
-          key = os.environ["KAGGLE_KEY"].strip()
-          gpass = os.environ["GATEWAY_PASS"].strip()
-          gh_pat = os.environ.get("GH_PAT", "").strip()
-          agy_b64 = os.environ.get("AGY_AUTH_B64", "").strip()
-          rclone_b64 = os.environ.get("RCLONE_CONFIG_B64", "").strip()
-          tg_token = os.environ.get("TG_BOT_TOKEN", "").strip()
-          tg_chat = os.environ.get("TG_CHAT_ID", "").strip()
-
-          os.makedirs(os.path.expanduser("~/.kaggle"), exist_ok=True)
-          kjson = os.path.expanduser("~/.kaggle/kaggle.json")
-          with open(kjson, "w") as f:
-              json.dump({"username": user, "key": key}, f)
-          os.chmod(kjson, 0o600)
-
-          os.makedirs("kaggle_boot", exist_ok=True)
-          meta = {
-              "id": f"{user.lower()}/ps5-arabi-studio-v2",
-              "title": "PS5 Arabi Studio V2",
-              "code_file": "runner.py",
-              "language": "python",
-              "kernel_type": "script",
-              "is_private": True,
-              "enable_gpu": False,
-              "enable_tpu": False,
-              "enable_internet": True,
-              "dataset_sources": [],
-              "competition_sources": [],
-              "kernel_sources": []
-          }
-          with open("kaggle_boot/kernel-metadata.json", "w") as f:
-              json.dump(meta, f, indent=2)
-
-          runner = textwrap.dedent(r'''
-          import base64, io, json, os, re, shutil, signal, socket, subprocess, sys, tarfile, threading, time, zipfile
-          from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
-          import urllib.request
-
+          ACTION = os.environ.get("ACTION", "start-studio").strip().lower()
+          TEAMSPACE = os.environ["LIGHTNING_TEAMSPACE"].strip()
+          STUDIO_NAME = "ps5-arabi-studio"
           GATEWAY_URL = "https://ps5-arabic.hghh64843.workers.dev/api/update"
-          GATEWAY_PASS = __GATEWAY_PASS__
-          GH_PAT = __GH_PAT__
-          AGY_AUTH_B64 = __AGY_AUTH_B64__
-          RCLONE_B64 = __RCLONE_B64__
-          TG_BOT_TOKEN = __TG_BOT_TOKEN__
-          TG_CHAT_ID = __TG_CHAT_ID__
-          REPO_URL = "https://github.com/yassrrrt7-lgtm/ps5-arabi-poc.git"
-          WORK_DIR = "/kaggle/working/ps5-arabi-poc"
+          GATEWAY_PASS = os.environ.get("GATEWAY_PASS", "").strip()
 
           def update_gateway(status, tunnel_url=""):
               data = json.dumps({"status": status, "tunnel_url": tunnel_url}).encode()
@@ -82,7 +52,100 @@ jobs:
                   headers={
                       "Authorization": f"Bearer {GATEWAY_PASS}",
                       "Content-Type": "application/json",
-                      "User-Agent": "Kaggle-Runner-V2"
+                      "User-Agent": "Lightning-Controller"
+                  },
+                  method="POST"
+              )
+              try:
+                  urllib.request.urlopen(req, timeout=15)
+              except Exception as e:
+                  print("Gateway update warning:", e, flush=True)
+
+          def get_studio(create_ok=True):
+              try:
+                  return Studio(STUDIO_NAME, teamspace=TEAMSPACE, create_ok=create_ok)
+              except Exception:
+                  if "/" in TEAMSPACE:
+                      org, ts = TEAMSPACE.split("/", 1)
+                      return Studio(name=STUDIO_NAME, teamspace=ts, org=org, create_ok=create_ok)
+                  raise
+
+          if ACTION in ("stop-studio", "stop"):
+              print("Stopping Lightning AI Studio...", flush=True)
+              try:
+                  studio = get_studio(create_ok=False)
+                  studio.stop()
+                  print("Studio stopped successfully.", flush=True)
+              except Exception as e:
+                  print("Stop note:", e, flush=True)
+              update_gateway("offline", "")
+              sys.exit(0)
+
+          print("Connecting to Lightning AI Studio...", flush=True)
+          studio = get_studio(create_ok=True)
+          status = str(getattr(studio, "status", "")).lower()
+          print("Current status:", status, flush=True)
+
+          if "running" not in status:
+              print("Starting CPU Studio...", flush=True)
+              try:
+                  studio.start(Machine.CPU)
+              except Exception as e:
+                  print("Fallback start():", e, flush=True)
+                  studio.start()
+
+          # حفظ الأسرار في ملف مؤقت ورفعه بشكل خاص داخل الاستوديو بدون إظهارها في السجلات
+          env_payload = {
+              "GATEWAY_PASS": GATEWAY_PASS,
+              "GH_PAT": os.environ.get("GH_PAT", "").strip(),
+              "AGY_AUTH_B64": os.environ.get("AGY_AUTH_B64", "").strip(),
+              "RCLONE_CONFIG_B64": os.environ.get("RCLONE_CONFIG_B64", "").strip(),
+              "TG_BOT_TOKEN": os.environ.get("TG_BOT_TOKEN", "").strip(),
+              "TG_CHAT_ID": os.environ.get("TG_CHAT_ID", "").strip(),
+          }
+          with open("/tmp/arabi_env.json", "w") as f:
+              json.dump(env_payload, f)
+
+          daemon_code = textwrap.dedent(r'''
+          import base64, io, json, os, re, shutil, signal, socket, subprocess, sys, tarfile, threading, time, urllib.request, zipfile
+          from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+          GATEWAY_URL = "https://ps5-arabic.hghh64843.workers.dev/api/update"
+          REPO_SLUG = "yassrrrt7-lgtm/ps5-arabi-poc"
+          HOME = os.path.expanduser("~")
+          STUDIO_DIR = os.path.dirname(os.path.abspath(__file__))
+          ENV_FILE = os.path.join(STUDIO_DIR, ".arabi_env.json")
+          WORK_DIR = os.path.join(HOME, "ps5-arabi-poc")
+          LOCAL_BIN = os.path.join(HOME, ".local", "bin")
+          READY_FILE = "/tmp/arabi_ready"
+
+          def load_cfg():
+              if os.path.isfile(ENV_FILE):
+                  try:
+                      os.chmod(ENV_FILE, 0o600)
+                  except OSError:
+                      pass
+                  with open(ENV_FILE, "r") as f:
+                      return json.load(f)
+              return {}
+
+          CFG = load_cfg()
+          GATEWAY_PASS = CFG.get("GATEWAY_PASS", "")
+          GH_PAT = CFG.get("GH_PAT", "")
+          AGY_AUTH_B64 = CFG.get("AGY_AUTH_B64", "")
+          RCLONE_B64 = CFG.get("RCLONE_CONFIG_B64", "")
+          TG_BOT_TOKEN = CFG.get("TG_BOT_TOKEN", "")
+          TG_CHAT_ID = CFG.get("TG_CHAT_ID", "")
+
+          def update_gateway(status, tunnel_url=""):
+              data = json.dumps({"status": status, "tunnel_url": tunnel_url}).encode()
+              req = urllib.request.Request(
+                  GATEWAY_URL,
+                  data=data,
+                  headers={
+                      "Authorization": f"Bearer {GATEWAY_PASS}",
+                      "Content-Type": "application/json",
+                      "User-Agent": "Lightning-Arabi-Daemon"
                   },
                   method="POST"
               )
@@ -91,26 +154,13 @@ jobs:
               except Exception as e:
                   print("Gateway update error:", e, flush=True)
 
-          def setup_bin_dir():
-              for d in ("/usr/local/bin", "/tmp/arabi_bin"):
-                  try:
-                      os.makedirs(d, exist_ok=True)
-                      probe = os.path.join(d, ".wtest")
-                      with open(probe, "w") as f:
-                          f.write("1")
-                      os.remove(probe)
-                      return d
-                  except OSError:
-                      continue
-              return "/tmp"
+          def install_tools():
+              os.makedirs(LOCAL_BIN, exist_ok=True)
+              os.environ["PATH"] = f"{LOCAL_BIN}:/usr/local/bin:" + os.environ.get("PATH", "")
 
-          def install_tools(bin_dir):
-              local_bin = os.path.expanduser("~/.local/bin")
-              os.makedirs(local_bin, exist_ok=True)
-              os.environ["PATH"] = f"{local_bin}:{bin_dir}:" + os.environ.get("PATH", "")
-
-              cf_path = os.path.join(bin_dir, "cloudflared")
+              cf_path = os.path.join(LOCAL_BIN, "cloudflared")
               if not os.path.isfile(cf_path):
+                  print("Installing cloudflared...", flush=True)
                   subprocess.run(
                       ["curl", "-fsSL", "-o", cf_path,
                        "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"],
@@ -120,6 +170,7 @@ jobs:
                       os.chmod(cf_path, 0o755)
 
               if not shutil.which("rclone"):
+                  print("Installing rclone...", flush=True)
                   try:
                       rc_zip = "/tmp/rclone.zip"
                       subprocess.run(
@@ -131,51 +182,85 @@ jobs:
                           with zipfile.ZipFile(rc_zip) as zf:
                               for name in zf.namelist():
                                   if name.endswith("/rclone"):
-                                      rc_path = os.path.join(bin_dir, "rclone")
+                                      rc_path = os.path.join(LOCAL_BIN, "rclone")
                                       with zf.open(name) as src, open(rc_path, "wb") as dst:
                                           shutil.copyfileobj(src, dst)
                                       os.chmod(rc_path, 0o755)
                                       break
                   except Exception as e:
-                      print("rclone install warning:", e, flush=True)
+                      print("rclone warning:", e, flush=True)
+
+              if not shutil.which("bore"):
+                  print("Installing bore (PS5 tunnel)...", flush=True)
+                  subprocess.run(
+                      ["bash", "-c",
+                       f"curl -fsSL https://github.com/ekzhang/bore/releases/download/v0.5.2/bore-v0.5.2-x86_64-unknown-linux-musl.tar.gz | tar -xz -C '{LOCAL_BIN}'"],
+                      check=False
+                  )
 
               if not shutil.which("agy"):
+                  print("Installing Antigravity CLI (agy)...", flush=True)
                   try:
                       subprocess.run(
                           ["bash", "-c", "curl -fsSL https://antigravity.google/cli/install.sh | bash"],
-                          timeout=45, check=False
+                          timeout=60, check=False
                       )
                   except Exception as e:
-                      print("agy install warning:", e, flush=True)
+                      print("agy warning:", e, flush=True)
 
-              agy_local = os.path.join(local_bin, "agy")
-              agy_bin = os.path.join(bin_dir, "agy")
-              if os.path.isfile(agy_local) and not os.path.exists(agy_bin):
-                  try:
-                      os.symlink(agy_local, agy_bin)
-                  except OSError:
-                      pass
+              for tool in ("cloudflared", "rclone", "bore", "agy"):
+                  src = os.path.join(LOCAL_BIN, tool)
+                  if os.path.isfile(src) and not os.path.exists(f"/usr/local/bin/{tool}"):
+                      subprocess.run(["sudo", "-n", "ln", "-sf", src, f"/usr/local/bin/{tool}"], check=False)
 
               return cf_path
 
-          def restore_agy_auth():
-              if not AGY_AUTH_B64:
-                  return
-              try:
-                  raw = base64.b64decode("".join(AGY_AUTH_B64.split()))
-                  home = os.path.expanduser("~")
-                  with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
-                      for member in tf.getmembers():
-                          rel = os.path.normpath(member.name)
-                          if rel.startswith("..") or os.path.isabs(rel):
-                              continue
-                          target = os.path.join(home, rel)
-                          tf.extract(member, path=home)
-                          if member.isfile():
-                              os.chmod(target, 0o600)
-                  print("AGY_AUTH_B64 restored successfully", flush=True)
-              except Exception as e:
-                  print("AGY_AUTH_B64 restore warning:", e, flush=True)
+          def restore_auth_and_config():
+              if AGY_AUTH_B64:
+                  try:
+                      raw = base64.b64decode("".join(AGY_AUTH_B64.split()))
+                      with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
+                          for member in tf.getmembers():
+                              rel = os.path.normpath(member.name)
+                              if rel.startswith("..") or os.path.isabs(rel):
+                                  continue
+                              target = os.path.join(HOME, rel)
+                              tf.extract(member, path=HOME)
+                              if member.isfile():
+                                  os.chmod(target, 0o600)
+                      print("AGY_AUTH_B64 restored.", flush=True)
+                  except Exception as e:
+                      print("AGY restore warning:", e, flush=True)
+
+              if RCLONE_B64:
+                  try:
+                      rc_dir = os.path.join(HOME, ".config", "rclone")
+                      os.makedirs(rc_dir, exist_ok=True)
+                      with open(os.path.join(rc_dir, "rclone.conf"), "wb") as f:
+                          f.write(base64.b64decode("".join(RCLONE_B64.split())))
+                  except Exception as e:
+                      print("rclone conf warning:", e, flush=True)
+
+              subprocess.run(["sudo", "-n", "mkdir", "-p", "/mnt/ps5_game"], check=False)
+              subprocess.run(["sudo", "-n", "chmod", "777", "/mnt/ps5_game"], check=False)
+
+              subprocess.run(["git", "config", "--global", "user.name", "yassrrrt7-lgtm"], check=False)
+              subprocess.run(["git", "config", "--global", "user.email", "yassrrrt7-lgtm@users.noreply.github.com"], check=False)
+              if GH_PAT:
+                  subprocess.run(["git", "config", "--global", "credential.helper", "store"], check=False)
+                  cred_file = os.path.join(HOME, ".git-credentials")
+                  with open(cred_file, "w") as f:
+                      f.write(f"https://x-access-token:{GH_PAT}@github.com\n")
+                  os.chmod(cred_file, 0o600)
+                  clone_url = f"https://x-access-token:{GH_PAT}@github.com/{REPO_SLUG}.git"
+              else:
+                  clone_url = f"https://github.com/{REPO_SLUG}.git"
+
+              if not os.path.isdir(os.path.join(WORK_DIR, ".git")):
+                  subprocess.run(["git", "clone", "--depth", "1", clone_url, WORK_DIR], check=False)
+              else:
+                  subprocess.run(["git", "-C", WORK_DIR, "remote", "set-url", "origin", clone_url], check=False)
+                  subprocess.run(["git", "-C", WORK_DIR, "pull", "--ff-only"], check=False)
 
           def find_open_port(ports):
               for p in ports:
@@ -186,119 +271,10 @@ jobs:
                       pass
               return None
 
-          def start_fallback(port=8080):
-              os.chdir(WORK_DIR if os.path.isdir(WORK_DIR) else "/kaggle/working")
-              server = ThreadingHTTPServer(("127.0.0.1", port), SimpleHTTPRequestHandler)
-              threading.Thread(target=server.serve_forever, daemon=True).start()
-              return port
-
-          def drain_pipe(pipe):
-              try:
-                  for _ in pipe:
-                      pass
-              except Exception:
-                  pass
-
-          def start_tunnel(cf_path, port):
-              # 1. Try Cloudflare Quick Tunnel up to 3 times
-              for attempt in range(1, 4):
-                  print(f"CF tunnel attempt {attempt}/3...", flush=True)
-                  proc = subprocess.Popen(
-                      [cf_path, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
-                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-                  )
-                  deadline = time.time() + 35
-                  url = ""
-                  while time.time() < deadline:
-                      line = proc.stdout.readline()
-                      if not line:
-                          break
-                      m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
-                      if m:
-                          url = m.group(0)
-                          break
-                      if "status 429" in line:
-                          print("CF rate limited (429), retrying...", flush=True)
-                          break
-                  if url:
-                      threading.Thread(target=drain_pipe, args=(proc.stdout,), daemon=True).start()
-                      return proc, url
-                  proc.terminate()
-                  time.sleep(5)
-
-              # 2. Automatic fallback tunnel (localhost.run via SSH)
-              if not shutil.which("ssh"):
-                  subprocess.run(
-                      ["bash", "-c", "apt-get update -qq && apt-get install -y -qq openssh-client"],
-                      check=False
-                  )
-              if shutil.which("ssh"):
-                  print("Switching to backup tunnel (localhost.run)...", flush=True)
-                  proc = subprocess.Popen(
-                      [
-                          "ssh", "-o", "StrictHostKeyChecking=no",
-                          "-o", "UserKnownHostsFile=/dev/null",
-                          "-o", "ServerAliveInterval=30",
-                          "-R", f"80:127.0.0.1:{port}", "nokey@localhost.run"
-                      ],
-                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-                  )
-                  deadline = time.time() + 35
-                  url = ""
-                  while time.time() < deadline:
-                      line = proc.stdout.readline()
-                      if not line:
-                          break
-                      m = re.search(r"https://[a-zA-Z0-9-]+\.lhr\.life", line)
-                      if m:
-                          url = m.group(0)
-                          break
-                  if url:
-                      threading.Thread(target=drain_pipe, args=(proc.stdout,), daemon=True).start()
-                      return proc, url
-                  proc.terminate()
-
-              return None, ""
-
-          def main():
-              bin_dir = setup_bin_dir()
-              cf_path = install_tools(bin_dir)
-              restore_agy_auth()
-
-              if RCLONE_B64:
-                  try:
-                      rc_dir = os.path.expanduser("~/.config/rclone")
-                      os.makedirs(rc_dir, exist_ok=True)
-                      with open(os.path.join(rc_dir, "rclone.conf"), "wb") as f:
-                          f.write(base64.b64decode("".join(RCLONE_B64.split())))
-                  except Exception as e:
-                      print("rclone conf warning:", e, flush=True)
-
-              try:
-                  os.makedirs("/mnt/ps5_game", exist_ok=True)
-              except OSError:
-                  pass
-
-              subprocess.run(["git", "config", "--global", "user.name", "yassrrrt7-lgtm"], check=False)
-              subprocess.run(["git", "config", "--global", "user.email", "yassrrrt7-lgtm@users.noreply.github.com"], check=False)
-
-              if GH_PAT:
-                  subprocess.run(["git", "config", "--global", "credential.helper", "store"], check=False)
-                  cred_file = os.path.expanduser("~/.git-credentials")
-                  with open(cred_file, "w") as f:
-                      f.write(f"https://x-access-token:{GH_PAT}@github.com\n")
-                  os.chmod(cred_file, 0o600)
-                  clone_url = f"https://x-access-token:{GH_PAT}@github.com/yassrrrt7-lgtm/ps5-arabi-poc.git"
-              else:
-                  clone_url = REPO_URL
-
-              if not os.path.isdir(WORK_DIR):
-                  subprocess.run(["git", "clone", "--depth", "1", clone_url, WORK_DIR], check=False)
-              elif GH_PAT:
-                  subprocess.run(["git", "-C", WORK_DIR, "remote", "set-url", "origin", clone_url], check=False)
-
+          def start_studio_app():
               env = os.environ.copy()
               env["PORT"] = "8080"
+              env["HOST"] = "127.0.0.1"
               if GH_PAT:
                   env["GH_PAT"] = GH_PAT
                   env["GITHUB_TOKEN"] = GH_PAT
@@ -309,85 +285,176 @@ jobs:
               if TG_CHAT_ID:
                   env["TG_CHAT_ID"] = TG_CHAT_ID
 
-              root_req = os.path.join(WORK_DIR, "requirements.txt")
-              if os.path.isfile(root_req):
-                  subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", root_req], check=False)
+              req_marker = os.path.join(HOME, ".arabi_deps_ok")
+              if not os.path.isfile(req_marker):
+                  for req in (os.path.join(WORK_DIR, "requirements.txt"), os.path.join(WORK_DIR, "studio", "requirements.txt")):
+                      if os.path.isfile(req):
+                          subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", req], check=False)
+                  with open(req_marker, "w") as f:
+                      f.write("ok")
 
               candidates = [
                   "studio/app.py", "studio/server.py", "studio/main.py",
-                  "ps5_hub/app.py", "ps5_hub/server.py", "ps5_hub/main.py"
+                  "ps5_hub/app.py", "ps5_hub/server.py", "ps5_hub/main.py",
               ]
-              app_proc = None
               for rel in candidates:
                   full = os.path.join(WORK_DIR, rel)
                   if os.path.isfile(full):
-                      sub_req = os.path.join(os.path.dirname(full), "requirements.txt")
-                      if os.path.isfile(sub_req):
-                          subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", sub_req], check=False)
-                      app_proc = subprocess.Popen([sys.executable, full], cwd=WORK_DIR, env=env)
-                      break
+                      proc = subprocess.Popen([sys.executable, full], cwd=WORK_DIR, env=env)
+                      for _ in range(30):
+                          p = find_open_port([8080, 8000, 5000, 7860, 8501, 3000])
+                          if p:
+                              return proc, p
+                          if proc.poll() is not None:
+                              break
+                          time.sleep(1)
+                      return proc, 8080
 
-              active_port = None
-              if app_proc:
-                  for _ in range(25):
-                      active_port = find_open_port([8080, 8000, 5000, 7860, 8501, 3000])
-                      if active_port:
+              os.chdir(WORK_DIR if os.path.isdir(WORK_DIR) else HOME)
+              srv = ThreadingHTTPServer(("127.0.0.1", 8080), SimpleHTTPRequestHandler)
+              threading.Thread(target=srv.serve_forever, daemon=True).start()
+              return None, 8080
+
+          def drain(pipe):
+              try:
+                  for _ in pipe:
+                      pass
+              except Exception:
+                  pass
+
+          def start_tunnel(cf_path, port):
+              for attempt in range(1, 4):
+                  proc = subprocess.Popen(
+                      [cf_path, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
+                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+                  )
+                  deadline = time.time() + 30
+                  url = ""
+                  while time.time() < deadline:
+                      line = proc.stdout.readline()
+                      if not line:
                           break
-                      time.sleep(1)
+                      m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
+                      if m:
+                          url = m.group(0)
+                          break
+                      if "status 429" in line:
+                          break
+                  if url:
+                      threading.Thread(target=drain, args=(proc.stdout,), daemon=True).start()
+                      return proc, url
+                  proc.terminate()
+                  time.sleep(4)
 
-              if not active_port:
-                  active_port = start_fallback(8080)
+              # نفق احتياطي تلقائي في حال تقييد trycloudflare
+              if shutil.which("ssh"):
+                  proc = subprocess.Popen(
+                      [
+                          "ssh", "-o", "StrictHostKeyChecking=no",
+                          "-o", "UserKnownHostsFile=/dev/null",
+                          "-o", "ServerAliveInterval=30",
+                          "-R", f"80:127.0.0.1:{port}", "nokey@localhost.run"
+                      ],
+                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+                  )
+                  deadline = time.time() + 30
+                  url = ""
+                  while time.time() < deadline:
+                      line = proc.stdout.readline()
+                      if not line:
+                          break
+                      m = re.search(r"https://[a-zA-Z0-9-]+\.lhr\.life", line)
+                      if m:
+                          url = m.group(0)
+                          break
+                  if url:
+                      threading.Thread(target=drain, args=(proc.stdout,), daemon=True).start()
+                      return proc, url
+                  proc.terminate()
 
-              tunnel_proc, tunnel_url = start_tunnel(cf_path, active_port)
+              return None, ""
+
+          def main():
+              if os.path.exists(READY_FILE):
+                  os.remove(READY_FILE)
+
+              cf_path = install_tools()
+              restore_auth_and_config()
+              app_proc, port = start_studio_app()
+              tunnel_proc, tunnel_url = start_tunnel(cf_path, port)
               if not tunnel_url:
-                  print("ERROR: All tunnel attempts failed", flush=True)
                   update_gateway("offline", "")
                   sys.exit(1)
 
               update_gateway("online", tunnel_url)
-              print("Studio V2 online:", tunnel_url, flush=True)
+              with open(READY_FILE, "w") as f:
+                  f.write("OK")
 
-              def cleanup(*_):
+              def on_stop(*_):
                   update_gateway("offline", "")
                   sys.exit(0)
 
-              signal.signal(signal.SIGTERM, cleanup)
-              signal.signal(signal.SIGINT, cleanup)
+              signal.signal(signal.SIGTERM, on_stop)
+              signal.signal(signal.SIGINT, on_stop)
 
-              try:
-                  end_time = time.time() + 11 * 3600
-                  while time.time() < end_time:
-                      if tunnel_proc.poll() is not None:
-                          print("Tunnel dropped, reconnecting...", flush=True)
-                          tunnel_proc, tunnel_url = start_tunnel(cf_path, active_port)
-                          if tunnel_url:
-                              update_gateway("online", tunnel_url)
-                              print("Studio V2 reconnected:", tunnel_url, flush=True)
-                          else:
-                              break
-                      time.sleep(20)
-              finally:
-                  update_gateway("offline", "")
+              heartbeat_file = os.path.join(HOME, ".arabi_heartbeat")
+              while True:
+                  # نبض خفيف لمنع نوم الاستوديو التلقائي أثناء الخمول
+                  try:
+                      with open(heartbeat_file, "w") as hf:
+                          hf.write(str(int(time.time())))
+                  except OSError:
+                      pass
+
+                  if app_proc is not None and app_proc.poll() is not None:
+                      app_proc, port = start_studio_app()
+
+                  if tunnel_proc is None or tunnel_proc.poll() is not None:
+                      tunnel_proc, tunnel_url = start_tunnel(cf_path, port)
+                      if tunnel_url:
+                          update_gateway("online", tunnel_url)
+
+                  time.sleep(30)
 
           if __name__ == "__main__":
               main()
           ''').lstrip("\n")
 
-          runner = (
-              runner
-              .replace("__GATEWAY_PASS__", json.dumps(gpass))
-              .replace("__GH_PAT__", json.dumps(gh_pat))
-              .replace("__AGY_AUTH_B64__", json.dumps(agy_b64))
-              .replace("__RCLONE_B64__", json.dumps(rclone_b64))
-              .replace("__TG_BOT_TOKEN__", json.dumps(tg_token))
-              .replace("__TG_CHAT_ID__", json.dumps(tg_chat))
-          )
-          with open("kaggle_boot/runner.py", "w") as f:
-              f.write(runner)
-          PYEOF
-          kaggle kernels push -p kaggle_boot
+          with open("/tmp/arabi_daemon.py", "w") as f:
+              f.write(daemon_code)
 
-      - name: Reset Gateway Status on Failure
+          print("Uploading studio daemon...", flush=True)
+          studio.upload_file("/tmp/arabi_env.json", ".arabi_env.json", progress_bar=False)
+          studio.upload_file("/tmp/arabi_daemon.py", "arabi_daemon.py", progress_bar=False)
+
+          launch_cmd = (
+              "pkill -f arabi_daemon.py || true; "
+              "pkill -f cloudflared || true; "
+              "pkill -f 'studio/app.py' || true; "
+              "rm -f /tmp/arabi_ready; "
+              "python3 -c \"import os, subprocess; "
+              "p = 'arabi_daemon.py' if os.path.isfile('arabi_daemon.py') else os.path.expanduser('~/arabi_daemon.py'); "
+              "f = open('/tmp/arabi_daemon.log', 'wb'); "
+              "subprocess.Popen(['python3', '-u', p], stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)\""
+          )
+          out, rc = studio.run_with_exit_code(launch_cmd)
+          print("Launch rc:", rc, flush=True)
+
+          # انتظر جاهزية النفق داخل الاستوديو (أول تشغيل ~60 ثانية، وبعدها ~15 ثانية)
+          for i in range(30):
+              check_out, _ = studio.run_with_exit_code("test -f /tmp/arabi_ready && echo READY || echo WAIT")
+              if "READY" in check_out:
+                  print("PS5 Arabi Studio is ONLINE on Lightning AI!", flush=True)
+                  sys.exit(0)
+              time.sleep(4)
+
+          log_out, _ = studio.run_with_exit_code("tail -n 25 /tmp/arabi_daemon.log || true")
+          print("Startup log tail:\n", log_out, flush=True)
+          update_gateway("offline", "")
+          sys.exit(1)
+          PYEOF
+
+      - name: Reset Gateway on Failure
         if: failure()
         env:
           GATEWAY_PASS: ${{ secrets.GATEWAY_PASS }}
