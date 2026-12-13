@@ -9,43 +9,76 @@ on:
         description: "Action to perform (start or stop)"
         required: false
         default: "start"
+      keep_alive_minutes:
+        description: "Keep session continuously alive (0 = auto, up to 300 mins)"
+        required: false
+        default: "0"
 
 concurrency:
-  group: ps5-arabi-lightning
+  group: ps5-arabi-cloudshell
   cancel-in-progress: true
 
 jobs:
-  lightning-control:
+  cloudshell-control:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 330
     steps:
-      - name: Install Lightning SDK
-        run: pip install -q --upgrade lightning-sdk
+      - name: Restore Google Cloud Auth & SSH Key
+        env:
+          GCP_GCLOUD_B64: ${{ secrets.GCP_GCLOUD_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -z "$GCP_GCLOUD_B64" ]; then
+            echo "ERROR: Secret GCP_GCLOUD_B64 is missing!"
+            exit 1
+          fi
 
-      - name: Control Lightning AI Studio
+          rm -rf ~/.config/gcloud
+          mkdir -p ~/.config/gcloud ~/.ssh
+          echo "$GCP_GCLOUD_B64" | tr -d '[:space:]' | base64 -d | tar -xzf - -C ~/.config/gcloud
+          chmod 700 ~/.config/gcloud ~/.ssh
+
+          if [ ! -f ~/.ssh/google_compute_engine ]; then
+            ssh-keygen -t rsa -b 2048 -N "" -f ~/.ssh/google_compute_engine -q
+          fi
+
+          cat << 'SSHEOF' > ~/.ssh/config
+          Host *
+            StrictHostKeyChecking no
+            UserKnownHostsFile /dev/null
+            LogLevel ERROR
+            ServerAliveInterval 30
+            ServerAliveCountMax 4
+          SSHEOF
+          chmod 600 ~/.ssh/config
+
+          export CLOUDSDK_CORE_DISABLE_PROMPTS=1
+          gcloud auth list
+
+      - name: Control Google Cloud Shell Super-Studio
         env:
           ACTION: ${{ github.event.action || github.event.inputs.action || 'start-studio' }}
-          LIGHTNING_API_KEY: ${{ secrets.LIGHTNING_API_KEY }}
-          LIGHTNING_TEAMSPACE: ${{ secrets.LIGHTNING_TEAMSPACE }}
+          IS_PRIVATE_REPO: ${{ github.event.repository.private }}
+          KEEP_ALIVE_INPUT: ${{ github.event.inputs.keep_alive_minutes || '0' }}
           GATEWAY_PASS: ${{ secrets.GATEWAY_PASS }}
           GH_PAT: ${{ secrets.GH_PAT }}
           AGY_AUTH_B64: ${{ secrets.AGY_AUTH_B64 }}
           RCLONE_CONFIG_B64: ${{ secrets.RCLONE_CONFIG_B64 }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
+          CLOUDSDK_CORE_DISABLE_PROMPTS: "1"
         run: |
           python3 - << 'PYEOF'
-          import inspect, json, os, sys, textwrap, time, urllib.request
-          import lightning_sdk
-          from lightning_sdk import Machine, Studio
+          import json, os, subprocess, sys, textwrap, time, urllib.request
 
           ACTION = os.environ.get("ACTION", "start-studio").strip().lower()
-          TEAMSPACE = os.environ["LIGHTNING_TEAMSPACE"].strip()
-          STUDIO_NAME = "ps5-arabi-studio"
           GATEWAY_URL = "https://ps5-arabic.hghh64843.workers.dev/api/update"
           GATEWAY_PASS = os.environ.get("GATEWAY_PASS", "").strip()
+          IS_PRIVATE = os.environ.get("IS_PRIVATE_REPO", "true").lower() == "true"
+          KEEP_INPUT = int(os.environ.get("KEEP_ALIVE_INPUT", "0") or "0")
 
-          print("lightning-sdk version:", getattr(lightning_sdk, "__version__", "unknown"), flush=True)
+          # للمستودع العام: 5 ساعات متواصلة تلقائياً | للخاص: إقلاع سريع + نبض Cloudflare (أو حسب الاختيار اليدوي)
+          KEEP_MINUTES = KEEP_INPUT if KEEP_INPUT > 0 else (0 if IS_PRIVATE else 300)
 
           def update_gateway(status, tunnel_url=""):
               data = json.dumps({"status": status, "tunnel_url": tunnel_url}).encode()
@@ -55,7 +88,7 @@ jobs:
                   headers={
                       "Authorization": f"Bearer {GATEWAY_PASS}",
                       "Content-Type": "application/json",
-                      "User-Agent": "Lightning-Controller"
+                      "User-Agent": "CloudShell-Super-Controller"
                   },
                   method="POST"
               )
@@ -64,87 +97,47 @@ jobs:
               except Exception as e:
                   print("Gateway update warning:", e, flush=True)
 
-          def get_studio(create_ok=True):
-              org, ts = TEAMSPACE.split("/", 1) if "/" in TEAMSPACE else (None, TEAMSPACE)
+          def cs_ssh(command, check=True, pty=False):
+              cmd = ["gcloud", "cloud-shell", "ssh", "--authorize-session", "--quiet"]
+              if pty:
+                  cmd += ["--ssh-flag=-tt"]
+              cmd += ["--command", command]
+              res = subprocess.run(cmd, text=True, capture_output=not pty)
+              if check and res.returncode != 0:
+                  print("SSH FAILED:", command, flush=True)
+                  if not pty:
+                      print("STDOUT:", res.stdout, flush=True)
+                      print("STDERR:", res.stderr, flush=True)
+                  sys.exit(res.returncode)
+              return res
 
-              # 1. محاولة فتح الاستوديو إذا كان موجوداً مسبقاً
-              try:
-                  if org:
-                      return Studio(name=STUDIO_NAME, teamspace=ts, owner=org)
-                  return Studio(name=STUDIO_NAME, teamspace=TEAMSPACE)
-              except Exception as open_err:
-                  print("Existing studio not found:", repr(open_err), flush=True)
-                  if not create_ok:
-                      raise
-
-              # 2. إنشاء الاستوديو تلقائياً عبر Studio.create (إصدار 2026)
-              sig = inspect.signature(Studio.create)
-              params = sig.parameters
-              print("Studio.create signature:", sig, flush=True)
-
-              attempts = []
-              if org and "owner" in params:
-                  attempts.append({"name": STUDIO_NAME, "teamspace": ts, "owner": org})
-              if "teamspace" in params:
-                  attempts.append({"name": STUDIO_NAME, "teamspace": TEAMSPACE})
-              if org and "org" in params:
-                  attempts.append({"name": STUDIO_NAME, "teamspace": ts, "org": org})
-              if "cloud" in params:
-                  if org and "owner" in params:
-                      attempts.append({"name": STUDIO_NAME, "teamspace": ts, "owner": org, "cloud": "LIGHTNING"})
-                  if "teamspace" in params:
-                      attempts.append({"name": STUDIO_NAME, "teamspace": TEAMSPACE, "cloud": "LIGHTNING"})
-
-              last_err = None
-              for kw in attempts:
-                  try:
-                      print("Creating Studio with:", kw, flush=True)
-                      return Studio.create(**kw)
-                  except Exception as e:
-                      print("Create attempt failed:", repr(e), flush=True)
-                      last_err = e
-              raise last_err
-
-          def safe_upload(studio, local_path, remote_path):
-              try:
-                  studio.upload_file(local_path, remote_path, progress_bar=False)
-              except TypeError:
-                  studio.upload_file(local_path, remote_path)
-
-          def safe_run(studio, cmd):
-              if hasattr(studio, "run_with_exit_code"):
-                  return studio.run_with_exit_code(cmd)
-              out = studio.run(cmd)
-              return out, 0
+          def cs_scp(local_path, remote_path):
+              cmd = ["gcloud", "cloud-shell", "scp", "--quiet", f"localhost:{local_path}", f"cloudshell:{remote_path}"]
+              res = subprocess.run(cmd, text=True, capture_output=True)
+              if res.returncode != 0:
+                  print("SCP FAILED:", local_path, "->", remote_path, flush=True)
+                  print("STDERR:", res.stderr, flush=True)
+                  sys.exit(res.returncode)
 
           if ACTION in ("stop-studio", "stop"):
-              print("Stopping Lightning AI Studio...", flush=True)
-              try:
-                  studio = get_studio(create_ok=False)
-                  studio.stop()
-                  print("Studio stopped successfully.", flush=True)
-              except Exception as e:
-                  print("Stop note:", e, flush=True)
+              print("Shutting down PS5 Arabi Studio on Cloud Shell...", flush=True)
+              stop_cmd = (
+                  "touch /tmp/arabi_stop; "
+                  "pkill -f '.arabi_daemon.py' || true; "
+                  "pkill -f 'cloudflared' || true; "
+                  "pkill -f 'studio/app.py' || true; "
+                  "pkill -f 'bore' || true; "
+                  "pkill -f 'localhost.run' || true; "
+                  "fusermount -uz ~/cloud_drive 2>/dev/null || true; "
+                  "rm -f /tmp/arabi_ready; "
+                  "echo STOPPED"
+              )
+              cs_ssh(stop_cmd, check=False)
               update_gateway("offline", "")
+              print("Studio stopped cleanly.", flush=True)
               sys.exit(0)
 
-          print("Connecting to Lightning AI Studio...", flush=True)
-          studio = get_studio(create_ok=True)
-          status = str(getattr(studio, "status", "")).lower()
-          print("Current status:", status, flush=True)
-
-          if "running" not in status:
-              print("Starting CPU Studio...", flush=True)
-              try:
-                  studio.start(machine=Machine.CPU)
-              except Exception as e1:
-                  print("Fallback start(Machine.CPU):", repr(e1), flush=True)
-                  try:
-                      studio.start(Machine.CPU)
-                  except Exception as e2:
-                      print("Fallback start():", repr(e2), flush=True)
-                      studio.start()
-
+          # 1. تجهيز ملف الأسرار (يُحفظ داخل $HOME بصلاحية 600 فقط)
           env_payload = {
               "GATEWAY_PASS": GATEWAY_PASS,
               "GH_PAT": os.environ.get("GH_PAT", "").strip(),
@@ -156,6 +149,20 @@ jobs:
           with open("/tmp/arabi_env.json", "w") as f:
               json.dump(env_payload, f)
 
+          # 2. ملف ~/.customize_environment الرسمي (يجهّز النظام تلقائياً بصلاحية root عند كل إقلاع)
+          customize_sh = textwrap.dedent(r'''
+          #!/bin/bash
+          mkdir -p /mnt/ps5_game /tmp/ps5_work /tmp/ps5_cache
+          chmod 777 /mnt/ps5_game /tmp/ps5_work /tmp/ps5_cache
+          USER_HOME=$(eval echo ~${SUDO_USER:-$(ls /home | head -n1)})
+          for tool in cloudflared rclone bore agy; do
+            if [ -x "$USER_HOME/.local/bin/$tool" ]; then
+              ln -sf "$USER_HOME/.local/bin/$tool" "/usr/local/bin/$tool"
+            fi
+          done
+          ''').lstrip("\n")
+
+          # 3. محرك التشغيل الدائم داخل $HOME (تخزين ثلاثي + أدوات دائمة + نفق احتياطي تلقائي)
           daemon_code = textwrap.dedent(r'''
           import base64, io, json, os, re, shutil, signal, socket, subprocess, sys, tarfile, threading, time, urllib.request, zipfile
           from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
@@ -163,11 +170,14 @@ jobs:
           GATEWAY_URL = "https://ps5-arabic.hghh64843.workers.dev/api/update"
           REPO_SLUG = "yassrrrt7-lgtm/ps5-arabi-poc"
           HOME = os.path.expanduser("~")
-          STUDIO_DIR = os.path.dirname(os.path.abspath(__file__))
-          ENV_FILE = os.path.join(STUDIO_DIR, ".arabi_env.json")
+          ENV_FILE = os.path.join(HOME, ".arabi_env.json")
           WORK_DIR = os.path.join(HOME, "ps5-arabi-poc")
           LOCAL_BIN = os.path.join(HOME, ".local", "bin")
+          VENV_DIR = os.path.join(HOME, ".arabi_venv")
+          SCRATCH_DIR = "/tmp/ps5_work"
+          CLOUD_DRIVE = os.path.join(HOME, "cloud_drive")
           READY_FILE = "/tmp/arabi_ready"
+          STOP_FILE = "/tmp/arabi_stop"
 
           def load_cfg():
               if os.path.isfile(ENV_FILE):
@@ -195,7 +205,7 @@ jobs:
                   headers={
                       "Authorization": f"Bearer {GATEWAY_PASS}",
                       "Content-Type": "application/json",
-                      "User-Agent": "Lightning-Arabi-Daemon"
+                      "User-Agent": "CloudShell-Arabi-Daemon"
                   },
                   method="POST"
               )
@@ -204,13 +214,23 @@ jobs:
               except Exception as e:
                   print("Gateway update error:", e, flush=True)
 
-          def install_tools():
+          def install_persistent_tools():
               os.makedirs(LOCAL_BIN, exist_ok=True)
+              os.makedirs(SCRATCH_DIR, exist_ok=True)
               os.environ["PATH"] = f"{LOCAL_BIN}:/usr/local/bin:" + os.environ.get("PATH", "")
+              os.environ["TMPDIR"] = SCRATCH_DIR
+
+              # ربط قرص العمل الضخم /tmp/ps5_work داخل $HOME باسم work_scratch بدون استهلاك الـ 5GB
+              scratch_link = os.path.join(HOME, "work_scratch")
+              if not os.path.exists(scratch_link):
+                  try:
+                      os.symlink(SCRATCH_DIR, scratch_link)
+                  except OSError:
+                      pass
 
               cf_path = os.path.join(LOCAL_BIN, "cloudflared")
               if not os.path.isfile(cf_path):
-                  print("Installing cloudflared...", flush=True)
+                  print("Installing cloudflared to persistent $HOME...", flush=True)
                   subprocess.run(
                       ["curl", "-fsSL", "-o", cf_path,
                        "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"],
@@ -219,8 +239,8 @@ jobs:
                   if os.path.isfile(cf_path):
                       os.chmod(cf_path, 0o755)
 
-              if not shutil.which("rclone"):
-                  print("Installing rclone...", flush=True)
+              if not os.path.isfile(os.path.join(LOCAL_BIN, "rclone")) and not shutil.which("rclone"):
+                  print("Installing rclone to persistent $HOME...", flush=True)
                   try:
                       rc_zip = "/tmp/rclone.zip"
                       subprocess.run(
@@ -237,19 +257,20 @@ jobs:
                                           shutil.copyfileobj(src, dst)
                                       os.chmod(rc_path, 0o755)
                                       break
+                          os.remove(rc_zip)
                   except Exception as e:
                       print("rclone warning:", e, flush=True)
 
-              if not shutil.which("bore"):
-                  print("Installing bore (PS5 tunnel)...", flush=True)
+              if not os.path.isfile(os.path.join(LOCAL_BIN, "bore")):
+                  print("Installing bore to persistent $HOME...", flush=True)
                   subprocess.run(
                       ["bash", "-c",
                        f"curl -fsSL https://github.com/ekzhang/bore/releases/download/v0.5.2/bore-v0.5.2-x86_64-unknown-linux-musl.tar.gz | tar -xz -C '{LOCAL_BIN}'"],
                       check=False
                   )
 
-              if not shutil.which("agy"):
-                  print("Installing Antigravity CLI (agy)...", flush=True)
+              if not os.path.isfile(os.path.join(LOCAL_BIN, "agy")) and not shutil.which("agy"):
+                  print("Installing Antigravity CLI (agy) to persistent $HOME...", flush=True)
                   try:
                       subprocess.run(
                           ["bash", "-c", "curl -fsSL https://antigravity.google/cli/install.sh | bash"],
@@ -260,12 +281,12 @@ jobs:
 
               for tool in ("cloudflared", "rclone", "bore", "agy"):
                   src = os.path.join(LOCAL_BIN, tool)
-                  if os.path.isfile(src) and not os.path.exists(f"/usr/local/bin/{tool}"):
+                  if os.path.isfile(src):
                       subprocess.run(["sudo", "-n", "ln", "-sf", src, f"/usr/local/bin/{tool}"], check=False)
 
               return cf_path
 
-          def restore_auth_and_config():
+          def restore_auth_and_storage():
               if AGY_AUTH_B64:
                   try:
                       raw = base64.b64decode("".join(AGY_AUTH_B64.split()))
@@ -288,8 +309,22 @@ jobs:
                       os.makedirs(rc_dir, exist_ok=True)
                       with open(os.path.join(rc_dir, "rclone.conf"), "wb") as f:
                           f.write(base64.b64decode("".join(RCLONE_B64.split())))
+                      # تركيب أول قرص سحابي تلقائياً في ~/cloud_drive لزيادة المساحة الدائمة
+                      rclone_bin = shutil.which("rclone") or os.path.join(LOCAL_BIN, "rclone")
+                      if os.path.isfile(rclone_bin):
+                          remotes = subprocess.run([rclone_bin, "listremotes"], text=True, capture_output=True).stdout.strip().splitlines()
+                          if remotes:
+                              os.makedirs(CLOUD_DRIVE, exist_ok=True)
+                              if not os.path.ismount(CLOUD_DRIVE):
+                                  subprocess.run([
+                                      rclone_bin, "mount", remotes[0], CLOUD_DRIVE,
+                                      "--vfs-cache-mode", "writes",
+                                      "--cache-dir", "/tmp/ps5_cache",
+                                      "--daemon"
+                                  ], check=False)
+                                  print("Mounted persistent cloud drive:", remotes[0], "->", CLOUD_DRIVE, flush=True)
                   except Exception as e:
-                      print("rclone conf warning:", e, flush=True)
+                      print("rclone mount warning:", e, flush=True)
 
               subprocess.run(["sudo", "-n", "mkdir", "-p", "/mnt/ps5_game"], check=False)
               subprocess.run(["sudo", "-n", "chmod", "777", "/mnt/ps5_game"], check=False)
@@ -310,7 +345,29 @@ jobs:
                   subprocess.run(["git", "clone", "--depth", "1", clone_url, WORK_DIR], check=False)
               else:
                   subprocess.run(["git", "-C", WORK_DIR, "remote", "set-url", "origin", clone_url], check=False)
-                  subprocess.run(["git", "-C", WORK_DIR, "pull", "--ff-only"], check=False)
+                  st = subprocess.run(["git", "-C", WORK_DIR, "status", "--porcelain"], text=True, capture_output=True)
+                  if not st.stdout.strip():
+                      subprocess.run(["git", "-C", WORK_DIR, "pull", "--ff-only"], check=False)
+
+          def ensure_persistent_venv():
+              py_bin = os.path.join(VENV_DIR, "bin", "python")
+              if not os.path.isfile(py_bin):
+                  print("Creating persistent Python venv in $HOME...", flush=True)
+                  subprocess.run([sys.executable, "-m", "venv", VENV_DIR], check=False)
+              if not os.path.isfile(py_bin):
+                  py_bin = sys.executable
+
+              req_marker = os.path.join(VENV_DIR, ".deps_installed")
+              if not os.path.isfile(req_marker):
+                  for req in (os.path.join(WORK_DIR, "requirements.txt"), os.path.join(WORK_DIR, "studio", "requirements.txt")):
+                      if os.path.isfile(req):
+                          subprocess.run([py_bin, "-m", "pip", "install", "-q", "--no-cache-dir", "-r", req], check=False)
+                  try:
+                      with open(req_marker, "w") as f:
+                          f.write("ok")
+                  except OSError:
+                      pass
+              return py_bin
 
           def find_open_port(ports):
               for p in ports:
@@ -321,10 +378,11 @@ jobs:
                       pass
               return None
 
-          def start_studio_app():
+          def start_studio_app(py_bin):
               env = os.environ.copy()
               env["PORT"] = "8080"
               env["HOST"] = "127.0.0.1"
+              env["TMPDIR"] = SCRATCH_DIR
               if GH_PAT:
                   env["GH_PAT"] = GH_PAT
                   env["GITHUB_TOKEN"] = GH_PAT
@@ -335,14 +393,6 @@ jobs:
               if TG_CHAT_ID:
                   env["TG_CHAT_ID"] = TG_CHAT_ID
 
-              req_marker = os.path.join(HOME, ".arabi_deps_ok")
-              if not os.path.isfile(req_marker):
-                  for req in (os.path.join(WORK_DIR, "requirements.txt"), os.path.join(WORK_DIR, "studio", "requirements.txt")):
-                      if os.path.isfile(req):
-                          subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", req], check=False)
-                  with open(req_marker, "w") as f:
-                      f.write("ok")
-
               candidates = [
                   "studio/app.py", "studio/server.py", "studio/main.py",
                   "ps5_hub/app.py", "ps5_hub/server.py", "ps5_hub/main.py",
@@ -350,7 +400,7 @@ jobs:
               for rel in candidates:
                   full = os.path.join(WORK_DIR, rel)
                   if os.path.isfile(full):
-                      proc = subprocess.Popen([sys.executable, full], cwd=WORK_DIR, env=env)
+                      proc = subprocess.Popen([py_bin, full], cwd=WORK_DIR, env=env)
                       for _ in range(30):
                           p = find_open_port([8080, 8000, 5000, 7860, 8501, 3000])
                           if p:
@@ -424,12 +474,14 @@ jobs:
               return None, ""
 
           def main():
-              if os.path.exists(READY_FILE):
-                  os.remove(READY_FILE)
+              for f in (READY_FILE, STOP_FILE):
+                  if os.path.exists(f):
+                      os.remove(f)
 
-              cf_path = install_tools()
-              restore_auth_and_config()
-              app_proc, port = start_studio_app()
+              cf_path = install_persistent_tools()
+              restore_auth_and_storage()
+              py_bin = ensure_persistent_venv()
+              app_proc, port = start_studio_app(py_bin)
               tunnel_proc, tunnel_url = start_tunnel(cf_path, port)
               if not tunnel_url:
                   update_gateway("offline", "")
@@ -446,59 +498,84 @@ jobs:
               signal.signal(signal.SIGTERM, on_stop)
               signal.signal(signal.SIGINT, on_stop)
 
-              heartbeat_file = os.path.join(HOME, ".arabi_heartbeat")
               while True:
-                  try:
-                      with open(heartbeat_file, "w") as hf:
-                          hf.write(str(int(time.time())))
-                  except OSError:
-                      pass
-
+                  if os.path.exists(STOP_FILE):
+                      on_stop()
                   if app_proc is not None and app_proc.poll() is not None:
-                      app_proc, port = start_studio_app()
-
+                      app_proc, port = start_studio_app(py_bin)
                   if tunnel_proc is None or tunnel_proc.poll() is not None:
                       tunnel_proc, tunnel_url = start_tunnel(cf_path, port)
                       if tunnel_url:
                           update_gateway("online", tunnel_url)
-
                   time.sleep(30)
 
           if __name__ == "__main__":
               main()
           ''').lstrip("\n")
 
+          launch_sh = textwrap.dedent(r'''
+          #!/usr/bin/env bash
+          set -e
+          chmod +x ~/.customize_environment
+          chmod 600 ~/.arabi_env.json
+          rm -f /tmp/arabi_ready /tmp/arabi_stop
+          pkill -f '.arabi_daemon.py' || true
+          pkill -f 'cloudflared' || true
+          pkill -f 'studio/app.py' || true
+          python3 - << 'EOF'
+          import os, subprocess
+          f = open('/tmp/arabi_daemon.log', 'wb')
+          subprocess.Popen(
+              ['python3', '-u', os.path.expanduser('~/.arabi_daemon.py')],
+              stdin=subprocess.DEVNULL,
+              stdout=f,
+              stderr=subprocess.STDOUT,
+              start_new_session=True,
+              close_fds=True,
+          )
+          EOF
+          echo "LAUNCHED"
+          ''').lstrip("\n")
+
+          with open("/tmp/customize_environment", "w") as f:
+              f.write(customize_sh)
           with open("/tmp/arabi_daemon.py", "w") as f:
               f.write(daemon_code)
+          with open("/tmp/arabi_launch.sh", "w") as f:
+              f.write(launch_sh)
 
-          print("Uploading studio daemon...", flush=True)
-          safe_upload(studio, "/tmp/arabi_env.json", ".arabi_env.json")
-          safe_upload(studio, "/tmp/arabi_daemon.py", "arabi_daemon.py")
+          print("Booting Google Cloud Shell & uploading permanent studio files...", flush=True)
+          cs_ssh("echo CLOUD_SHELL_READY")
+          cs_scp("/tmp/arabi_env.json", "~/.arabi_env.json")
+          cs_scp("/tmp/customize_environment", "~/.customize_environment")
+          cs_scp("/tmp/arabi_daemon.py", "~/.arabi_daemon.py")
+          cs_scp("/tmp/arabi_launch.sh", "/tmp/arabi_launch.sh")
 
-          launch_cmd = (
-              "pkill -f arabi_daemon.py || true; "
-              "pkill -f cloudflared || true; "
-              "pkill -f 'studio/app.py' || true; "
-              "rm -f /tmp/arabi_ready; "
-              "python3 -c \"import os, subprocess; "
-              "p = 'arabi_daemon.py' if os.path.isfile('arabi_daemon.py') else os.path.expanduser('~/arabi_daemon.py'); "
-              "f = open('/tmp/arabi_daemon.log', 'wb'); "
-              "subprocess.Popen(['python3', '-u', p], stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)\""
-          )
-          out, rc = safe_run(studio, launch_cmd)
-          print("Launch rc:", rc, flush=True)
+          print("Launching PS5 Arabi Super-Studio...", flush=True)
+          cs_ssh("bash /tmp/arabi_launch.sh")
 
-          for i in range(30):
-              check_out, _ = safe_run(studio, "test -f /tmp/arabi_ready && echo READY || echo WAIT")
-              if "READY" in str(check_out):
-                  print("PS5 Arabi Studio is ONLINE on Lightning AI!", flush=True)
-                  sys.exit(0)
+          for _ in range(35):
+              chk = cs_ssh("test -f /tmp/arabi_ready && echo READY || echo WAIT", check=False)
+              if "READY" in chk.stdout:
+                  print("PS5 Arabi Studio is ONLINE on Google Cloud Shell!", flush=True)
+                  break
               time.sleep(4)
+          else:
+              log = cs_ssh("tail -n 30 /tmp/arabi_daemon.log || true", check=False)
+              print("Startup log tail:\n", log.stdout, flush=True)
+              update_gateway("offline", "")
+              sys.exit(1)
 
-          log_out, _ = safe_run(studio, "tail -n 25 /tmp/arabi_daemon.log || true")
-          print("Startup log tail:\n", log_out, flush=True)
-          update_gateway("offline", "")
-          sys.exit(1)
+          # وضع البقاء متصلاً حتى 5 ساعات متواصلة والجوال طافي (يُلغى فوراً عند ضغط زر الإيقاف النهائي)
+          if KEEP_MINUTES > 0:
+              print(f"Holding interactive session alive for {KEEP_MINUTES} minutes (auto-cancels on Power Off)...", flush=True)
+              keep_cmd = (
+                  f"bash -c 'for i in $(seq 1 {KEEP_MINUTES}); do "
+                  "[ -f /tmp/arabi_stop ] && exit 0; "
+                  "printf \"\\r[PS5-Arabi] Alive %d/%d min\" \"$i\" " + str(KEEP_MINUTES) + "; "
+                  "sleep 60; done'"
+              )
+              cs_ssh(keep_cmd, check=False, pty=True)
           PYEOF
 
       - name: Reset Gateway on Failure
