@@ -65,29 +65,43 @@ jobs:
                   print("Gateway update warning:", e, flush=True)
 
           def get_studio(create_ok=True):
-              sig = inspect.signature(Studio.__init__)
-              params = sig.parameters
-              print("Studio.__init__ signature:", sig, flush=True)
-
-              extra = {}
-              if "create_ok" in params:
-                  extra["create_ok"] = create_ok
-
               org, ts = TEAMSPACE.split("/", 1) if "/" in TEAMSPACE else (None, TEAMSPACE)
+
+              # 1. محاولة فتح الاستوديو إذا كان موجوداً مسبقاً
+              try:
+                  if org:
+                      return Studio(name=STUDIO_NAME, teamspace=ts, owner=org)
+                  return Studio(name=STUDIO_NAME, teamspace=TEAMSPACE)
+              except Exception as open_err:
+                  print("Existing studio not found:", repr(open_err), flush=True)
+                  if not create_ok:
+                      raise
+
+              # 2. إنشاء الاستوديو تلقائياً عبر Studio.create (إصدار 2026)
+              sig = inspect.signature(Studio.create)
+              params = sig.parameters
+              print("Studio.create signature:", sig, flush=True)
+
               attempts = []
+              if org and "owner" in params:
+                  attempts.append({"name": STUDIO_NAME, "teamspace": ts, "owner": org})
+              if "teamspace" in params:
+                  attempts.append({"name": STUDIO_NAME, "teamspace": TEAMSPACE})
               if org and "org" in params:
-                  attempts.append({"name": STUDIO_NAME, "teamspace": ts, "org": org, **extra})
-              attempts.append({"name": STUDIO_NAME, "teamspace": TEAMSPACE, **extra})
-              if org:
-                  attempts.append({"name": STUDIO_NAME, "teamspace": ts, **extra})
+                  attempts.append({"name": STUDIO_NAME, "teamspace": ts, "org": org})
+              if "cloud" in params:
+                  if org and "owner" in params:
+                      attempts.append({"name": STUDIO_NAME, "teamspace": ts, "owner": org, "cloud": "LIGHTNING"})
+                  if "teamspace" in params:
+                      attempts.append({"name": STUDIO_NAME, "teamspace": TEAMSPACE, "cloud": "LIGHTNING"})
 
               last_err = None
               for kw in attempts:
                   try:
-                      print("Trying Studio with:", kw, flush=True)
-                      return Studio(**kw)
+                      print("Creating Studio with:", kw, flush=True)
+                      return Studio.create(**kw)
                   except Exception as e:
-                      print("Attempt failed:", repr(e), flush=True)
+                      print("Create attempt failed:", repr(e), flush=True)
                       last_err = e
               raise last_err
 
@@ -122,10 +136,14 @@ jobs:
           if "running" not in status:
               print("Starting CPU Studio...", flush=True)
               try:
-                  studio.start(Machine.CPU)
-              except Exception as e:
-                  print("Fallback start():", e, flush=True)
-                  studio.start()
+                  studio.start(machine=Machine.CPU)
+              except Exception as e1:
+                  print("Fallback start(Machine.CPU):", repr(e1), flush=True)
+                  try:
+                      studio.start(Machine.CPU)
+                  except Exception as e2:
+                      print("Fallback start():", repr(e2), flush=True)
+                      studio.start()
 
           env_payload = {
               "GATEWAY_PASS": GATEWAY_PASS,
