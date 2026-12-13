@@ -77,7 +77,6 @@ jobs:
           IS_PRIVATE = os.environ.get("IS_PRIVATE_REPO", "true").lower() == "true"
           KEEP_INPUT = int(os.environ.get("KEEP_ALIVE_INPUT", "0") or "0")
 
-          # للمستودع العام: 5 ساعات متواصلة تلقائياً | للخاص: إقلاع سريع + نبض Cloudflare (أو حسب الاختيار اليدوي)
           KEEP_MINUTES = KEEP_INPUT if KEEP_INPUT > 0 else (0 if IS_PRIVATE else 300)
 
           def update_gateway(status, tunnel_url=""):
@@ -123,13 +122,17 @@ jobs:
               print("Shutting down PS5 Arabi Studio on Cloud Shell...", flush=True)
               stop_cmd = (
                   "touch /tmp/arabi_stop; "
-                  "pkill -f '.arabi_daemon.py' || true; "
-                  "pkill -f 'cloudflared' || true; "
-                  "pkill -f 'studio/app.py' || true; "
-                  "pkill -f 'bore' || true; "
-                  "pkill -f 'localhost.run' || true; "
+                  "for pf in /tmp/studio_server.pid /tmp/studio_bore.pid; do "
+                  "  [ -f \"$pf\" ] && kill -9 $(cat \"$pf\") 2>/dev/null || true; "
+                  "done; "
+                  "pkill -9 -f '\\.arabi_daemon\\.py' 2>/dev/null || true; "
+                  "pkill -9 -f 'studio_server\\.log|bore_tunnel\\.log' 2>/dev/null || true; "
+                  "pkill -f 'studio/server\\.py' 2>/dev/null || true; "
+                  "pkill -f 'bore local' 2>/dev/null || true; "
+                  "pkill -f 'cloudflared' 2>/dev/null || true; "
+                  "pkill -f 'localhost\\.run' 2>/dev/null || true; "
                   "fusermount -uz ~/cloud_drive 2>/dev/null || true; "
-                  "rm -f /tmp/arabi_ready; "
+                  "rm -f /tmp/arabi_ready /tmp/studio_server.pid /tmp/studio_bore.pid; "
                   "echo STOPPED"
               )
               cs_ssh(stop_cmd, check=False)
@@ -137,7 +140,6 @@ jobs:
               print("Studio stopped cleanly.", flush=True)
               sys.exit(0)
 
-          # 1. تجهيز ملف الأسرار (يُحفظ داخل $HOME بصلاحية 600 فقط)
           env_payload = {
               "GATEWAY_PASS": GATEWAY_PASS,
               "GH_PAT": os.environ.get("GH_PAT", "").strip(),
@@ -149,12 +151,19 @@ jobs:
           with open("/tmp/arabi_env.json", "w") as f:
               json.dump(env_payload, f)
 
-          # 2. ملف ~/.customize_environment الرسمي (يجهّز النظام تلقائياً بصلاحية root عند كل إقلاع)
+          # ملف الإقلاع الرسمي في Cloud Shell (يعمل تلقائياً بصلاحية root عند كل تشغيل)
           customize_sh = textwrap.dedent(r'''
           #!/bin/bash
-          mkdir -p /mnt/ps5_game /tmp/ps5_work /tmp/ps5_cache
-          chmod 777 /mnt/ps5_game /tmp/ps5_work /tmp/ps5_cache
+          export DEBIAN_FRONTEND=noninteractive
+          if ! dpkg -s dbus-x11 fuse3 fonts-hosny-amiri >/dev/null 2>&1; then
+            apt-get update -qq
+            apt-get install -y -qq fuse3 dbus-x11 unzip jq curl ca-certificates git fonts-hosny-amiri || true
+          fi
+          [ -f /etc/fuse.conf ] && sed -i 's/#user_allow_other/user_allow_other/' /etc/fuse.conf || true
+          mkdir -p /workspaces /mnt/ps5_game /mnt/ps5_pkg /tmp/ps5_cache /tmp/ps5_work
+          chmod 777 /mnt/ps5_game /mnt/ps5_pkg /tmp/ps5_cache /tmp/ps5_work
           USER_HOME=$(eval echo ~${SUDO_USER:-$(ls /home | head -n1)})
+          [ -d "$USER_HOME/ps5-arabi-poc" ] && ln -sfn "$USER_HOME/ps5-arabi-poc" /workspaces/ps5-arabi-poc
           for tool in cloudflared rclone bore agy; do
             if [ -x "$USER_HOME/.local/bin/$tool" ]; then
               ln -sf "$USER_HOME/.local/bin/$tool" "/usr/local/bin/$tool"
@@ -162,16 +171,16 @@ jobs:
           done
           ''').lstrip("\n")
 
-          # 3. محرك التشغيل الدائم داخل $HOME (تخزين ثلاثي + أدوات دائمة + نفق احتياطي تلقائي)
+          # محرك التشغيل الدائم المتوافق 100% مع start_studio.sh الأصلي
           daemon_code = textwrap.dedent(r'''
           import base64, io, json, os, re, shutil, signal, socket, subprocess, sys, tarfile, threading, time, urllib.request, zipfile
-          from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
           GATEWAY_URL = "https://ps5-arabic.hghh64843.workers.dev/api/update"
           REPO_SLUG = "yassrrrt7-lgtm/ps5-arabi-poc"
           HOME = os.path.expanduser("~")
           ENV_FILE = os.path.join(HOME, ".arabi_env.json")
           WORK_DIR = os.path.join(HOME, "ps5-arabi-poc")
+          WS_LINK = "/workspaces/ps5-arabi-poc"
           LOCAL_BIN = os.path.join(HOME, ".local", "bin")
           VENV_DIR = os.path.join(HOME, ".arabi_venv")
           SCRATCH_DIR = "/tmp/ps5_work"
@@ -214,13 +223,39 @@ jobs:
               except Exception as e:
                   print("Gateway update error:", e, flush=True)
 
+          def ensure_system_env():
+              cs_dir = os.path.join(HOME, ".cloudshell")
+              os.makedirs(cs_dir, exist_ok=True)
+              open(os.path.join(cs_dir, "no-apt-get-warning"), "a").close()
+
+              chk = subprocess.run(["dpkg", "-s", "dbus-x11", "fuse3", "fonts-hosny-amiri"],
+                                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+              if chk.returncode != 0:
+                  print("Installing system packages (fuse3, dbus-x11, fonts)...", flush=True)
+                  env = os.environ.copy()
+                  env["DEBIAN_FRONTEND"] = "noninteractive"
+                  subprocess.run(["sudo", "-n", "apt-get", "update", "-qq"], env=env, check=False)
+                  subprocess.run([
+                      "sudo", "-n", "apt-get", "install", "-y", "-qq",
+                      "fuse3", "dbus-x11", "unzip", "jq", "curl", "ca-certificates", "git", "fonts-hosny-amiri"
+                  ], env=env, check=False)
+
+              subprocess.run(["sudo", "-n", "bash", "-c",
+                              "[ -f /etc/fuse.conf ] && sed -i 's/#user_allow_other/user_allow_other/' /etc/fuse.conf || true"],
+                             check=False)
+              subprocess.run(["sudo", "-n", "mkdir", "-p",
+                              "/workspaces", "/mnt/ps5_game", "/mnt/ps5_pkg", "/tmp/ps5_cache", SCRATCH_DIR],
+                             check=False)
+              subprocess.run(["sudo", "-n", "chmod", "777",
+                              "/mnt/ps5_game", "/mnt/ps5_pkg", "/tmp/ps5_cache", SCRATCH_DIR],
+                             check=False)
+
           def install_persistent_tools():
               os.makedirs(LOCAL_BIN, exist_ok=True)
               os.makedirs(SCRATCH_DIR, exist_ok=True)
               os.environ["PATH"] = f"{LOCAL_BIN}:/usr/local/bin:" + os.environ.get("PATH", "")
               os.environ["TMPDIR"] = SCRATCH_DIR
 
-              # ربط قرص العمل الضخم /tmp/ps5_work داخل $HOME باسم work_scratch بدون استهلاك الـ 5GB
               scratch_link = os.path.join(HOME, "work_scratch")
               if not os.path.exists(scratch_link):
                   try:
@@ -230,7 +265,7 @@ jobs:
 
               cf_path = os.path.join(LOCAL_BIN, "cloudflared")
               if not os.path.isfile(cf_path):
-                  print("Installing cloudflared to persistent $HOME...", flush=True)
+                  print("Installing cloudflared...", flush=True)
                   subprocess.run(
                       ["curl", "-fsSL", "-o", cf_path,
                        "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"],
@@ -240,7 +275,7 @@ jobs:
                       os.chmod(cf_path, 0o755)
 
               if not os.path.isfile(os.path.join(LOCAL_BIN, "rclone")) and not shutil.which("rclone"):
-                  print("Installing rclone to persistent $HOME...", flush=True)
+                  print("Installing rclone...", flush=True)
                   try:
                       rc_zip = "/tmp/rclone.zip"
                       subprocess.run(
@@ -262,7 +297,7 @@ jobs:
                       print("rclone warning:", e, flush=True)
 
               if not os.path.isfile(os.path.join(LOCAL_BIN, "bore")):
-                  print("Installing bore to persistent $HOME...", flush=True)
+                  print("Installing bore...", flush=True)
                   subprocess.run(
                       ["bash", "-c",
                        f"curl -fsSL https://github.com/ekzhang/bore/releases/download/v0.5.2/bore-v0.5.2-x86_64-unknown-linux-musl.tar.gz | tar -xz -C '{LOCAL_BIN}'"],
@@ -270,7 +305,7 @@ jobs:
                   )
 
               if not os.path.isfile(os.path.join(LOCAL_BIN, "agy")) and not shutil.which("agy"):
-                  print("Installing Antigravity CLI (agy) to persistent $HOME...", flush=True)
+                  print("Installing Antigravity CLI (agy)...", flush=True)
                   try:
                       subprocess.run(
                           ["bash", "-c", "curl -fsSL https://antigravity.google/cli/install.sh | bash"],
@@ -287,7 +322,8 @@ jobs:
               return cf_path
 
           def restore_auth_and_storage():
-              if AGY_AUTH_B64:
+              agy_token = os.path.join(HOME, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified")
+              if AGY_AUTH_B64 and not os.path.isfile(agy_token):
                   try:
                       raw = base64.b64decode("".join(AGY_AUTH_B64.split()))
                       with tarfile.open(fileobj=io.BytesIO(raw), mode="r:gz") as tf:
@@ -301,7 +337,7 @@ jobs:
                                   os.chmod(target, 0o600)
                       print("AGY_AUTH_B64 restored.", flush=True)
                   except Exception as e:
-                      print("AGY restore warning:", e, flush=True)
+                      print("AGY restore note:", e, flush=True)
 
               if RCLONE_B64:
                   try:
@@ -309,7 +345,6 @@ jobs:
                       os.makedirs(rc_dir, exist_ok=True)
                       with open(os.path.join(rc_dir, "rclone.conf"), "wb") as f:
                           f.write(base64.b64decode("".join(RCLONE_B64.split())))
-                      # تركيب أول قرص سحابي تلقائياً في ~/cloud_drive لزيادة المساحة الدائمة
                       rclone_bin = shutil.which("rclone") or os.path.join(LOCAL_BIN, "rclone")
                       if os.path.isfile(rclone_bin):
                           remotes = subprocess.run([rclone_bin, "listremotes"], text=True, capture_output=True).stdout.strip().splitlines()
@@ -322,12 +357,8 @@ jobs:
                                       "--cache-dir", "/tmp/ps5_cache",
                                       "--daemon"
                                   ], check=False)
-                                  print("Mounted persistent cloud drive:", remotes[0], "->", CLOUD_DRIVE, flush=True)
                   except Exception as e:
-                      print("rclone mount warning:", e, flush=True)
-
-              subprocess.run(["sudo", "-n", "mkdir", "-p", "/mnt/ps5_game"], check=False)
-              subprocess.run(["sudo", "-n", "chmod", "777", "/mnt/ps5_game"], check=False)
+                      print("rclone mount note:", e, flush=True)
 
               subprocess.run(["git", "config", "--global", "user.name", "yassrrrt7-lgtm"], check=False)
               subprocess.run(["git", "config", "--global", "user.email", "yassrrrt7-lgtm@users.noreply.github.com"], check=False)
@@ -349,25 +380,27 @@ jobs:
                   if not st.stdout.strip():
                       subprocess.run(["git", "-C", WORK_DIR, "pull", "--ff-only"], check=False)
 
+              subprocess.run(["sudo", "-n", "ln", "-sfn", WORK_DIR, WS_LINK], check=False)
+
           def ensure_persistent_venv():
               py_bin = os.path.join(VENV_DIR, "bin", "python")
               if not os.path.isfile(py_bin):
-                  print("Creating persistent Python venv in $HOME...", flush=True)
                   subprocess.run([sys.executable, "-m", "venv", VENV_DIR], check=False)
-              if not os.path.isfile(py_bin):
-                  py_bin = sys.executable
+              if os.path.isfile(py_bin):
+                  chk = subprocess.run([py_bin, "-c", "import fastapi, uvicorn"],
+                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                  if chk.returncode != 0:
+                      subprocess.run([
+                          py_bin, "-m", "pip", "install", "-q", "--no-cache-dir",
+                          "fastapi", "uvicorn[standard]", "python-multipart", "websockets",
+                          "requests", "httpx", "aiofiles", "jinja2", "pyyaml", "pillow"
+                      ], check=False)
+                      for req in (os.path.join(WORK_DIR, "requirements.txt"), os.path.join(WORK_DIR, "studio", "requirements.txt")):
+                          if os.path.isfile(req):
+                              subprocess.run([py_bin, "-m", "pip", "install", "-q", "--no-cache-dir", "-r", req], check=False)
 
-              req_marker = os.path.join(VENV_DIR, ".deps_installed")
-              if not os.path.isfile(req_marker):
-                  for req in (os.path.join(WORK_DIR, "requirements.txt"), os.path.join(WORK_DIR, "studio", "requirements.txt")):
-                      if os.path.isfile(req):
-                          subprocess.run([py_bin, "-m", "pip", "install", "-q", "--no-cache-dir", "-r", req], check=False)
-                  try:
-                      with open(req_marker, "w") as f:
-                          f.write("ok")
-                  except OSError:
-                      pass
-              return py_bin
+              venv_link = os.path.join(WORK_DIR, ".venv")
+              subprocess.run(["ln", "-sfn", VENV_DIR, venv_link], check=False)
 
           def find_open_port(ports):
               for p in ports:
@@ -378,10 +411,8 @@ jobs:
                       pass
               return None
 
-          def start_studio_app(py_bin):
+          def start_studio_native():
               env = os.environ.copy()
-              env["PORT"] = "8080"
-              env["HOST"] = "127.0.0.1"
               env["TMPDIR"] = SCRATCH_DIR
               if GH_PAT:
                   env["GH_PAT"] = GH_PAT
@@ -393,27 +424,25 @@ jobs:
               if TG_CHAT_ID:
                   env["TG_CHAT_ID"] = TG_CHAT_ID
 
-              candidates = [
-                  "studio/app.py", "studio/server.py", "studio/main.py",
-                  "ps5_hub/app.py", "ps5_hub/server.py", "ps5_hub/main.py",
-              ]
-              for rel in candidates:
-                  full = os.path.join(WORK_DIR, rel)
-                  if os.path.isfile(full):
-                      proc = subprocess.Popen([py_bin, full], cwd=WORK_DIR, env=env)
-                      for _ in range(30):
-                          p = find_open_port([8080, 8000, 5000, 7860, 8501, 3000])
-                          if p:
-                              return proc, p
-                          if proc.poll() is not None:
-                              break
-                          time.sleep(1)
-                      return proc, 8080
+              start_sh = os.path.join(WS_LINK, "studio", "start_studio.sh")
+              with open("/tmp/start_studio.log", "wb") as lf:
+                  subprocess.Popen(
+                      ["bash", start_sh],
+                      cwd=WS_LINK,
+                      env=env,
+                      stdin=subprocess.DEVNULL,
+                      stdout=lf,
+                      stderr=subprocess.STDOUT,
+                      start_new_session=True,
+                  )
 
-              os.chdir(WORK_DIR if os.path.isdir(WORK_DIR) else HOME)
-              srv = ThreadingHTTPServer(("127.0.0.1", 8080), SimpleHTTPRequestHandler)
-              threading.Thread(target=srv.serve_forever, daemon=True).start()
-              return None, 8080
+              for _ in range(35):
+                  p = find_open_port([3000, 8080, 8000, 5000, 7860])
+                  if p:
+                      print("Native PS5 Arabi Studio listening on port:", p, flush=True)
+                      return p
+                  time.sleep(1)
+              return 3000
 
           def drain(pipe):
               try:
@@ -478,10 +507,11 @@ jobs:
                   if os.path.exists(f):
                       os.remove(f)
 
+              ensure_system_env()
               cf_path = install_persistent_tools()
               restore_auth_and_storage()
-              py_bin = ensure_persistent_venv()
-              app_proc, port = start_studio_app(py_bin)
+              ensure_persistent_venv()
+              port = start_studio_native()
               tunnel_proc, tunnel_url = start_tunnel(cf_path, port)
               if not tunnel_url:
                   update_gateway("offline", "")
@@ -501,8 +531,8 @@ jobs:
               while True:
                   if os.path.exists(STOP_FILE):
                       on_stop()
-                  if app_proc is not None and app_proc.poll() is not None:
-                      app_proc, port = start_studio_app(py_bin)
+                  if not find_open_port([port]):
+                      port = start_studio_native()
                   if tunnel_proc is None or tunnel_proc.poll() is not None:
                       tunnel_proc, tunnel_url = start_tunnel(cf_path, port)
                       if tunnel_url:
@@ -516,12 +546,21 @@ jobs:
           launch_sh = textwrap.dedent(r'''
           #!/usr/bin/env bash
           set -e
+          mkdir -p ~/.cloudshell
+          touch ~/.cloudshell/no-apt-get-warning
           chmod +x ~/.customize_environment
           chmod 600 ~/.arabi_env.json
           rm -f /tmp/arabi_ready /tmp/arabi_stop
-          pkill -f '.arabi_daemon.py' || true
-          pkill -f 'cloudflared' || true
-          pkill -f 'studio/app.py' || true
+          for pf in /tmp/studio_server.pid /tmp/studio_bore.pid; do
+            [ -f "$pf" ] && kill -9 $(cat "$pf") 2>/dev/null || true
+          done
+          rm -f /tmp/studio_server.pid /tmp/studio_bore.pid
+          pkill -9 -f '\.arabi_daemon\.py' 2>/dev/null || true
+          pkill -9 -f 'studio_server\.log|bore_tunnel\.log' 2>/dev/null || true
+          pkill -f 'studio/server\.py' 2>/dev/null || true
+          pkill -f 'bore local' 2>/dev/null || true
+          pkill -f 'cloudflared' 2>/dev/null || true
+          sleep 1
           python3 - << 'EOF'
           import os, subprocess
           f = open('/tmp/arabi_daemon.log', 'wb')
@@ -551,22 +590,21 @@ jobs:
           cs_scp("/tmp/arabi_daemon.py", "~/.arabi_daemon.py")
           cs_scp("/tmp/arabi_launch.sh", "/tmp/arabi_launch.sh")
 
-          print("Launching PS5 Arabi Super-Studio...", flush=True)
+          print("Launching PS5 Arabi Native Super-Studio...", flush=True)
           cs_ssh("bash /tmp/arabi_launch.sh")
 
-          for _ in range(35):
+          for _ in range(45):
               chk = cs_ssh("test -f /tmp/arabi_ready && echo READY || echo WAIT", check=False)
               if "READY" in chk.stdout:
                   print("PS5 Arabi Studio is ONLINE on Google Cloud Shell!", flush=True)
                   break
               time.sleep(4)
           else:
-              log = cs_ssh("tail -n 30 /tmp/arabi_daemon.log || true", check=False)
+              log = cs_ssh("tail -n 30 /tmp/arabi_daemon.log /tmp/start_studio.log || true", check=False)
               print("Startup log tail:\n", log.stdout, flush=True)
               update_gateway("offline", "")
               sys.exit(1)
 
-          # وضع البقاء متصلاً حتى 5 ساعات متواصلة والجوال طافي (يُلغى فوراً عند ضغط زر الإيقاف النهائي)
           if KEEP_MINUTES > 0:
               print(f"Holding interactive session alive for {KEEP_MINUTES} minutes (auto-cancels on Power Off)...", flush=True)
               keep_cmd = (
