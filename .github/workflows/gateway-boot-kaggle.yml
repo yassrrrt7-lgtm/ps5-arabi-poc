@@ -35,7 +35,8 @@ jobs:
           TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
         run: |
           python3 - << 'PYEOF'
-          import json, os, sys, textwrap, time, urllib.request
+          import inspect, json, os, sys, textwrap, time, urllib.request
+          import lightning_sdk
           from lightning_sdk import Machine, Studio
 
           ACTION = os.environ.get("ACTION", "start-studio").strip().lower()
@@ -43,6 +44,8 @@ jobs:
           STUDIO_NAME = "ps5-arabi-studio"
           GATEWAY_URL = "https://ps5-arabic.hghh64843.workers.dev/api/update"
           GATEWAY_PASS = os.environ.get("GATEWAY_PASS", "").strip()
+
+          print("lightning-sdk version:", getattr(lightning_sdk, "__version__", "unknown"), flush=True)
 
           def update_gateway(status, tunnel_url=""):
               data = json.dumps({"status": status, "tunnel_url": tunnel_url}).encode()
@@ -62,13 +65,43 @@ jobs:
                   print("Gateway update warning:", e, flush=True)
 
           def get_studio(create_ok=True):
+              sig = inspect.signature(Studio.__init__)
+              params = sig.parameters
+              print("Studio.__init__ signature:", sig, flush=True)
+
+              extra = {}
+              if "create_ok" in params:
+                  extra["create_ok"] = create_ok
+
+              org, ts = TEAMSPACE.split("/", 1) if "/" in TEAMSPACE else (None, TEAMSPACE)
+              attempts = []
+              if org and "org" in params:
+                  attempts.append({"name": STUDIO_NAME, "teamspace": ts, "org": org, **extra})
+              attempts.append({"name": STUDIO_NAME, "teamspace": TEAMSPACE, **extra})
+              if org:
+                  attempts.append({"name": STUDIO_NAME, "teamspace": ts, **extra})
+
+              last_err = None
+              for kw in attempts:
+                  try:
+                      print("Trying Studio with:", kw, flush=True)
+                      return Studio(**kw)
+                  except Exception as e:
+                      print("Attempt failed:", repr(e), flush=True)
+                      last_err = e
+              raise last_err
+
+          def safe_upload(studio, local_path, remote_path):
               try:
-                  return Studio(STUDIO_NAME, teamspace=TEAMSPACE, create_ok=create_ok)
-              except Exception:
-                  if "/" in TEAMSPACE:
-                      org, ts = TEAMSPACE.split("/", 1)
-                      return Studio(name=STUDIO_NAME, teamspace=ts, org=org, create_ok=create_ok)
-                  raise
+                  studio.upload_file(local_path, remote_path, progress_bar=False)
+              except TypeError:
+                  studio.upload_file(local_path, remote_path)
+
+          def safe_run(studio, cmd):
+              if hasattr(studio, "run_with_exit_code"):
+                  return studio.run_with_exit_code(cmd)
+              out = studio.run(cmd)
+              return out, 0
 
           if ACTION in ("stop-studio", "stop"):
               print("Stopping Lightning AI Studio...", flush=True)
@@ -94,7 +127,6 @@ jobs:
                   print("Fallback start():", e, flush=True)
                   studio.start()
 
-          # حفظ الأسرار في ملف مؤقت ورفعه بشكل خاص داخل الاستوديو بدون إظهارها في السجلات
           env_payload = {
               "GATEWAY_PASS": GATEWAY_PASS,
               "GH_PAT": os.environ.get("GH_PAT", "").strip(),
@@ -346,7 +378,6 @@ jobs:
                   proc.terminate()
                   time.sleep(4)
 
-              # نفق احتياطي تلقائي في حال تقييد trycloudflare
               if shutil.which("ssh"):
                   proc = subprocess.Popen(
                       [
@@ -399,7 +430,6 @@ jobs:
 
               heartbeat_file = os.path.join(HOME, ".arabi_heartbeat")
               while True:
-                  # نبض خفيف لمنع نوم الاستوديو التلقائي أثناء الخمول
                   try:
                       with open(heartbeat_file, "w") as hf:
                           hf.write(str(int(time.time())))
@@ -424,8 +454,8 @@ jobs:
               f.write(daemon_code)
 
           print("Uploading studio daemon...", flush=True)
-          studio.upload_file("/tmp/arabi_env.json", ".arabi_env.json", progress_bar=False)
-          studio.upload_file("/tmp/arabi_daemon.py", "arabi_daemon.py", progress_bar=False)
+          safe_upload(studio, "/tmp/arabi_env.json", ".arabi_env.json")
+          safe_upload(studio, "/tmp/arabi_daemon.py", "arabi_daemon.py")
 
           launch_cmd = (
               "pkill -f arabi_daemon.py || true; "
@@ -437,18 +467,17 @@ jobs:
               "f = open('/tmp/arabi_daemon.log', 'wb'); "
               "subprocess.Popen(['python3', '-u', p], stdin=subprocess.DEVNULL, stdout=f, stderr=subprocess.STDOUT, start_new_session=True, close_fds=True)\""
           )
-          out, rc = studio.run_with_exit_code(launch_cmd)
+          out, rc = safe_run(studio, launch_cmd)
           print("Launch rc:", rc, flush=True)
 
-          # انتظر جاهزية النفق داخل الاستوديو (أول تشغيل ~60 ثانية، وبعدها ~15 ثانية)
           for i in range(30):
-              check_out, _ = studio.run_with_exit_code("test -f /tmp/arabi_ready && echo READY || echo WAIT")
-              if "READY" in check_out:
+              check_out, _ = safe_run(studio, "test -f /tmp/arabi_ready && echo READY || echo WAIT")
+              if "READY" in str(check_out):
                   print("PS5 Arabi Studio is ONLINE on Lightning AI!", flush=True)
                   sys.exit(0)
               time.sleep(4)
 
-          log_out, _ = studio.run_with_exit_code("tail -n 25 /tmp/arabi_daemon.log || true")
+          log_out, _ = safe_run(studio, "tail -n 25 /tmp/arabi_daemon.log || true")
           print("Startup log tail:\n", log_out, flush=True)
           update_gateway("offline", "")
           sys.exit(1)
