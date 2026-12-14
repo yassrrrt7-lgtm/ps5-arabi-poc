@@ -24,11 +24,49 @@ TOKEN_RE = re.compile(
 )
 
 
-def clean_text_for_tmp(text: str, convert_nl_to_br: bool = True) -> str:
-    s = CTRL_RE.sub("", str(text))
-    if convert_nl_to_br:
+ENGINE_PROFILES: Dict[str, Dict[str, bool]] = {
+    "unity_tmp": {"strip_bidi": True, "convert_nl_to_br": True},
+    "unity": {"strip_bidi": True, "convert_nl_to_br": True},
+    "tmp": {"strip_bidi": True, "convert_nl_to_br": True},
+    "unreal": {"strip_bidi": False, "convert_nl_to_br": False},
+    "ue4": {"strip_bidi": False, "convert_nl_to_br": False},
+    "ue5": {"strip_bidi": False, "convert_nl_to_br": False},
+    "locres": {"strip_bidi": False, "convert_nl_to_br": False},
+    "scaleform": {"strip_bidi": False, "convert_nl_to_br": False},
+    "godot": {"strip_bidi": False, "convert_nl_to_br": False},
+    "renpy": {"strip_bidi": False, "convert_nl_to_br": False},
+    "generic": {"strip_bidi": False, "convert_nl_to_br": False},
+}
+
+
+def resolve_engine_profile(engine_profile: str = "generic") -> Dict[str, bool]:
+    key = (engine_profile or "generic").strip().lower()
+    return dict(ENGINE_PROFILES.get(key, ENGINE_PROFILES["generic"]))
+
+
+def clean_text_for_engine(
+    text: str,
+    engine_profile: str = "generic",
+    *,
+    strip_bidi: bool | None = None,
+    convert_nl_to_br: bool | None = None,
+) -> str:
+    prof = resolve_engine_profile(engine_profile)
+    do_strip = prof["strip_bidi"] if strip_bidi is None else strip_bidi
+    do_br = prof["convert_nl_to_br"] if convert_nl_to_br is None else convert_nl_to_br
+    s = CTRL_RE.sub("", str(text)) if do_strip else str(text)
+    if do_br:
         s = s.replace("\\r\\n", "<br>").replace("\\n", "<br>").replace("\r\n", "<br>").replace("\n", "<br>")
     return s
+
+
+def clean_text_for_tmp(text: str, convert_nl_to_br: bool = False, strip_bidi: bool = False) -> str:
+    return clean_text_for_engine(
+        text,
+        engine_profile="unity_tmp" if (convert_nl_to_br or strip_bidi) else "generic",
+        strip_bidi=strip_bidi,
+        convert_nl_to_br=convert_nl_to_br,
+    )
 
 
 def load_kv(path: str) -> Dict[str, str]:
@@ -51,7 +89,9 @@ def load_kv(path: str) -> Dict[str, str]:
 def validate_pair(
     orig_map: Dict[str, str],
     ar_map: Dict[str, str],
-    convert_nl_to_br: bool = True,
+    convert_nl_to_br: bool | None = None,
+    engine_profile: str = "generic",
+    strip_bidi: bool | None = None,
 ) -> Tuple[bool, Dict[str, str], List[str]]:
     errors: List[str] = []
     cleaned: Dict[str, str] = {}
@@ -60,8 +100,18 @@ def validate_pair(
         if k not in ar_map or not str(ar_map[k]).strip():
             errors.append(f"MISSING_KEY: {k}")
             continue
-        orig_norm = clean_text_for_tmp(orig_val, convert_nl_to_br=convert_nl_to_br)
-        ar_clean = clean_text_for_tmp(ar_map[k], convert_nl_to_br=convert_nl_to_br)
+        orig_norm = clean_text_for_engine(
+            orig_val,
+            engine_profile=engine_profile,
+            strip_bidi=strip_bidi,
+            convert_nl_to_br=convert_nl_to_br,
+        )
+        ar_clean = clean_text_for_engine(
+            ar_map[k],
+            engine_profile=engine_profile,
+            strip_bidi=strip_bidi,
+            convert_nl_to_br=convert_nl_to_br,
+        )
 
         # Ignore <br> count differences when comparing variables/tags, or compare non-<br> tokens strictly
         orig_tokens = Counter(t for t in TOKEN_RE.findall(orig_norm) if t.lower() != "<br>")
@@ -83,12 +133,25 @@ def main() -> int:
     ap.add_argument("original", help="Original English .json or KEY=VALUE .txt")
     ap.add_argument("translated", help="Translated Arabic .json or KEY=VALUE .txt")
     ap.add_argument("--out", default="", help="Optional output path for cleaned JSON/TXT")
+    ap.add_argument(
+        "--engine-profile",
+        "--engine",
+        dest="engine_profile",
+        default="generic",
+        help="Engine profile (e.g. unity_tmp, unreal, godot, scaleform, generic). Default: generic",
+    )
     ap.add_argument("--no-br", action="store_true", help="Do not convert \\n to <br>")
     args = ap.parse_args()
 
     orig_map = load_kv(args.original)
     ar_map = load_kv(args.translated)
-    ok, cleaned, errors = validate_pair(orig_map, ar_map, convert_nl_to_br=not args.no_br)
+    nl_override = False if args.no_br else None
+    ok, cleaned, errors = validate_pair(
+        orig_map,
+        ar_map,
+        convert_nl_to_br=nl_override,
+        engine_profile=args.engine_profile,
+    )
 
     if not ok:
         print(f"❌ Validation FAILED ({len(errors)} errors):", file=sys.stderr)

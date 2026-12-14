@@ -69,6 +69,43 @@ def _collect_gsub_substitutions(tt: TTFont) -> dict[str, dict[str, str]]:
     return out
 
 
+def _collect_gsub_ligatures(tt: TTFont) -> dict[tuple[str, ...], str]:
+    """Extracts multi-glyph ligatures from GSUB (rlig/liga LookupType 4)."""
+    ligs: dict[tuple[str, ...], str] = {}
+    if "GSUB" not in tt or not tt["GSUB"].table.FeatureList:
+        return ligs
+    gsub = tt["GSUB"].table
+    lookups = gsub.LookupList.Lookup if gsub.LookupList else []
+    # Process liga first, then rlig so rlig takes precedence if both define a pair
+    for target_tag in ("liga", "rlig"):
+        for rec in gsub.FeatureList.FeatureRecord:
+            if rec.FeatureTag != target_tag:
+                continue
+            for l_idx in rec.Feature.LookupListIndex:
+                if l_idx >= len(lookups):
+                    continue
+                for st in lookups[l_idx].SubTable:
+                    sub = getattr(st, "ExtSubTable", st)
+                    if getattr(sub, "LookupType", None) == 4 and hasattr(sub, "ligatures"):
+                        for first_g, lig_list in sub.ligatures.items():
+                            for lig in lig_list:
+                                seq = (first_g, *lig.Component)
+                                ligs[seq] = lig.LigGlyph
+    return ligs
+
+
+LAM_ALEF_SPECS: dict[int, tuple[int, bool]] = {
+    0xFEF5: (0x0622, False),  # Lam + Alef Madda, Isolated
+    0xFEF6: (0x0622, True),   # Lam + Alef Madda, Final
+    0xFEF7: (0x0623, False),  # Lam + Alef Hamza Above, Isolated
+    0xFEF8: (0x0623, True),   # Lam + Alef Hamza Above, Final
+    0xFEF9: (0x0625, False),  # Lam + Alef Hamza Below, Isolated
+    0xFEFA: (0x0625, True),   # Lam + Alef Hamza Below, Final
+    0xFEFB: (0x0627, False),  # Lam + Alef, Isolated
+    0xFEFC: (0x0627, True),   # Lam + Alef, Final
+}
+
+
 def build_master_font(src_path: Path = DEFAULT_SRC_FONT, out_path: Path = DEFAULT_MASTER_FONT) -> Path:
     """Builds ArabiUniversal-GameMaster.ttf with 100% ASCII, Arabic, PFB, and BiDi-safe coverage."""
     from arabic_reshaper.letters import LETTERS_ARABIC, ISOLATED, INITIAL, MEDIAL, FINAL
@@ -79,6 +116,7 @@ def build_master_font(src_path: Path = DEFAULT_SRC_FONT, out_path: Path = DEFAUL
 
     cmap = dict(tt.getBestCmap() or {})
     gsub_maps = _collect_gsub_substitutions(tt)
+    gsub_ligs = _collect_gsub_ligatures(tt)
 
     # 1. Ensure zero-width empty glyph for BiDi control characters (and unassigned 0xFE75)
     zw_name = "bidi_zw_empty"
@@ -122,12 +160,39 @@ def build_master_font(src_path: Path = DEFAULT_SRC_FONT, out_path: Path = DEFAUL
                 mapped = gsub_maps.get(tag, {}).get(base_g) or base_g
                 cmap[fcp] = mapped
 
-    # Lam-Alef ligatures (U+FEF5..U+FEFC) fallback if any missing
-    alef_g = cmap.get(0x0627)
-    lam_g = cmap.get(0x0644)
-    for cp in range(0xFEF5, 0xFEFD):
-        if cp not in cmap and lam_g:
-            cmap[cp] = lam_g if cp % 2 == 1 else (alef_g or lam_g)
+    # Lam-Alef ligatures (U+FEF5..U+FEFC) via GSUB (rlig/liga)
+    lam_base = cmap.get(0x0644)
+    if lam_base:
+        lam_init = gsub_maps.get("init", {}).get(lam_base)
+        lam_medi = gsub_maps.get("medi", {}).get(lam_base)
+        lam_isol = gsub_maps.get("isol", {}).get(lam_base)
+        for cp, (alef_cp, is_final) in LAM_ALEF_SPECS.items():
+            if cp in cmap:
+                continue
+            alef_base = cmap.get(alef_cp)
+            if not alef_base:
+                continue
+            alef_fina = gsub_maps.get("fina", {}).get(alef_base)
+            alef_isol = gsub_maps.get("isol", {}).get(alef_base)
+            lam_candidates = [lam_medi, lam_init, lam_isol, lam_base] if is_final else [lam_init, lam_isol, lam_base, lam_medi]
+            alef_candidates = [alef_fina, alef_isol, alef_base]
+            lig_g = None
+            for lg in lam_candidates:
+                if not lg:
+                    continue
+                for ag in alef_candidates:
+                    if not ag:
+                        continue
+                    lig_g = gsub_ligs.get((lg, ag))
+                    if lig_g:
+                        break
+                if lig_g:
+                    break
+            if lig_g:
+                cmap[cp] = lig_g
+            else:
+                # Graceful fallback only if font lacks GSUB Lam-Alef ligature
+                cmap[cp] = cmap.get(0xFEFB) or lam_base
 
     # Diacritic Presentation Forms-B (U+FE70..U+FE7F)
     for pfb_cp, base_cp in DIACRITIC_PFB_MAP.items():

@@ -83,8 +83,51 @@ def _skip_rect(data: bytes, pos: int) -> int:
     return pos + (total_bits + 7) // 8
 
 
+def _emit_straight_edge(bw: _BitWriter, cx: int, cy: int, nx: int, ny: int) -> tuple[int, int]:
+    dx = nx - cx
+    dy = ny - cy
+    if dx == 0 and dy == 0:
+        return cx, cy
+    nb = max(2, _signed_bits_needed([dx, dy]))
+    bw.write_ubits(1, 1)  # EdgeRecord
+    bw.write_ubits(1, 1)  # StraightEdge
+    bw.write_ubits(nb - 2, 4)
+    if dx != 0 and dy != 0:
+        bw.write_ubits(1, 1)  # GeneralLineFlag
+        bw.write_sbits(dx, nb)
+        bw.write_sbits(dy, nb)
+    elif dx != 0:
+        bw.write_ubits(0, 1)
+        bw.write_ubits(0, 1)  # Horizontal
+        bw.write_sbits(dx, nb)
+    else:
+        bw.write_ubits(0, 1)
+        bw.write_ubits(1, 1)  # Vertical
+        bw.write_sbits(dy, nb)
+    return nx, ny
+
+
+def _emit_quad_edge(bw: _BitWriter, cx: int, cy: int, qx: int, qy: int, ax: int, ay: int) -> tuple[int, int]:
+    """Emit a SWF CurvedEdgeRecord (quadratic Bezier) matching qCurveTo."""
+    cdx = qx - cx
+    cdy = qy - cy
+    adx = ax - qx
+    ady = ay - qy
+    if cdx == 0 and cdy == 0 and adx == 0 and ady == 0:
+        return cx, cy
+    nb = max(2, _signed_bits_needed([cdx, cdy, adx, ady]))
+    bw.write_ubits(1, 1)  # EdgeRecord
+    bw.write_ubits(0, 1)  # StraightFlag = 0 (curved)
+    bw.write_ubits(nb - 2, 4)
+    bw.write_sbits(cdx, nb)
+    bw.write_sbits(cdy, nb)
+    bw.write_sbits(adx, nb)
+    bw.write_sbits(ady, nb)
+    return ax, ay
+
+
 def _encode_glyph_shape(glyph: GlyphSpec) -> bytes:
-    """Encode a GlyphSpec's contours into a SWF SHAPE record (FillStyle0 = 1)."""
+    """Encode a GlyphSpec's contours (lines + quadratic curves) into a SWF SHAPE record (FillStyle0 = 1)."""
     bw = _BitWriter()
     bw.write_ubits(1, 4)  # NumFillBits
     bw.write_ubits(0, 4)  # NumLineBits
@@ -97,7 +140,18 @@ def _encode_glyph_shape(glyph: GlyphSpec) -> bytes:
     for contour in glyph.contours:
         if len(contour) < 2:
             continue
-        x0, y0, _ = contour[0]
+
+        # Normalize contour so it starts on an on-curve point
+        pts = list(contour)
+        if not pts[0][2]:
+            if pts[-1][2]:
+                pts = [pts[-1]] + pts[:-1]
+            else:
+                mx = (pts[-1][0] + pts[0][0]) // 2
+                my = (pts[-1][1] + pts[0][1]) // 2
+                pts = [(mx, my, True)] + pts
+
+        x0, y0, _ = pts[0]
         mbits = _signed_bits_needed([x0, y0])
         # StyleChangeRecord: TypeFlag=0, StateNewStyles=0, LineStyle=0, FillStyle1=0, FillStyle0=first, MoveTo=1
         bw.write_ubits(0, 1)
@@ -114,29 +168,31 @@ def _encode_glyph_shape(glyph: GlyphSpec) -> bytes:
             first = False
 
         cx, cy = x0, y0
-        pts = list(contour[1:]) + [contour[0]]
-        for nx, ny, _ in pts:
-            dx = nx - cx
-            dy = ny - cy
-            if dx == 0 and dy == 0:
-                continue
-            nb = max(2, _signed_bits_needed([dx, dy]))
-            bw.write_ubits(1, 1)  # EdgeRecord
-            bw.write_ubits(1, 1)  # StraightEdge
-            bw.write_ubits(nb - 2, 4)
-            if dx != 0 and dy != 0:
-                bw.write_ubits(1, 1)  # GeneralLineFlag
-                bw.write_sbits(dx, nb)
-                bw.write_sbits(dy, nb)
-            elif dx != 0:
-                bw.write_ubits(0, 1)
-                bw.write_ubits(0, 1)  # Horizontal
-                bw.write_sbits(dx, nb)
+        i = 1
+        n = len(pts)
+        while i < n:
+            px, py, on_curve = pts[i]
+            if on_curve:
+                cx, cy = _emit_straight_edge(bw, cx, cy, px, py)
+                i += 1
             else:
-                bw.write_ubits(0, 1)
-                bw.write_ubits(1, 1)  # Vertical
-                bw.write_sbits(dy, nb)
-            cx, cy = nx, ny
+                if i + 1 < n:
+                    nx, ny, next_on = pts[i + 1]
+                    if next_on:
+                        cx, cy = _emit_quad_edge(bw, cx, cy, px, py, nx, ny)
+                        i += 2
+                    else:
+                        ax = (px + nx) // 2
+                        ay = (py + ny) // 2
+                        cx, cy = _emit_quad_edge(bw, cx, cy, px, py, ax, ay)
+                        i += 1
+                else:
+                    # Last point is off-curve; closes to contour start (x0, y0)
+                    cx, cy = _emit_quad_edge(bw, cx, cy, px, py, x0, y0)
+                    i += 1
+
+        if cx != x0 or cy != y0:
+            cx, cy = _emit_straight_edge(bw, cx, cy, x0, y0)
 
     bw.write_ubits(0, 6)  # EndShapeRecord
     return bw.to_bytes()
@@ -234,15 +290,34 @@ class ScaleformGFXPlugin(FontPlugin):
         encoded_body = zlib.compress(body, 9) if container.sig == b"CFX" else body
         return container.sig + bytes([container.version]) + struct.pack("<I", uncompressed_len) + encoded_body
 
+    DEFAULT_CODEPOINT_RANGES: tuple[tuple[int, int], ...] = (
+        (0x0600, 0x077F),
+        (0xFE70, 0xFEFC),
+    )
+
     def inject_glyphs(
         self,
         container: ScaleformGFXContainer,
         glyphs: dict[int, GlyphSpec],
-        codepoint_range: tuple[int, int] = (0x0600, 0x077F),
+        codepoint_range: tuple[int, int] | list[tuple[int, int]] | tuple[tuple[int, int], ...] | None = None,
     ) -> ScaleformGFXContainer:
-        """Inject 2-byte UTF-16LE glyphs into DefineFont3 (75) tags without touching preserved tags."""
-        lo, hi = codepoint_range
-        filtered = {cp: g for cp, g in glyphs.items() if lo <= cp <= hi}
+        """Inject 2-byte UTF-16LE glyphs into DefineFont3 (75) tags without touching preserved tags (incl. Tag 1000)."""
+        if codepoint_range is None:
+            ranges: tuple[tuple[int, int], ...] = self.DEFAULT_CODEPOINT_RANGES
+        elif (
+            isinstance(codepoint_range, tuple)
+            and len(codepoint_range) == 2
+            and isinstance(codepoint_range[0], int)
+        ):
+            ranges = (codepoint_range,)  # type: ignore[assignment]
+        else:
+            ranges = tuple(codepoint_range)  # type: ignore[arg-type]
+
+        filtered = {
+            cp: g
+            for cp, g in glyphs.items()
+            if any(lo <= cp <= hi for lo, hi in ranges)
+        }
         if not filtered:
             return container
 

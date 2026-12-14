@@ -103,6 +103,31 @@ if [ -n "${AGY_AUTH_B64:-}" ]; then
   rm -f "$TMP_AUTH_BIN"
 fi
 
+# تحديث أداة Antigravity CLI (agy) تلقائياً بمهلة قصيرة غير معطّلة للإقلاع (<= 20 ثانية)
+if command -v agy >/dev/null 2>&1; then
+  echo "🔄 فحص تحديثات Antigravity CLI (agy)..."
+  if timeout 18 agy update >/tmp/agy_update.log 2>&1; then
+    echo "✅ agy محدّثة ($(agy --version 2>/dev/null || echo 'ok'))"
+  else
+    echo "⚠️ تعذّر أو انتهت مهلة تحديث agy (سيتم المتابعة بالإصدار الحالي)"
+  fi
+fi
+
+# استعادة حزمة أدوات CLI (/tmp/ps5_work/tools) بشكل غير معطّل للإقلاع عند غيابها
+export PATH="/tmp/ps5_work/tools:$PATH"
+if [ ! -x /tmp/ps5_work/tools/msdf-atlas-gen ] || [ ! -x /tmp/ps5_work/tools/repak ]; then
+  if command -v rclone >/dev/null 2>&1; then
+    (
+      mkdir -p /tmp/ps5_work/tools
+      if rclone copyto gdrive:PS5_Arabi_Workshop/tools/arabi_toolchain_linux_x64.tar.zst /tmp/ps5_work/arabi_toolchain_linux_x64.tar.zst --contimeout 10s --timeout 60s >/dev/null 2>&1; then
+        tar --zstd -xf /tmp/ps5_work/arabi_toolchain_linux_x64.tar.zst -C /tmp/ps5_work/tools 2>/dev/null || true
+        rm -f /tmp/ps5_work/arabi_toolchain_linux_x64.tar.zst
+        chmod +x /tmp/ps5_work/tools/msdf-atlas-gen /tmp/ps5_work/tools/repak /tmp/ps5_work/tools/ffdec 2>/dev/null || true
+      fi
+    ) >/tmp/ps5_tools_restore.log 2>&1 &
+  fi
+fi
+
 # 1. Start bore reverse TCP tunnel supervisor (only if not already alive via PID lock)
 if command -v bore >/dev/null 2>&1; then
   if is_pid_alive "$BORE_PID_FILE"; then

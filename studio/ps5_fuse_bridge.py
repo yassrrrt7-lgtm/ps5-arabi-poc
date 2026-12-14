@@ -286,7 +286,14 @@ class PS5ReverseBridge:
                 break
         return bytes(out)
 
-    def push_backport(self, title_id: str, local_file: str, rel_dest: str, target: str = "backport") -> dict:
+    def push_backport(
+        self,
+        title_id: str,
+        local_file: str,
+        rel_dest: str,
+        target: str = "backport",
+        tx_id: str = "",
+    ) -> dict:
         if not os.path.isfile(local_file):
             raise FileNotFoundError(f"الملف غير موجود: {local_file}")
         tgt = (target or "backport").strip() or "backport"
@@ -294,6 +301,7 @@ class PS5ReverseBridge:
         chunk_size = 512 * 1024
         sent = 0
         t0 = time.time()
+        remote_sha256 = ""
         self.transfer_state = {
             "active": True,
             "mode": "push",
@@ -309,7 +317,7 @@ class PS5ReverseBridge:
                     if not data:
                         break
                     is_last = (sent + len(data) >= total)
-                    resp, _ = self._rpc({
+                    rpc_req = {
                         "cmd": "PUSH",
                         "title_id": title_id,
                         "path": rel_dest.lstrip("/"),
@@ -317,7 +325,10 @@ class PS5ReverseBridge:
                         "offset": sent,
                         "bin_len": len(data),
                         "final": 1 if is_last else 0,
-                    }, payload=data)
+                    }
+                    if tx_id:
+                        rpc_req["tx_id"] = tx_id
+                    resp, _ = self._rpc(rpc_req, payload=data)
                     if not resp.get("ok"):
                         raise RuntimeError(resp.get("error", "فشل دفع الملف إلى السوني"))
                     sent += len(data)
@@ -332,11 +343,38 @@ class PS5ReverseBridge:
                         wsz = int(resp["written_size"])
                         if wsz != total:
                             raise RuntimeError(f"عدم تطابق حجم الملف على السوني: متوقع {total} بايت والمكتوب {wsz} بايت")
+                    if is_last and resp.get("sha256"):
+                        remote_sha256 = str(resp["sha256"])
             elapsed = max(0.01, time.time() - t0)
             speed_mbps = round((sent / (1024 * 1024)) / elapsed, 2)
-            return {"ok": True, "title_id": title_id, "path": rel_dest, "target": tgt, "bytes": sent, "speed_mbps": speed_mbps}
+            out = {"ok": True, "title_id": title_id, "path": rel_dest, "target": tgt, "bytes": sent, "speed_mbps": speed_mbps}
+            if remote_sha256:
+                out["sha256"] = remote_sha256
+            if tx_id:
+                out["tx_id"] = tx_id
+            return out
         finally:
             self.transfer_state["active"] = False
+
+    def commit_tx(self, title_id: str, tx_id: str, target: str = "backport") -> dict:
+        tid = (title_id or self.title_id or "").strip()
+        if not tid or not tx_id:
+            raise ValueError("يرجى تحديد رمز اللعبة وtx_id")
+        tgt = (target or "backport").strip() or "backport"
+        resp, _ = self._rpc({"cmd": "COMMIT_TX", "title_id": tid, "target": tgt, "tx_id": tx_id})
+        if not resp.get("ok"):
+            raise RuntimeError(resp.get("error", "فشل تنفيذ COMMIT_TX على السوني"))
+        return resp
+
+    def rollback_tx(self, title_id: str, tx_id: str, target: str = "backport") -> dict:
+        tid = (title_id or self.title_id or "").strip()
+        if not tid or not tx_id:
+            raise ValueError("يرجى تحديد رمز اللعبة وtx_id")
+        tgt = (target or "backport").strip() or "backport"
+        resp, _ = self._rpc({"cmd": "ROLLBACK_TX", "title_id": tid, "target": tgt, "tx_id": tx_id})
+        if not resp.get("ok"):
+            raise RuntimeError(resp.get("error", "فشل تنفيذ ROLLBACK_TX على السوني"))
+        return resp
 
     def list_backport(self, title_id: str = "", target: str = "backport") -> List[dict]:
         tid = (title_id or self.title_id or "").strip()

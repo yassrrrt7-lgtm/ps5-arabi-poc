@@ -33,9 +33,21 @@ def verify_magic(data: bytes, expected_magics: tuple[bytes, ...]) -> bool:
     return any(data.startswith(m) for m in expected_magics)
 
 
-def verify_size_ceiling(final_size: int, orig_dst_size: int) -> bool:
-    """Enforce strict size ceiling: final_size <= orig_dst_size."""
-    return 0 < final_size <= orig_dst_size
+def verify_size_ceiling(
+    final_size: int,
+    orig_dst_size: int | None = None,
+    *,
+    in_place: bool = False,
+) -> bool:
+    """Verify output size: enforce ``final_size <= orig_dst_size`` only in ``in-place`` mode.
+
+    In ``AFR`` and ``Additive-First`` paths, container growth is expected and allowed.
+    """
+    if final_size <= 0:
+        return False
+    if in_place and orig_dst_size is not None:
+        return final_size <= orig_dst_size
+    return True
 
 
 def verify_round_trip(plugin: Any, orig_bytes: bytes) -> ValidationReport:
@@ -81,9 +93,12 @@ def validate_patched(
     orig_bytes: bytes,
     patched_bytes: bytes,
     orig_dst_size: int | None = None,
+    mode: str = "additive",
+    in_place: bool = False,
 ) -> ValidationReport:
-    """Validate patched output against size ceiling, magic bytes, and structural integrity."""
+    """Validate patched output against magic bytes, structural integrity, and optional in-place size ceiling."""
     ceiling = len(orig_bytes) if orig_dst_size is None else orig_dst_size
+    is_in_place = in_place or mode.strip().lower().replace("_", "-") == "in-place"
     sha_before = sha256_bytes(orig_bytes)
     sha_after = sha256_bytes(patched_bytes)
     errors: list[str] = []
@@ -94,10 +109,13 @@ def validate_patched(
     if not magic_ok:
         errors.append(f"Patched magic invalid: {patched_bytes[:8]!r}")
 
-    size_ok = verify_size_ceiling(len(patched_bytes), ceiling)
+    size_ok = verify_size_ceiling(len(patched_bytes), ceiling, in_place=is_in_place)
     checks["size_ceiling"] = size_ok
     if not size_ok:
-        errors.append(f"Size ceiling exceeded: {len(patched_bytes)} > {ceiling}")
+        if is_in_place:
+            errors.append(f"Size ceiling exceeded (in-place): {len(patched_bytes)} > {ceiling}")
+        else:
+            errors.append(f"Invalid empty output size: {len(patched_bytes)}")
 
     struct_errors = plugin.validate_structure(patched_bytes, orig_raw=orig_bytes)
     checks["structure_valid"] = len(struct_errors) == 0

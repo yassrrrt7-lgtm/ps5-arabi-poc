@@ -14,6 +14,7 @@ import os
 import re
 import shutil
 import signal
+import sqlite3
 import subprocess
 import time
 import urllib.request
@@ -35,7 +36,10 @@ EXCHANGE_DIR = WORKSPACE_DIR / "exchange"
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 CONVERSATIONS_PATH = Path("/tmp/studio_conversations.json")
 LEGACY_CHAT_HISTORY_PATH = Path("/tmp/studio_chat_history.json")
-MAX_CONVERSATIONS = 15
+PERSISTENT_DATA_DIR = Path.home() / ".arabi_studio_data"
+PERSISTENT_CHATS_DB = PERSISTENT_DATA_DIR / "chats.db"
+AGY_SUMMARIES_DB = Path.home() / ".gemini" / "antigravity-cli" / "conversation_summaries.db"
+MAX_CONVERSATIONS = 50
 MAX_CHAT_HISTORY = 100
 MAX_STEPS_PER_TURN = 120
 IDLE_TIMEOUT_SECONDS = float(os.environ.get("AGY_IDLE_TIMEOUT", "900"))
@@ -72,15 +76,212 @@ _FILTER_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 
-MODEL_PRESETS = {
-    "auto": {"model": "", "effort": ""},
-    "gemini-4-hydrogen-xhigh": {"model": "gemini-4-hydrogen-xhigh", "effort": "xhigh"},
-    "gemini-4-hydrogen-high": {"model": "gemini-4-hydrogen-high", "effort": "high"},
-    "gemini-4-hydrogen-medium": {"model": "gemini-4-hydrogen-medium", "effort": "medium"},
-    "gemini-3.8-flash-high": {"model": "gemini-3.8-flash-high", "effort": "high"},
-    "claude-opus-4-6-thinking": {"model": "claude-opus-4-6-thinking", "effort": ""},
-    "claude-sonnet-4-6": {"model": "claude-sonnet-4-6", "effort": ""},
+MODELS_CACHE_FILE = Path(__file__).resolve().parent / "models_cache.json"
+_EFFORT_ORDER = ("low", "medium", "high", "xhigh", "max")
+_EFFORT_SUFFIX_RE = re.compile(r"-(low|medium|high|xhigh|max)$", re.IGNORECASE)
+_EFFORT_NAME_RE = re.compile(r"\((low|medium|high|xhigh|max)\)\s*$", re.IGNORECASE)
+_AUTO_MODEL_ENTRY = {
+    "id": "auto",
+    "name": "auto (تلقائي)",
+    "label": "auto (تلقائي)",
+    "effort": "",
+    "supported_efforts": [],
+    "family": "auto",
 }
+
+MODEL_PRESETS: Dict[str, Dict[str, str]] = {
+    "auto": {"model": "", "effort": ""},
+}
+_models_lock = asyncio.Lock()
+_models_state: Dict[str, object] = {
+    "ok": True,
+    "source": "fallback",
+    "fetched_at": "",
+    "default_model": "auto",
+    "models": [dict(_AUTO_MODEL_ENTRY)],
+}
+
+
+def _extract_model_effort_and_family(model_id: str, display_name: str) -> Tuple[str, str]:
+    effort = ""
+    family = model_id
+    m_id = _EFFORT_SUFFIX_RE.search(model_id)
+    if m_id:
+        effort = m_id.group(1).lower()
+        family = model_id[: m_id.start()]
+    else:
+        m_name = _EFFORT_NAME_RE.search(display_name)
+        if m_name:
+            effort = m_name.group(1).lower()
+    return effort, family
+
+
+def _format_model_label(model_id: str, display_name: str, effort: str) -> str:
+    low_id = model_id.lower()
+    low_name = display_name.lower()
+    if "claude" in low_id or "opus" in low_id or "sonnet" in low_id:
+        if "opus" in low_id and (effort in ("high", "xhigh", "max") or "thinking" in low_id):
+            return f"{display_name} — رصيد Claude المنفصل (⚠️ استهلاك عالٍ)"
+        return f"{display_name} — رصيد Claude المنفصل"
+    if "orchestrator" in low_id or "orchestrator" in low_name:
+        return f"{display_name} — منسّق متعدد الوكلاء"
+    if effort in ("xhigh", "max"):
+        return f"{display_name} — الأقوى (⚠️ استهلاك عالٍ)"
+    if "flash" in low_id or "carbon" in low_id:
+        if effort in ("medium", "low"):
+            return f"{display_name} — سريع وموفّر للرصيد"
+        return f"{display_name} — سريع واقتصادي"
+    if effort == "medium":
+        return f"{display_name} — موفّر للرصيد"
+    if effort == "low":
+        return f"{display_name} — سريع وموفّر للرصيد"
+    return display_name
+
+
+def _pick_default_model(models: List[dict]) -> str:
+    ids = [m.get("id", "") for m in models]
+    for preferred in ("gemini-4-hydrogen-medium", "gemini-4-neon-medium", "gemini-4-carbon-medium"):
+        if preferred in ids:
+            return preferred
+    for mid in ids:
+        if mid and mid != "auto":
+            return mid
+    return "auto"
+
+
+def _parse_agy_models(raw_output: str) -> List[dict]:
+    parsed: List[dict] = []
+    seen_ids = set()
+    family_efforts: Dict[str, List[str]] = {}
+
+    for raw_line in (raw_output or "").replace("\r\n", "\n").splitlines():
+        line = raw_line.strip()
+        if not line:
+            continue
+        if "\t" in line:
+            parts = [p.strip() for p in line.split("\t", 1)]
+        else:
+            parts = re.split(r"\s{2,}", line, maxsplit=1)
+        if not parts or not parts[0]:
+            continue
+        model_id = parts[0].strip()
+        if not re.match(r"^[a-zA-Z0-9._-]+$", model_id):
+            continue
+        if model_id == "auto" or model_id in seen_ids:
+            continue
+        seen_ids.add(model_id)
+        display_name = (parts[1].strip() if len(parts) > 1 and parts[1].strip() else model_id)
+        effort, family = _extract_model_effort_and_family(model_id, display_name)
+        if effort:
+            effs = family_efforts.setdefault(family, [])
+            if effort not in effs:
+                effs.append(effort)
+        parsed.append({
+            "id": model_id,
+            "name": display_name,
+            "label": _format_model_label(model_id, display_name, effort),
+            "effort": effort,
+            "family": family,
+        })
+
+    for fam, effs in family_efforts.items():
+        effs.sort(key=lambda e: _EFFORT_ORDER.index(e) if e in _EFFORT_ORDER else 99)
+
+    for item in parsed:
+        effs = family_efforts.get(item["family"], [])
+        item["supported_efforts"] = list(effs) if effs else ([item["effort"]] if item["effort"] else [])
+
+    return [dict(_AUTO_MODEL_ENTRY)] + parsed
+
+
+def _sync_model_presets(models: List[dict]) -> None:
+    new_presets: Dict[str, Dict[str, str]] = {"auto": {"model": "", "effort": ""}}
+    for item in models:
+        mid = (item.get("id") or "").strip()
+        if not mid or mid == "auto":
+            continue
+        new_presets[mid] = {
+            "model": mid,
+            "effort": (item.get("effort") or "").strip().lower(),
+        }
+    MODEL_PRESETS.clear()
+    MODEL_PRESETS.update(new_presets)
+
+
+def _load_models_cache_from_disk() -> Optional[dict]:
+    if not MODELS_CACHE_FILE.exists():
+        return None
+    try:
+        data = json.loads(MODELS_CACHE_FILE.read_text(encoding="utf-8"))
+        models = data.get("models")
+        if isinstance(models, list) and len(models) > 0:
+            if models[0].get("id") != "auto":
+                models = [dict(_AUTO_MODEL_ENTRY)] + [m for m in models if m.get("id") != "auto"]
+            return {
+                "ok": True,
+                "source": "cache",
+                "fetched_at": data.get("fetched_at", ""),
+                "default_model": data.get("default_model") or _pick_default_model(models),
+                "models": models,
+            }
+    except Exception:
+        pass
+    return None
+
+
+def _save_models_cache_to_disk(payload: dict) -> None:
+    try:
+        tmp_path = MODELS_CACHE_FILE.with_suffix(".json.tmp")
+        tmp_path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp_path.replace(MODELS_CACHE_FILE)
+    except Exception:
+        pass
+
+
+async def _refresh_models_cache(force: bool = False) -> dict:
+    global _models_state
+    async with _models_lock:
+        if not force and _models_state.get("source") == "agy" and len(_models_state.get("models", [])) > 1:
+            return dict(_models_state)
+
+        agy_info = check_agy_installed()
+        if agy_info["installed"]:
+            env = os.environ.copy()
+            env["PATH"] = f"{Path.home() / '.local/bin'}:{REPO_ROOT / '.venv/bin'}:{env.get('PATH', '')}"
+            try:
+                proc = await asyncio.create_subprocess_exec(
+                    agy_info["path"],
+                    "models",
+                    cwd=str(REPO_ROOT),
+                    stdout=asyncio.subprocess.PIPE,
+                    stderr=asyncio.subprocess.PIPE,
+                    env=env,
+                )
+                stdout_b, _stderr_b = await asyncio.wait_for(proc.communicate(), timeout=15.0)
+                raw_out = stdout_b.decode("utf-8", errors="replace").strip()
+                models = _parse_agy_models(raw_out)
+                if len(models) > 1:
+                    payload = {
+                        "ok": True,
+                        "source": "agy",
+                        "fetched_at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                        "default_model": _pick_default_model(models),
+                        "models": models,
+                    }
+                    _sync_model_presets(models)
+                    _save_models_cache_to_disk(payload)
+                    _models_state = payload
+                    return dict(payload)
+            except Exception:
+                pass
+
+        cached = _load_models_cache_from_disk()
+        if cached is not None:
+            _sync_model_presets(cached["models"])
+            _models_state = cached
+            return dict(cached)
+
+        return dict(_models_state)
 
 _USAGE_LINE_RE = re.compile(
     r"^(?P<group>.+?)(?:\t+|\s{2,})(?P<window>Weekly|Five Hour)\s+Limit\s+Remaining(?:\t+|\s+)(?P<remaining>\d+)%(?:\t+|\s+)(?P<reset_utc>.+?)\s*$",
@@ -213,10 +414,232 @@ def _trim_conversations():
     conversations = kept
 
 
+def _get_chats_db_conn() -> sqlite3.Connection:
+    PERSISTENT_DATA_DIR.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(PERSISTENT_CHATS_DB), timeout=10.0)
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS meta (
+            key TEXT PRIMARY KEY,
+            value TEXT
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS conversations (
+            id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            agy_conversation_id TEXT,
+            session_started INTEGER DEFAULT 0,
+            created_at REAL NOT NULL,
+            updated_at REAL NOT NULL
+        )"""
+    )
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS messages (
+            id TEXT PRIMARY KEY,
+            conv_id TEXT NOT NULL,
+            seq INTEGER NOT NULL,
+            msg_id TEXT,
+            role TEXT NOT NULL,
+            text TEXT,
+            status TEXT,
+            screenshot TEXT,
+            error_code TEXT,
+            retryable INTEGER DEFAULT 0,
+            steps_json TEXT,
+            duration_sec INTEGER,
+            ts TEXT
+        )"""
+    )
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_messages_conv_seq ON messages(conv_id, seq)")
+    return conn
+
+
+def _save_conversations_to_db(active_id: str, convs: List[dict]) -> None:
+    conn = _get_chats_db_conn()
+    try:
+        with conn:
+            conn.execute(
+                "INSERT OR REPLACE INTO meta(key, value) VALUES('active_id', ?)",
+                (active_id or "",),
+            )
+            keep_ids = [str(c.get("id") or "") for c in convs if c.get("id")]
+            if keep_ids:
+                placeholders = ",".join("?" for _ in keep_ids)
+                conn.execute(f"DELETE FROM messages WHERE conv_id NOT IN ({placeholders})", keep_ids)
+                conn.execute(f"DELETE FROM conversations WHERE id NOT IN ({placeholders})", keep_ids)
+            for c in convs:
+                cid = str(c.get("id") or "")
+                if not cid:
+                    continue
+                conn.execute(
+                    """INSERT OR REPLACE INTO conversations
+                       (id, title, agy_conversation_id, session_started, created_at, updated_at)
+                       VALUES (?, ?, ?, ?, ?, ?)""",
+                    (
+                        cid,
+                        str(c.get("title") or "محادثة جديدة"),
+                        c.get("session_id") or None,
+                        1 if c.get("session_started") else 0,
+                        float(c.get("created_at") or time.time()),
+                        float(c.get("updated_at") or time.time()),
+                    ),
+                )
+                conn.execute("DELETE FROM messages WHERE conv_id = ?", (cid,))
+                for idx, m in enumerate(c.get("messages") or []):
+                    if not isinstance(m, dict):
+                        continue
+                    mid = str(m.get("id") or f"c_{cid}_{idx}")
+                    steps_val = m.get("steps")
+                    steps_json = json.dumps(steps_val, ensure_ascii=False) if steps_val is not None else None
+                    conn.execute(
+                        """INSERT OR REPLACE INTO messages
+                           (id, conv_id, seq, msg_id, role, text, status, screenshot, error_code, retryable, steps_json, duration_sec, ts)
+                           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                        (
+                            mid,
+                            cid,
+                            idx,
+                            str(m.get("msg_id") or ""),
+                            str(m.get("role") or "assistant"),
+                            str(m.get("text") or ""),
+                            str(m.get("status") or "done"),
+                            str(m.get("screenshot") or ""),
+                            str(m.get("error_code") or ""),
+                            1 if m.get("retryable") else 0,
+                            steps_json,
+                            int(m["duration_sec"]) if m.get("duration_sec") is not None else None,
+                            str(m.get("ts") or ""),
+                        ),
+                    )
+    finally:
+        conn.close()
+
+
+def _load_conversations_from_db() -> Tuple[List[dict], str, bool]:
+    if not PERSISTENT_CHATS_DB.is_file():
+        return [], "", False
+    conn = _get_chats_db_conn()
+    changed = False
+    loaded: List[dict] = []
+    active_id = ""
+    try:
+        row = conn.execute("SELECT value FROM meta WHERE key='active_id'").fetchone()
+        if row and row[0]:
+            active_id = str(row[0])
+        conv_rows = conn.execute(
+            """SELECT id, title, agy_conversation_id, session_started, created_at, updated_at
+               FROM conversations ORDER BY updated_at DESC"""
+        ).fetchall()
+        for cid, title, agy_cid, sess_started, created_at, updated_at in conv_rows:
+            msg_rows = conn.execute(
+                """SELECT id, msg_id, role, text, status, screenshot, error_code, retryable, steps_json, duration_sec, ts
+                   FROM messages WHERE conv_id = ? ORDER BY seq ASC""",
+                (cid,),
+            ).fetchall()
+            raw_msgs = []
+            for mid, msg_id, role, text, status, screenshot, error_code, retryable, steps_json, duration_sec, ts in msg_rows:
+                item = {
+                    "id": mid,
+                    "msg_id": msg_id or "",
+                    "role": role,
+                    "text": text or "",
+                    "status": status or "done",
+                    "screenshot": screenshot or "",
+                    "error_code": error_code or "",
+                    "retryable": bool(retryable),
+                    "ts": ts or "",
+                }
+                if steps_json:
+                    try:
+                        item["steps"] = json.loads(steps_json)
+                    except Exception:
+                        pass
+                if duration_sec is not None:
+                    item["duration_sec"] = int(duration_sec)
+                raw_msgs.append(item)
+            msgs, m_changed = _clean_messages_list(raw_msgs)
+            if m_changed:
+                changed = True
+            loaded.append({
+                "id": str(cid),
+                "title": str(title or "محادثة جديدة"),
+                "session_id": agy_cid or None,
+                "session_started": bool(sess_started),
+                "created_at": float(created_at or time.time()),
+                "updated_at": float(updated_at or time.time()),
+                "messages": msgs,
+            })
+    finally:
+        conn.close()
+    return loaded, active_id, changed
+
+
+def _import_agy_summaries_ro(existing_convs: List[dict]) -> int:
+    """Read-only import of existing Antigravity CLI sessions from conversation_summaries.db."""
+    if not AGY_SUMMARIES_DB.is_file():
+        return 0
+    known_sids = {str(c.get("session_id")) for c in existing_convs if c.get("session_id")}
+    imported = 0
+    try:
+        ro_uri = f"file:{AGY_SUMMARIES_DB}?mode=ro"
+        conn = sqlite3.connect(ro_uri, uri=True, timeout=3.0)
+        try:
+            rows = conn.execute(
+                """SELECT conversation_id, title, preview, last_modified_time
+                   FROM conversation_summaries
+                   WHERE COALESCE(parent_conversation_id, '') = ''
+                   ORDER BY last_modified_time DESC
+                   LIMIT 25"""
+            ).fetchall()
+        finally:
+            conn.close()
+        for agy_cid, title, preview, last_mod in rows:
+            agy_cid = str(agy_cid or "").strip()
+            if not agy_cid or agy_cid in known_sids:
+                continue
+            ts_val = time.time()
+            if last_mod:
+                try:
+                    ts_val = datetime.fromisoformat(str(last_mod).replace("Z", "+00:00")).timestamp()
+                except Exception:
+                    pass
+            clean_title = " ".join(str(title or "").split()) or _derive_conv_title(str(preview or "")) or f"جلسة {agy_cid[:8]}"
+            msgs = []
+            if preview:
+                msgs.append({
+                    "id": f"imp_{agy_cid[:8]}",
+                    "msg_id": "",
+                    "role": "assistant",
+                    "text": f"📌 جلسة مستوردة من Antigravity ({agy_cid[:8]}):\n{str(preview).strip()}",
+                    "status": "done",
+                    "screenshot": "",
+                    "error_code": "",
+                    "retryable": False,
+                    "ts": "",
+                })
+            existing_convs.append({
+                "id": f"agy_{agy_cid[:12]}",
+                "title": clean_title[:45],
+                "session_id": agy_cid,
+                "session_started": True,
+                "created_at": ts_val,
+                "updated_at": ts_val,
+                "messages": msgs,
+            })
+            known_sids.add(agy_cid)
+            imported += 1
+    except Exception:
+        pass
+    return imported
+
+
 def _save_conversations():
     try:
         _sync_active_conv()
         _trim_conversations()
+        _save_conversations_to_db(active_conv_id, conversations)
         _atomic_write_json(
             CONVERSATIONS_PATH,
             {
@@ -234,7 +657,12 @@ def _load_conversations():
     loaded_active = ""
     changed = False
 
-    if CONVERSATIONS_PATH.is_file():
+    try:
+        loaded_convs, loaded_active, changed = _load_conversations_from_db()
+    except Exception:
+        loaded_convs = []
+
+    if not loaded_convs and CONVERSATIONS_PATH.is_file():
         try:
             raw = json.loads(CONVERSATIONS_PATH.read_text(encoding="utf-8"))
             if isinstance(raw, dict) and isinstance(raw.get("conversations"), list):
@@ -254,9 +682,11 @@ def _load_conversations():
                         "updated_at": float(c.get("updated_at") or time.time()),
                         "messages": msgs,
                     })
+                if loaded_convs:
+                    changed = True
         except Exception:
             loaded_convs = []
-    elif LEGACY_CHAT_HISTORY_PATH.is_file():
+    elif not loaded_convs and LEGACY_CHAT_HISTORY_PATH.is_file():
         try:
             legacy = json.loads(LEGACY_CHAT_HISTORY_PATH.read_text(encoding="utf-8"))
             msgs, _ = _clean_messages_list(legacy)
@@ -269,6 +699,9 @@ def _load_conversations():
                 changed = True
         except Exception:
             loaded_convs = []
+
+    if _import_agy_summaries_ro(loaded_convs) > 0:
+        changed = True
 
     if not loaded_convs:
         conv = _make_conversation()
@@ -371,6 +804,7 @@ _load_conversations()
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
+    await _refresh_models_cache(force=True)
     try:
         yield
     finally:
@@ -765,7 +1199,30 @@ async def pwa_icon():
 
 @app.get("/health")
 async def health():
-    return {"ok": True, "free_gb": _get_free_gb()}
+    return {"ok": True, "free_gb": _get_free_gb(), "boot_id": SERVER_BOOT_ID, "pid": os.getpid()}
+
+
+@app.post("/api/safe-restart")
+async def api_safe_restart():
+    """Delayed safe restart: kills ONLY this server.py PID after 2s so start_studio.sh supervisor revives it."""
+    target_pid = os.getpid()
+    cmd = f"sleep 2 && kill -TERM {target_pid} 2>/dev/null || kill -KILL {target_pid} 2>/dev/null || true"
+    subprocess.Popen(
+        ["bash", "-c", cmd],
+        start_new_session=True,
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+    )
+    return {
+        "ok": True,
+        "message": "سيتم إعادة تشغيل السيرفر بأمان خلال ثانيتين دون المساس بالأنفاق أو الـ supervisor.",
+        "pid": target_pid,
+    }
+
+
+@app.get("/api/models")
+async def api_models(refresh: int = 0):
+    return await _refresh_models_cache(force=bool(refresh))
 
 
 @app.get("/api/usage")
@@ -1441,7 +1898,11 @@ async def run_agent(
             raise HTTPException(status_code=500, detail="أداة Antigravity CLI (agy) غير مثبتة بعد.")
         active_job_running = True
 
-    full_prompt = prompt.strip()
+    AGENT_SYSTEM_RULE = (
+        "[قاعدة نظام صارمة: يُمنع نهائياً تشغيل `pkill -f server.py` أو `pkill -f studio` أو قتل عملية السيرفر مباشرة أثناء تنفيذ المهمة. "
+        "عند تعديل ملفات السيرفر أو الواجهة، اكتفِ بفحص الكود عبر `python3 -m py_compile` ثم أبلغ المستخدم أن التعديل جاهز ليضغط زر «إعادة تشغيل السيرفر» بنفسه.]"
+    )
+    full_prompt = f"{AGENT_SYSTEM_RULE}\n\n{prompt.strip()}"
     if screenshot_path:
         full_prompt = f"{full_prompt}\n\n[صورة شاشة اللعبة على التلفاز مرفقة للفحص البصري الدقيق: @{screenshot_path}]"
 
@@ -1585,6 +2046,7 @@ async def run_agent(
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE,
                 env=env,
+                limit=16 * 1024 * 1024,
                 start_new_session=True,
             )
             session_started = True
@@ -1909,13 +2371,48 @@ async def reset_session():
 
 @app.post("/api/github/save")
 async def github_save():
-    """Commits progress.md, glossary.json, and small state files to GitHub safely with pull --rebase --autostash."""
+    """Commits code changes (ps5_hub, studio, tools, .github, .agents) and workspace state safely, excluding temp/large files."""
     try:
         out_msgs = []
-        add_p = subprocess.run(["git", "add", "workspace/"], cwd=str(REPO_ROOT), capture_output=True, text=True)
-        out_msgs.append((add_p.stdout + add_p.stderr).strip())
-        if add_p.returncode != 0:
-            raise RuntimeError(add_p.stderr or add_p.stdout or "git add failed")
+        # 1. Stage all modifications to already-tracked files across the repository
+        upd_p = subprocess.run(["git", "add", "-u"], cwd=str(REPO_ROOT), capture_output=True, text=True)
+        out_msgs.append((upd_p.stdout + upd_p.stderr).strip())
+        if upd_p.returncode != 0:
+            raise RuntimeError(upd_p.stderr or upd_p.stdout or "git add -u failed")
+
+        # 2. Stage safe new files under code/workspace directories (exclude temp, cache, secrets, and >=5MB files)
+        skip_names = {"models_cache.json", ".DS_Store", ".env", "rclone.conf", "kaggle.json"}
+        skip_exts = {".tmp", ".log", ".pyc", ".pyo", ".o", ".elf", ".pkg", ".pak", ".rpf", ".ipk", ".zip", ".tar", ".zst", ".gz", ".bin"}
+        ls_p = subprocess.run(
+            ["git", "ls-files", "--others", "--exclude-standard", "workspace/", "ps5_hub/", "studio/", "tools/", ".github/", ".agents/"],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+        )
+        new_files = []
+        for rel_f in (ls_p.stdout or "").splitlines():
+            rel_f = rel_f.strip()
+            if not rel_f:
+                continue
+            p_obj = REPO_ROOT / rel_f
+            if not p_obj.is_file():
+                continue
+            if p_obj.name in skip_names or p_obj.suffix.lower() in skip_exts:
+                continue
+            if any(part in {"__pycache__", "backups", "dumps", "tmp", ".staging_"} for part in p_obj.parts):
+                continue
+            try:
+                if p_obj.stat().st_size > 5 * 1024 * 1024:
+                    continue
+            except OSError:
+                continue
+            new_files.append(rel_f)
+
+        if new_files:
+            add_p = subprocess.run(["git", "add", "--", *new_files], cwd=str(REPO_ROOT), capture_output=True, text=True)
+            out_msgs.append((add_p.stdout + add_p.stderr).strip())
+            if add_p.returncode != 0:
+                raise RuntimeError(add_p.stderr or add_p.stdout or "git add failed")
 
         diff_p = subprocess.run(["git", "diff", "--cached", "--quiet"], cwd=str(REPO_ROOT))
         if diff_p.returncode != 0:
