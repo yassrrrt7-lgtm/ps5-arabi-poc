@@ -245,6 +245,7 @@ static int g_afr_wd_cnt = 0;
 
 /* Forward declarations of SYNAPSE clean-arena helpers (defined later in file) */
 static int synapse_is_pid_alive(pid_t pid);
+static int synapse_is_proc_eboot_ready(pid_t pid, char *reason_out, size_t reason_sz);
 static int synapse_query_arena_vmmap(pid_t pid, uint64_t base, uint64_t min_size, int *out_prot);
 static int synapse_is_arena_in_vmmap(pid_t pid, uint64_t base, uint64_t min_size);
 static int synapse_verify_rw_state_va(pid_t pid, uint64_t *state_va_io, uint64_t *state_slack_io);
