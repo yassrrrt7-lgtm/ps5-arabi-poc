@@ -13,6 +13,7 @@
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
+#include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -141,6 +142,7 @@ static int resolve_target_root(const char *target, char *root_out, size_t root_s
 #define AFR_MAX_WD_ENTRIES  32
 
 static volatile int g_afr_running = 1;
+static volatile int g_afr_auto_disabled = 0;
 static pthread_mutex_t g_afr_lock = PTHREAD_MUTEX_INITIALIZER;
 static pid_t g_afr_hooked_pid = -1;
 static char g_afr_hooked_tid[16] = "";
@@ -152,6 +154,48 @@ static size_t g_afr_stub_data_size = 0;
 static char g_afr_last_error[128] = "";
 static char g_afr_sandbox_status[32] = "unknown"; /* "ok" | "chroot_blocked" | "unknown" */
 static char g_afr_sandbox_msg[192] = "";
+
+#define AFR_TRACE_LOG    "/data/arabi_afr_trace.log"
+#define AFR_ATTEMPT_LOCK "/data/arabi_afr_attempt.lock"
+
+static void afr_trace_reset(void) {
+    int fd = open(AFR_TRACE_LOG, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd >= 0) close(fd);
+}
+
+static void afr_trace(const char *fmt, ...) {
+    char buf[256];
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(buf, sizeof(buf) - 2, fmt, ap);
+    va_end(ap);
+    if (n <= 0) return;
+    if ((size_t)n >= sizeof(buf) - 1) n = (int)(sizeof(buf) - 2);
+    buf[n++] = '\n';
+    int fd = open(AFR_TRACE_LOG, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd >= 0) {
+        (void)write(fd, buf, (size_t)n);
+        close(fd);
+    }
+}
+
+static void afr_read_last_trace_line(char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    int fd = open(AFR_TRACE_LOG, O_RDONLY);
+    if (fd < 0) return;
+    char buf[1024];
+    ssize_t rd = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (rd <= 0) return;
+    buf[rd] = '\0';
+    while (rd > 0 && (buf[rd - 1] == '\n' || buf[rd - 1] == '\r')) {
+        buf[--rd] = '\0';
+    }
+    char *last = strrchr(buf, '\n');
+    const char *src = last ? (last + 1) : buf;
+    snprintf(out, out_sz, "%s", src);
+}
 
 typedef struct {
     char orig[256];       /* normalized lowercase relative path */
@@ -645,17 +689,25 @@ static int afr_alloc_wx_pages(
     uint64_t mapbase = 0, first_vaddr = 0;
     int from_file = 0;
     Elf64_Ehdr ehdr;
-    Elf64_Phdr phdrs[64];
+    Elf64_Phdr *phdrs = (Elf64_Phdr *)calloc(64, sizeof(Elf64_Phdr));
+    if (!phdrs) {
+        snprintf(err_out, err_sz, "oom phdrs");
+        return -1;
+    }
     char layout_err[256] = "";
     uint64_t boot_code_va = 0, boot_code_slack = 0, boot_state_va = 0, boot_state_slack = 0;
     int boot_needs_rx = 0;
 
+    afr_trace("wx: find_eboot_layout pid=%d", (int)pid);
     if (synapse_find_eboot_layout(pid, &mapbase, &ehdr, phdrs, &first_vaddr, &from_file, layout_err, sizeof(layout_err)) == 0) {
+        afr_trace("wx: scan_eboot_slacks");
         synapse_scan_eboot_slacks(pid, mapbase, &ehdr, phdrs, first_vaddr, from_file,
                                   &boot_code_va, &boot_needs_rx, &boot_code_slack,
                                   &boot_state_va, &boot_state_slack);
     }
+    free(phdrs);
     if (boot_code_va == 0 || boot_state_va == 0) {
+        afr_trace("wx: scan_elf_slacks_fallback");
         int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
         size_t vmsz = 0;
         if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) == 0 && vmsz > 0) {
@@ -678,6 +730,7 @@ static int afr_alloc_wx_pages(
         }
     }
 
+    afr_trace("wx: dlsym libkernel");
     uint32_t hk = 0;
     const char *lk_cands[3] = {"libkernel.sprx", "libkernel_web.sprx", "libkernel_sys.sprx"};
     for (int li = 0; li < 3; li++) {
@@ -711,15 +764,16 @@ static int afr_alloc_wx_pages(
         return -1;
     }
 
+    afr_trace("wx: scan_vmmap_got");
     int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
     size_t vmsz = 0;
     if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) == 0 && vmsz > 0) {
         void *vmbuf = malloc(vmsz);
         if (vmbuf) {
             if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
-                AfrModRange mods[256];
-                int n_mods = afr_collect_mod_rx_ranges(vmbuf, vmsz, 0, 0, mods, 256);
-                for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz && best_prio > 0;) {
+                AfrModRange *mods = (AfrModRange *)calloc(256, sizeof(AfrModRange));
+                int n_mods = mods ? afr_collect_mod_rx_ranges(vmbuf, vmsz, 0, 0, mods, 256) : 0;
+                for (char *vp = (char *)vmbuf; mods && vp < (char *)vmbuf + vmsz && best_prio > 0;) {
                     struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
                     if (kve->kve_structsize <= 0) break;
                     vp += kve->kve_structsize;
@@ -743,11 +797,16 @@ static int afr_alloc_wx_pages(
                         }
                     }
                 }
+                free(mods);
             }
             free(vmbuf);
         }
     }
     free(io_buf);
+
+    afr_trace("wx: prereq code=0x%llx state=0x%llx got=0x%llx",
+              (unsigned long long)boot_code_va, (unsigned long long)boot_state_va,
+              (unsigned long long)got_slot_va);
 
     if (boot_code_va == 0 || boot_state_va == 0 || got_slot_va == 0) {
         snprintf(err_out, err_sz, "wx arena prereq missing code=0x%llx state=0x%llx got=0x%llx",
@@ -772,6 +831,7 @@ static int afr_alloc_wx_pages(
     uint64_t alloc_code = 0, alloc_data = 0;
     for (int pass = 0; pass < 2; pass++) {
         uint32_t req_sz = (pass == 0) ? (uint32_t)AFR_STUB_CODE_SIZE : (uint32_t)AFR_STUB_DATA_SIZE;
+        afr_trace("wx: pass=%d build_boot req=%u", pass, req_sz);
         AfrBootstrapState st_init;
         memset(&st_init, 0, sizeof(st_init));
         st_init.mmap_addr = mmap_addr;
@@ -789,6 +849,7 @@ static int afr_alloc_wx_pages(
         if (boot_needs_rx && pass > 0) {
             kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ | PROT_EXEC);
         }
+        afr_trace("wx: pass=%d patch_got=0x%llx wr_ok=%d", pass, (unsigned long long)got_slot_va, wr_ok);
         if (!wr_ok || mdbg_copyin(pid, &boot_code_va, (intptr_t)got_slot_va, 8) != 0) {
             if (boot_needs_rx && synapse_is_pid_alive(pid)) {
                 if (kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ) != 0)
@@ -800,12 +861,19 @@ static int afr_alloc_wx_pages(
 
         AfrBootstrapState st_cur;
         memset(&st_cur, 0, sizeof(st_cur));
-        for (int it = 0; it < 1500; it++) {
+        struct timespec t_start, t_now;
+        clock_gettime(CLOCK_MONOTONIC, &t_start);
+        afr_trace("wx: pass=%d wait_loop", pass);
+        for (;;) {
             usleep(2000);
             if (!synapse_is_pid_alive(pid)) break;
             if (mdbg_copyout(pid, (intptr_t)boot_state_va, &st_cur, sizeof(st_cur)) == 0 && st_cur.state == 2) break;
+            clock_gettime(CLOCK_MONOTONIC, &t_now);
+            long elapsed_ms = (t_now.tv_sec - t_start.tv_sec) * 1000L + (t_now.tv_nsec - t_start.tv_nsec) / 1000000L;
+            if (elapsed_ms >= 4000L) break;
         }
         if (synapse_is_pid_alive(pid)) mdbg_copyin(pid, &orig_func_va, (intptr_t)got_slot_va, 8);
+        afr_trace("wx: pass=%d wait_done state=%u arena=0x%llx", pass, st_cur.state, (unsigned long long)st_cur.arena_base);
 
         if (!synapse_is_pid_alive(pid) || st_cur.state != 2 ||
             !synapse_is_arena_in_vmmap(pid, st_cur.arena_base, (uint64_t)req_sz)) {
@@ -864,6 +932,8 @@ static void afr_build_stub_v2(
     const uint64_t orig_funcs[AFR_NUM_FUNCS],
     const AfrPair *pairs, int num_pairs
 ) {
+    if (!code_page || !data_page || !orig_funcs || (!pairs && num_pairs > 0)) return;
+    if (code_size < 0x1000 || data_size < (size_t)AFR_STR_POOL_OFF) return;
     memset(code_page, 0xCC, code_size);
     memset(data_page, 0, data_size);
 
@@ -1202,6 +1272,7 @@ static void afr_build_stub_v2(
 
 static void afr_resolve_orig_funcs(pid_t pid, uint64_t orig_funcs[AFR_NUM_FUNCS], char *err_out, size_t err_sz) {
     memset(orig_funcs, 0, sizeof(uint64_t) * AFR_NUM_FUNCS);
+    afr_trace("wx: dlsym libkernel");
     uint32_t hk = 0;
     const char *lk_cands[3] = {"libkernel.sprx", "libkernel_web.sprx", "libkernel_sys.sprx"};
     for (int li = 0; li < 3; li++) {
@@ -1289,11 +1360,11 @@ static int afr_scan_and_patch_got(
         if (vmbuf) {
             if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
                 /* Pass 1: Collect loaded module RX ranges (eboot.bin, .prx, .sprx) */
-                AfrModRange mods[256];
-                int n_mods = afr_collect_mod_rx_ranges(vmbuf, vmsz, code_base, code_end, mods, 256);
+                AfrModRange *mods = (AfrModRange *)calloc(256, sizeof(AfrModRange));
+                int n_mods = mods ? afr_collect_mod_rx_ranges(vmbuf, vmsz, code_base, code_end, mods, 256) : 0;
 
                 /* Pass 2: Scan ONLY data/RELRO segments belonging to loaded modules */
-                for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz && n_targets < max_new;) {
+                for (char *vp = (char *)vmbuf; mods && vp < (char *)vmbuf + vmsz && n_targets < max_new;) {
                     struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
                     if (kve->kve_structsize <= 0) break;
                     vp += kve->kve_structsize;
@@ -1326,6 +1397,7 @@ static int afr_scan_and_patch_got(
                         }
                     }
                 }
+                free(mods);
             }
             free(vmbuf);
         }
@@ -1362,9 +1434,13 @@ static int afr_install_hooks(
     pid_t pid, const char *tid, int low_addr_only,
     uint64_t orig_funcs_out[AFR_NUM_FUNCS], char *err_out, size_t err_sz
 ) {
+    afr_trace_reset();
+    afr_trace("hook: start tid=%s pid=%d low=%d", tid ? tid : "", (int)pid, low_addr_only);
+
     char wd_diag[256] = "";
     if (afr_wd_is_disabled(tid, wd_diag, sizeof(wd_diag))) {
         snprintf(err_out, err_sz, "AFR quarantined: %s", wd_diag);
+        afr_trace("hook: quarantined %s", wd_diag);
         return -1;
     }
 
@@ -1377,28 +1453,36 @@ static int afr_install_hooks(
     }
     int num_pairs = 0;
     afr_collect_pairs(afr_dir, "", pairs, &num_pairs, AFR_MAX_PAIRS);
+    afr_trace("hook: collected pairs=%d", num_pairs);
     if (num_pairs <= 0) {
         free(pairs);
         snprintf(err_out, err_sz, "no files in %s", afr_dir);
         return -1;
     }
 
+    afr_trace("hook: sandbox_probe");
     afr_run_sandbox_probe(tid);
 
+    afr_trace("hook: resolve_orig_funcs");
     uint64_t orig_funcs[AFR_NUM_FUNCS];
     afr_resolve_orig_funcs(pid, orig_funcs, err_out, err_sz);
     if (!orig_funcs[0] && !orig_funcs[1] && !orig_funcs[2] && !orig_funcs[7]) {
         free(pairs);
         if (!err_out[0]) snprintf(err_out, err_sz, "no target functions resolved");
+        afr_trace("hook: resolve failed");
         return -1;
     }
     if (orig_funcs_out) memcpy(orig_funcs_out, orig_funcs, sizeof(orig_funcs));
 
+    afr_trace("hook: alloc_wx_pages");
     uint64_t stub_code = 0, stub_data = 0;
     if (afr_alloc_wx_pages(pid, &stub_code, &stub_data, err_out, err_sz) != 0) {
+        afr_trace("hook: alloc_wx_pages failed: %s", err_out);
         free(pairs);
         return -1;
     }
+    afr_trace("hook: alloc_wx_pages ok code=0x%llx data=0x%llx",
+              (unsigned long long)stub_code, (unsigned long long)stub_data);
 
     pthread_mutex_lock(&g_afr_lock);
     g_afr_stub_page = stub_code;
@@ -1421,6 +1505,7 @@ static int afr_install_hooks(
         return -1;
     }
 
+    afr_trace("hook: build_stub_v2");
     afr_build_stub_v2(
         local_code, (size_t)AFR_STUB_CODE_SIZE,
         local_data, (size_t)AFR_STUB_DATA_SIZE, stub_data,
@@ -1428,6 +1513,7 @@ static int afr_install_hooks(
     );
     free(pairs);
 
+    afr_trace("hook: copyin stub_data/code");
     int wr_ok = (mdbg_copyin(pid, local_data, (intptr_t)stub_data, (size_t)AFR_STUB_DATA_SIZE) == 0 &&
                  mdbg_copyin(pid, local_code, (intptr_t)stub_code, (size_t)AFR_STUB_CODE_SIZE) == 0);
     free(local_code);
@@ -1439,10 +1525,12 @@ static int afr_install_hooks(
         g_afr_stub_data = 0; g_afr_stub_data_size = 0;
         pthread_mutex_unlock(&g_afr_lock);
         snprintf(err_out, err_sz, "mdbg_copyin stub_code/data failed");
+        afr_trace("hook: copyin failed");
         return -1;
     }
 
     /* Lock stub_code to strict RX (PROT_READ | PROT_EXEC, never RWX) */
+    afr_trace("hook: rx_lock stub_code");
     int cprot = 0;
     if ((kernel_set_vmem_protection(pid, (intptr_t)stub_code, (size_t)AFR_STUB_CODE_SIZE, PROT_READ | PROT_EXEC) != 0 &&
          kernel_mprotect(pid, (intptr_t)stub_code, (size_t)AFR_STUB_CODE_SIZE, PROT_READ | PROT_EXEC) != 0) ||
@@ -1453,14 +1541,17 @@ static int afr_install_hooks(
         g_afr_stub_data = 0; g_afr_stub_data_size = 0;
         pthread_mutex_unlock(&g_afr_lock);
         snprintf(err_out, err_sz, "stub_code W^X RX lock failed (prot=0x%x)", cprot);
+        afr_trace("hook: rx_lock failed prot=0x%x", cprot);
         return -1;
     }
 
+    afr_trace("hook: scan_and_patch_got");
     int patched = afr_scan_and_patch_got(
         pid, stub_code, (size_t)AFR_STUB_CODE_SIZE,
         stub_data, (size_t)AFR_STUB_DATA_SIZE,
         orig_funcs, low_addr_only, 0
     );
+    afr_trace("hook: done patched=%d", patched);
 
     pthread_mutex_lock(&g_afr_lock);
     g_afr_hooked_pid = (patched > 0 || !low_addr_only) ? pid : -1;
@@ -1511,7 +1602,21 @@ static void *afr_watcher_thread(void *arg) {
     struct timespec hook_ts = {0, 0};
     long last_scan_ms = 0;
 
+    if (access(AFR_ATTEMPT_LOCK, F_OK) == 0) {
+        char last_tr[96] = "";
+        afr_read_last_trace_line(last_tr, sizeof(last_tr));
+        g_afr_auto_disabled = 1;
+        pthread_mutex_lock(&g_afr_lock);
+        snprintf(g_afr_last_error, sizeof(g_afr_last_error),
+                 "auto-hook disabled (crash lock); trace=%s", last_tr[0] ? last_tr : "none");
+        pthread_mutex_unlock(&g_afr_lock);
+    }
+
     while (g_afr_running) {
+        if (g_afr_auto_disabled) {
+            usleep(250000);
+            continue;
+        }
         if (last_hooked_pid > 0) {
             if (kill(last_hooked_pid, 0) != 0) {
                 if (last_hooked_tid_local[0] && hook_ts.tv_sec > 0) {
@@ -1632,7 +1737,13 @@ static void *afr_watcher_thread(void *arg) {
                 if (has_files > 0) {
                     if (cached_stub_code == 0) {
                         char err[128] = "";
+                        int lfd = open(AFR_ATTEMPT_LOCK, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                        if (lfd >= 0) {
+                            (void)write(lfd, use_tid, strlen(use_tid));
+                            close(lfd);
+                        }
                         int n = afr_install_hooks(pid, use_tid, 1, cached_orig_funcs, err, sizeof(err));
+                        unlink(AFR_ATTEMPT_LOCK);
                         if (n > 0) {
                             last_hooked_pid = pid;
                             snprintf(last_hooked_tid_local, sizeof(last_hooked_tid_local), "%s", use_tid);
@@ -3415,6 +3526,7 @@ static int synapse_ensure_arenas(
         }
     }
 
+    afr_trace("wx: dlsym libkernel");
     uint32_t hk = 0;
     const char *lk_cands[3] = {"libkernel.sprx", "libkernel_web.sprx", "libkernel_sys.sprx"};
     for (int li = 0; li < 3; li++) {
@@ -4451,6 +4563,8 @@ static void *bridge_thread_fn(void *arg) {
                 char tid[64] = "";
                 json_get_str(line, "title_id", tid, sizeof(tid));
                 afr_wd_clear(tid);
+                unlink(AFR_ATTEMPT_LOCK);
+                g_afr_auto_disabled = 0;
                 const char *ok_resp = "{\"ok\":true}\n";
                 send_all(sock, ok_resp, strlen(ok_resp));
             } else if (strcmp(cmd, "LIST_BACKPORT") == 0) {
@@ -4776,7 +4890,8 @@ static void *bridge_thread_fn(void *arg) {
                     const char *err = "{\"ok\":false,\"error\":\"no running game (PPSA/CUSA) found\"}\n";
                     send_all(sock, err, strlen(err));
                 } else {
-                    uint32_t hk = 0;
+                    afr_trace("wx: dlsym libkernel");
+    uint32_t hk = 0;
                     const char *lk_name = "";
                     const char *lk_cands[3] = {"libkernel.sprx", "libkernel_web.sprx", "libkernel_sys.sprx"};
                     for (int li = 0; li < 3; li++) {
@@ -5860,7 +5975,8 @@ static void *bridge_thread_fn(void *arg) {
                                 }
                             }
 
-                            uint32_t hk = 0;
+                            afr_trace("wx: dlsym libkernel");
+    uint32_t hk = 0;
                             const char *lk_cands[3] = {"libkernel.sprx", "libkernel_web.sprx", "libkernel_sys.sprx"};
                             for (int li = 0; li < 3; li++) {
                                 if (kernel_dynlib_handle(gpid, lk_cands[li], &hk) == 0 && hk != 0) break;
@@ -7286,9 +7402,13 @@ int main(void) {
     synapse_clear_disabled(NULL);
 
     pthread_t ath;
-    if (pthread_create(&ath, NULL, afr_watcher_thread, NULL) == 0) {
+    pthread_attr_t athr_attr;
+    pthread_attr_init(&athr_attr);
+    pthread_attr_setstacksize(&athr_attr, 512 * 1024);
+    if (pthread_create(&ath, &athr_attr, afr_watcher_thread, NULL) == 0) {
         pthread_detach(ath);
     }
+    pthread_attr_destroy(&athr_attr);
 
     if (g_bridge_running) {
         pthread_t th;
