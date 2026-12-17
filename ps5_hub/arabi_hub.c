@@ -1272,7 +1272,6 @@ static void afr_build_stub_v2(
 
 static void afr_resolve_orig_funcs(pid_t pid, uint64_t orig_funcs[AFR_NUM_FUNCS], char *err_out, size_t err_sz) {
     memset(orig_funcs, 0, sizeof(uint64_t) * AFR_NUM_FUNCS);
-    afr_trace("wx: dlsym libkernel");
     uint32_t hk = 0;
     const char *lk_cands[3] = {"libkernel.sprx", "libkernel_web.sprx", "libkernel_sys.sprx"};
     for (int li = 0; li < 3; li++) {
@@ -1966,6 +1965,12 @@ static void sb_append_json_escaped(StrBuf *sb, const char *s) {
         if (*s == '"' || *s == '\\') {
             tmp[0] = '\\'; tmp[1] = *s; tmp[2] = '\0';
             sb_append(sb, tmp);
+        } else if (*s == '\n') {
+            sb_append(sb, "\\n");
+        } else if (*s == '\r') {
+            sb_append(sb, "\\r");
+        } else if (*s == '\t') {
+            sb_append(sb, "\\t");
         } else if ((unsigned char)*s >= 0x20) {
             tmp[0] = *s; tmp[1] = '\0';
             sb_append(sb, tmp);
@@ -3526,7 +3531,6 @@ static int synapse_ensure_arenas(
         }
     }
 
-    afr_trace("wx: dlsym libkernel");
     uint32_t hk = 0;
     const char *lk_cands[3] = {"libkernel.sprx", "libkernel_web.sprx", "libkernel_sys.sprx"};
     for (int li = 0; li < 3; li++) {
@@ -3898,12 +3902,25 @@ static const char *autohook_state_name(int st) {
 static int autohook_next_cmd(char *out, size_t out_sz) {
     uint64_t now = arabi_mono_ms();
     if (now < g_ah_next_ms) return 0;
-    g_ah_next_ms = now + 5;
+    g_ah_next_ms = now + 1000;
     char found_tid[16] = "";
     pid_t pid = afr_find_game_pid("", found_tid, sizeof(found_tid));
     if (pid <= 0) { g_ah_pid = -1; g_ah_tries = 0; g_ah_hook_pending = 0; g_ah_state = 0; if (g_ah_done_pid > 0) g_ah_done_pid = -1; return 0; }
     if (pid == g_ah_done_pid) return 0;
     if (pid != g_ah_pid) { g_ah_pid = pid; g_ah_tries = 0; g_ah_hook_pending = 0; }
+    if (found_tid[0]) {
+        char afr_dir[MAX_PATH_LEN];
+        snprintf(afr_dir, sizeof(afr_dir), "/data/arabi_afr/%s", found_tid);
+        AfrPair tmp_pairs[1];
+        int has_afr = 0;
+        afr_collect_pairs(afr_dir, "", tmp_pairs, &has_afr, 1);
+        if (has_afr > 0) {
+            /* Arabi AFR v2 manages this title; skip legacy SYNAPSE_RDR2_HOOK to avoid slack/GOT conflict & bridge stall */
+            g_ah_done_pid = pid;
+            g_ah_state = 6;
+            return 0;
+        }
+    }
     if (g_rdr2_hook.active && g_rdr2_hook.pid == pid) {
         g_ah_done_pid = pid;
         g_ah_state = 6;
@@ -4236,11 +4253,6 @@ static void *bridge_thread_fn(void *arg) {
         if (socketpair(AF_UNIX, SOCK_STREAM, 0, sink) != 0) { sink[0] = sink[1] = -1; }
         while (g_bridge_running) {
             if (synth) { sock = real_sock; synth = 0; autohook_consume(sink[1]); }
-            if (sink[0] >= 0 && autohook_next_cmd(line, sizeof(line))) {
-                synth = 1;
-                sock = sink[0];
-                goto dispatch_cmd;
-            }
             struct pollfd pfd;
             pfd.fd = sock;
             pfd.events = POLLIN;
@@ -4252,6 +4264,11 @@ static void *bridge_thread_fn(void *arg) {
                 break;
             }
             if (prc == 0) {
+                if (sink[0] >= 0 && autohook_next_cmd(line, sizeof(line))) {
+                    synth = 1;
+                    sock = sink[0];
+                    goto dispatch_cmd;
+                }
                 uint64_t idle_int_ms = (strcmp(g_active_title, "IDLE") == 0) ? 50ULL : 2000ULL;
                 if (arabi_mono_ms() - last_idle_ms < idle_int_ms) continue;
                 last_idle_ms = arabi_mono_ms();
@@ -4890,8 +4907,7 @@ static void *bridge_thread_fn(void *arg) {
                     const char *err = "{\"ok\":false,\"error\":\"no running game (PPSA/CUSA) found\"}\n";
                     send_all(sock, err, strlen(err));
                 } else {
-                    afr_trace("wx: dlsym libkernel");
-    uint32_t hk = 0;
+                    uint32_t hk = 0;
                     const char *lk_name = "";
                     const char *lk_cands[3] = {"libkernel.sprx", "libkernel_web.sprx", "libkernel_sys.sprx"};
                     for (int li = 0; li < 3; li++) {
@@ -5990,8 +6006,7 @@ static void *bridge_thread_fn(void *arg) {
                                 }
                             }
 
-                            afr_trace("wx: dlsym libkernel");
-    uint32_t hk = 0;
+                            uint32_t hk = 0;
                             const char *lk_cands[3] = {"libkernel.sprx", "libkernel_web.sprx", "libkernel_sys.sprx"};
                             for (int li = 0; li < 3; li++) {
                                 if (kernel_dynlib_handle(gpid, lk_cands[li], &hk) == 0 && hk != 0) break;
