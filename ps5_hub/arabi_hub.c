@@ -556,6 +556,82 @@ typedef struct __attribute__((packed)) {
     uint64_t reserved[2];
 } AfrBootstrapState;
 
+/* ---- Shared Module-Only VMA Filter (excludes Stack, distant Heap, stub_code, stub_data) ---- */
+typedef struct {
+    uint64_t rx_start;
+    uint64_t rx_end;
+} AfrModRange;
+
+static int afr_collect_mod_rx_ranges(
+    const void *vmbuf,
+    size_t vmsz,
+    uint64_t code_base,
+    uint64_t code_end,
+    AfrModRange *mods,
+    int max_mods
+) {
+    int n_mods = 0;
+    for (const char *vp = (const char *)vmbuf; vp < (const char *)vmbuf + vmsz && n_mods < max_mods;) {
+        const struct kinfo_vmentry *kve = (const struct kinfo_vmentry *)vp;
+        if (kve->kve_structsize <= 0) break;
+        vp += kve->kve_structsize;
+        if (!(kve->kve_protection & KVME_PROT_EXEC)) continue;
+        if (kve->kve_start >= 0x700000000000ULL) continue;
+        if (code_end > code_base && kve->kve_start < code_end && kve->kve_end > code_base) continue;
+        int is_mod = (strstr(kve->kve_path, "eboot.bin") != NULL ||
+                      strstr(kve->kve_path, ".sprx") != NULL ||
+                      strstr(kve->kve_path, ".prx") != NULL ||
+                      kve->kve_start < 0x100000000ULL);
+        if (is_mod) {
+            mods[n_mods].rx_start = kve->kve_start;
+            mods[n_mods].rx_end = kve->kve_end;
+            n_mods++;
+        }
+    }
+    return n_mods;
+}
+
+static int afr_is_module_data_vma(
+    const struct kinfo_vmentry *kve,
+    const AfrModRange *mods,
+    int n_mods,
+    uint64_t code_base,
+    uint64_t code_end,
+    uint64_t data_base,
+    uint64_t data_end,
+    int low_addr_only,
+    uint64_t *seg_sz_out
+) {
+    int prot = kve->kve_protection;
+    if (!((prot & KVME_PROT_READ) && !(prot & KVME_PROT_EXEC))) return 0;
+    if (kve->kve_start >= 0x700000000000ULL) return 0; /* Exclude Stack */
+    if (low_addr_only && kve->kve_start >= 0x100000000ULL) return 0;
+
+    uint64_t seg_sz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
+    if (seg_sz == 0 || seg_sz > 16ULL * 1024 * 1024) return 0;
+
+    /* Explicit exclusion: never scan stub_code or stub_data */
+    if (code_end > code_base && kve->kve_start < code_end && kve->kve_end > code_base) return 0;
+    if (data_end > data_base && kve->kve_start < data_end && kve->kve_end > data_base) return 0;
+
+    int is_mod_seg = (strstr(kve->kve_path, "eboot.bin") != NULL ||
+                      strstr(kve->kve_path, ".sprx") != NULL ||
+                      strstr(kve->kve_path, ".prx") != NULL);
+    if (!is_mod_seg && kve->kve_path[0] == '\0') {
+        /* Allow COW/anonymous data/RELRO segment within 64 MB after a loaded module RX end */
+        for (int mi = 0; mi < n_mods; mi++) {
+            if (kve->kve_start >= mods[mi].rx_end &&
+                kve->kve_start <= mods[mi].rx_end + (64ULL * 1024ULL * 1024ULL)) {
+                is_mod_seg = 1;
+                break;
+            }
+        }
+    }
+    if (!is_mod_seg) return 0; /* Reject Heap and unknown regions */
+    if (seg_sz_out) *seg_sz_out = seg_sz;
+    return 1;
+}
+
 static int afr_alloc_wx_pages(
     pid_t pid,
     uint64_t *code_va_out,
@@ -641,18 +717,14 @@ static int afr_alloc_wx_pages(
         void *vmbuf = malloc(vmsz);
         if (vmbuf) {
             if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
+                AfrModRange mods[256];
+                int n_mods = afr_collect_mod_rx_ranges(vmbuf, vmsz, 0, 0, mods, 256);
                 for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz && best_prio > 0;) {
                     struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
                     if (kve->kve_structsize <= 0) break;
                     vp += kve->kve_structsize;
-                    int prot = kve->kve_protection;
-                    if (!((prot & KVME_PROT_READ) && !(prot & KVME_PROT_EXEC))) continue;
-                    if (kve->kve_start >= 0x700000000000ULL) continue;
-                    if (strstr(kve->kve_path, "eboot.bin") == NULL &&
-                        strstr(kve->kve_path, ".sprx") == NULL &&
-                        strstr(kve->kve_path, ".prx") == NULL) continue;
-                    uint64_t seg_sz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
-                    if (seg_sz == 0 || seg_sz > 16ULL * 1024 * 1024) continue;
+                    uint64_t seg_sz = 0;
+                    if (!afr_is_module_data_vma(kve, mods, n_mods, 0, 0, 0, 0, 0, &seg_sz)) continue;
                     for (uint64_t off = 0; off < seg_sz && best_prio > 0; off += CHUNK_BUF_SIZE) {
                         size_t to_rd = CHUNK_BUF_SIZE;
                         if (off + to_rd > seg_sz) to_rd = (size_t)(seg_sz - off);
@@ -1179,12 +1251,7 @@ static void afr_resolve_orig_funcs(pid_t pid, uint64_t orig_funcs[AFR_NUM_FUNCS]
     }
 }
 
-/* ---- Module-Only GOT/RELRO Scanner (excludes Heap, Stack, anonymous, stub_code, stub_data) ---- */
-typedef struct {
-    uint64_t rx_start;
-    uint64_t rx_end;
-} AfrModRange;
-
+/* ---- Module-Only GOT/RELRO Scanner (uses shared afr_is_module_data_vma) ---- */
 static int afr_scan_and_patch_got(
     pid_t pid,
     uint64_t stub_code, size_t stub_code_sz,
@@ -1223,23 +1290,7 @@ static int afr_scan_and_patch_got(
             if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
                 /* Pass 1: Collect loaded module RX ranges (eboot.bin, .prx, .sprx) */
                 AfrModRange mods[256];
-                int n_mods = 0;
-                for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz && n_mods < 256;) {
-                    struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
-                    if (kve->kve_structsize <= 0) break;
-                    vp += kve->kve_structsize;
-                    if (!(kve->kve_protection & KVME_PROT_EXEC)) continue;
-                    if (kve->kve_start < code_end && kve->kve_end > code_base) continue;
-                    int is_mod = (strstr(kve->kve_path, "eboot.bin") != NULL ||
-                                  strstr(kve->kve_path, ".sprx") != NULL ||
-                                  strstr(kve->kve_path, ".prx") != NULL ||
-                                  kve->kve_start < 0x100000000ULL);
-                    if (is_mod) {
-                        mods[n_mods].rx_start = kve->kve_start;
-                        mods[n_mods].rx_end = kve->kve_end;
-                        n_mods++;
-                    }
-                }
+                int n_mods = afr_collect_mod_rx_ranges(vmbuf, vmsz, code_base, code_end, mods, 256);
 
                 /* Pass 2: Scan ONLY data/RELRO segments belonging to loaded modules */
                 for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz && n_targets < max_new;) {
@@ -1247,30 +1298,8 @@ static int afr_scan_and_patch_got(
                     if (kve->kve_structsize <= 0) break;
                     vp += kve->kve_structsize;
                     int prot = kve->kve_protection;
-                    if (!((prot & KVME_PROT_READ) && !(prot & KVME_PROT_EXEC))) continue;
-                    if (kve->kve_start >= 0x700000000000ULL) continue; /* Exclude Stack */
-                    if (low_addr_only && kve->kve_start >= 0x100000000ULL) continue;
-                    uint64_t seg_sz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
-                    if (seg_sz == 0 || seg_sz > 16ULL * 1024 * 1024) continue;
-
-                    /* Explicit exclusion: never scan stub_code or stub_data */
-                    if (kve->kve_start < code_end && kve->kve_end > code_base) continue;
-                    if (data_end > data_base && kve->kve_start < data_end && kve->kve_end > data_base) continue;
-
-                    int is_mod_seg = (strstr(kve->kve_path, "eboot.bin") != NULL ||
-                                      strstr(kve->kve_path, ".sprx") != NULL ||
-                                      strstr(kve->kve_path, ".prx") != NULL);
-                    if (!is_mod_seg && kve->kve_path[0] == '\0') {
-                        /* Allow COW/anonymous data/RELRO segment immediately following a module RX segment */
-                        for (int mi = 0; mi < n_mods; mi++) {
-                            if (kve->kve_start >= mods[mi].rx_end &&
-                                kve->kve_start <= mods[mi].rx_end + (4ULL * 1024ULL * 1024ULL)) {
-                                is_mod_seg = 1;
-                                break;
-                            }
-                        }
-                    }
-                    if (!is_mod_seg) continue; /* Reject Heap and unknown regions */
+                    uint64_t seg_sz = 0;
+                    if (!afr_is_module_data_vma(kve, mods, n_mods, code_base, code_end, data_base, data_end, low_addr_only, &seg_sz)) continue;
 
                     for (uint64_t off = 0; off < seg_sz && n_targets < max_new; off += CHUNK_BUF_SIZE) {
                         size_t to_rd = CHUNK_BUF_SIZE;
