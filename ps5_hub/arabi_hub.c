@@ -179,6 +179,21 @@ static void afr_trace(const char *fmt, ...) {
     }
 }
 
+static void afr_read_trace_tail(char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return;
+    out[0] = '\0';
+    int tfd = open(AFR_TRACE_LOG, O_RDONLY);
+    if (tfd < 0) return;
+    struct stat tst;
+    off_t max_rd = (off_t)(out_sz - 1);
+    if (fstat(tfd, &tst) == 0 && tst.st_size > max_rd) {
+        lseek(tfd, tst.st_size - max_rd, SEEK_SET);
+    }
+    ssize_t trd = read(tfd, out, (size_t)max_rd);
+    if (trd > 0) out[trd] = '\0';
+    close(tfd);
+}
+
 static void afr_read_last_trace_line(char *out, size_t out_sz) {
     if (!out || out_sz == 0) return;
     out[0] = '\0';
@@ -420,13 +435,8 @@ static int afr_collect_pairs(const char *base_dir, const char *rel_prefix, AfrPa
     if (!d) return *count;
     struct dirent *ent;
     while ((ent = readdir(d)) != NULL && *count < max_pairs) {
-        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
-        /* Skip internal staging/backup/probe hidden entries */
-        if (strncmp(ent->d_name, ".staging_", 9) == 0 ||
-            strncmp(ent->d_name, ".prev_", 6) == 0 ||
-            strcmp(ent->d_name, ".probe") == 0) {
-            continue;
-        }
+        /* Skip ., .., and all hidden files/dirs (e.g. .probe, .staging_*, .prev_*) */
+        if (ent->d_name[0] == '.') continue;
         char full[MAX_PATH_LEN];
         snprintf(full, sizeof(full), "%s/%s", base_dir, ent->d_name);
         char rel[MAX_PATH_LEN];
@@ -1719,11 +1729,16 @@ static void *afr_watcher_thread(void *arg) {
                 struct timespec now;
                 clock_gettime(CLOCK_MONOTONIC, &now);
                 long retry_ms = (now.tv_sec - retry_start_ts.tv_sec) * 1000L + (now.tv_nsec - retry_start_ts.tv_nsec) / 1000000L;
-                if (retry_ms >= 5000L) {
+                if (retry_ms >= 11000L) {
                     retry_exhausted = 1;
                     last_hooked_pid = pid;
                     snprintf(last_hooked_tid_local, sizeof(last_hooked_tid_local), "%s", use_tid);
                     stage = 3;
+                    usleep(100000);
+                    continue;
+                }
+                char ready_err[192] = "";
+                if (retry_ms < 6000L || !synapse_is_proc_eboot_ready(pid, ready_err, sizeof(ready_err))) {
                     usleep(100000);
                     continue;
                 }
@@ -3908,6 +3923,15 @@ static int autohook_next_cmd(char *out, size_t out_sz) {
     if (pid <= 0) { g_ah_pid = -1; g_ah_tries = 0; g_ah_hook_pending = 0; g_ah_state = 0; if (g_ah_done_pid > 0) g_ah_done_pid = -1; return 0; }
     if (pid == g_ah_done_pid) return 0;
     if (pid != g_ah_pid) { g_ah_pid = pid; g_ah_tries = 0; g_ah_hook_pending = 0; }
+    int is_rdr2 = (strcmp(found_tid, "CUSA03041") == 0 ||
+                   strcmp(found_tid, "CUSA08519") == 0 ||
+                   strcmp(found_tid, "CUSA08568") == 0 ||
+                   strcmp(found_tid, "CUSA08511") == 0);
+    if (!is_rdr2) {
+        g_ah_done_pid = pid;
+        g_ah_state = 6;
+        return 0;
+    }
     if (found_tid[0]) {
         char afr_dir[MAX_PATH_LEN];
         snprintf(afr_dir, sizeof(afr_dir), "/data/arabi_afr/%s", found_tid);
@@ -4904,8 +4928,36 @@ static void *bridge_thread_fn(void *arg) {
                 pid_t game_pid = afr_find_game_pid(req_tid, game_tid, sizeof(game_tid));
 
                 if (game_pid <= 0) {
-                    const char *err = "{\"ok\":false,\"error\":\"no running game (PPSA/CUSA) found\"}\n";
-                    send_all(sock, err, strlen(err));
+                    StrBuf sb = {0};
+                    char tmp[1024];
+                    char wd_diag[256] = "";
+                    const char *wd_tid = req_tid[0] ? req_tid : g_active_title;
+                    int wd_quarantined = (wd_tid && wd_tid[0] && strcmp(wd_tid, "IDLE") != 0)
+                                         ? afr_wd_is_disabled(wd_tid, wd_diag, sizeof(wd_diag))
+                                         : 0;
+                    pthread_mutex_lock(&g_afr_lock);
+                    snprintf(tmp, sizeof(tmp),
+                             "{\"ok\":true,\"pid\":0,\"title_id\":\"IDLE\",\"total_matches\":0,\"matches\":[],"
+                             "\"afr_status\":{\"hooked_pid\":%d,\"hooked_tid\":\"%s\","
+                             "\"hooks_installed\":%d,\"stub_page\":\"0x%llx\",\"stub_data\":\"0x%llx\","
+                             "\"sandbox_status\":\"%s\",\"sandbox_msg\":\"%s\","
+                             "\"quarantined\":%s,\"wd_diag\":\"%s\",\"last_error\":\"%s\",\"files\":[],\"trace_tail\":",
+                             (int)g_afr_hooked_pid, g_afr_hooked_tid,
+                             g_afr_hooks_installed, (unsigned long long)g_afr_stub_page,
+                             (unsigned long long)g_afr_stub_data,
+                             g_afr_sandbox_status, g_afr_sandbox_msg,
+                             wd_quarantined ? "true" : "false", wd_diag, g_afr_last_error);
+                    pthread_mutex_unlock(&g_afr_lock);
+                    sb_append(&sb, tmp);
+                    char trace_tail[1025];
+                    afr_read_trace_tail(trace_tail, sizeof(trace_tail));
+                    sb_append_json_escaped(&sb, trace_tail);
+                    sb_append(&sb, "}}");
+                    char hdr[128];
+                    snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"bin_len\":%zu}\n", sb.len);
+                    send_all(sock, hdr, strlen(hdr));
+                    if (sb.len > 0) send_all(sock, sb.data, sb.len);
+                    free(sb.data);
                 } else {
                     uint32_t hk = 0;
                     const char *lk_name = "";
@@ -5081,17 +5133,7 @@ static void *bridge_thread_fn(void *arg) {
                     }
                     sb_append(&sb, "]");
                     char trace_tail[1025];
-                    trace_tail[0] = '\0';
-                    int tfd = open(AFR_TRACE_LOG, O_RDONLY);
-                    if (tfd >= 0) {
-                        struct stat tst;
-                        if (fstat(tfd, &tst) == 0 && tst.st_size > 1024) {
-                            lseek(tfd, tst.st_size - 1024, SEEK_SET);
-                        }
-                        ssize_t trd = read(tfd, trace_tail, 1024);
-                        if (trd > 0) trace_tail[trd] = '\0';
-                        close(tfd);
-                    }
+                    afr_read_trace_tail(trace_tail, sizeof(trace_tail));
                     sb_append(&sb, ",\"trace_tail\":");
                     sb_append_json_escaped(&sb, trace_tail);
                     sb_append(&sb, "}}");
@@ -5107,8 +5149,36 @@ static void *bridge_thread_fn(void *arg) {
                 char game_tid[16] = "";
                 pid_t game_pid = afr_find_game_pid(req_tid, game_tid, sizeof(game_tid));
                 if (game_pid <= 0) {
-                    const char *err = "{\"ok\":false,\"error\":\"no running game (PPSA/CUSA) found\"}\n";
-                    send_all(sock, err, strlen(err));
+                    StrBuf sb = {0};
+                    char tmp[1024];
+                    char wd_diag[256] = "";
+                    const char *wd_tid = req_tid[0] ? req_tid : g_active_title;
+                    int wd_quarantined = (wd_tid && wd_tid[0] && strcmp(wd_tid, "IDLE") != 0)
+                                         ? afr_wd_is_disabled(wd_tid, wd_diag, sizeof(wd_diag))
+                                         : 0;
+                    pthread_mutex_lock(&g_afr_lock);
+                    snprintf(tmp, sizeof(tmp),
+                             "{\"ok\":true,\"pid\":0,\"title_id\":\"IDLE\",\"total_matches\":0,\"matches\":[],"
+                             "\"afr_status\":{\"hooked_pid\":%d,\"hooked_tid\":\"%s\","
+                             "\"hooks_installed\":%d,\"stub_page\":\"0x%llx\",\"stub_data\":\"0x%llx\","
+                             "\"sandbox_status\":\"%s\",\"sandbox_msg\":\"%s\","
+                             "\"quarantined\":%s,\"wd_diag\":\"%s\",\"last_error\":\"%s\",\"files\":[],\"trace_tail\":",
+                             (int)g_afr_hooked_pid, g_afr_hooked_tid,
+                             g_afr_hooks_installed, (unsigned long long)g_afr_stub_page,
+                             (unsigned long long)g_afr_stub_data,
+                             g_afr_sandbox_status, g_afr_sandbox_msg,
+                             wd_quarantined ? "true" : "false", wd_diag, g_afr_last_error);
+                    pthread_mutex_unlock(&g_afr_lock);
+                    sb_append(&sb, tmp);
+                    char trace_tail[1025];
+                    afr_read_trace_tail(trace_tail, sizeof(trace_tail));
+                    sb_append_json_escaped(&sb, trace_tail);
+                    sb_append(&sb, "}}");
+                    char hdr[128];
+                    snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"bin_len\":%zu}\n", sb.len);
+                    send_all(sock, hdr, strlen(hdr));
+                    if (sb.len > 0) send_all(sock, sb.data, sb.len);
+                    free(sb.data);
                 } else {
                     typedef struct {
                         uint64_t addr;
