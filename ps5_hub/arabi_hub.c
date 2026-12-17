@@ -5063,7 +5063,22 @@ static void *bridge_thread_fn(void *arg) {
                             free(tbl);
                         }
                     }
-                    sb_append(&sb, "]}}");
+                    sb_append(&sb, "]");
+                    char trace_tail[1025];
+                    trace_tail[0] = '\0';
+                    int tfd = open(AFR_TRACE_LOG, O_RDONLY);
+                    if (tfd >= 0) {
+                        struct stat tst;
+                        if (fstat(tfd, &tst) == 0 && tst.st_size > 1024) {
+                            lseek(tfd, tst.st_size - 1024, SEEK_SET);
+                        }
+                        ssize_t trd = read(tfd, trace_tail, 1024);
+                        if (trd > 0) trace_tail[trd] = '\0';
+                        close(tfd);
+                    }
+                    sb_append(&sb, ",\"trace_tail\":");
+                    sb_append_json_escaped(&sb, trace_tail);
+                    sb_append(&sb, "}}");
                     char hdr[128];
                     snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"bin_len\":%zu}\n", sb.len);
                     send_all(sock, hdr, strlen(hdr));
@@ -7418,27 +7433,39 @@ int main(void) {
     }
 
     int srv = socket(AF_INET, SOCK_STREAM, 0);
-    int opt = 1;
-    setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    if (srv >= 0) {
+        int opt = 1;
+        setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
-    struct sockaddr_in sa;
-    memset(&sa, 0, sizeof(sa));
-    sa.sin_family = AF_INET;
-    sa.sin_addr.s_addr = INADDR_ANY;
-    sa.sin_port = htons(HTTP_PORT);
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_addr.s_addr = INADDR_ANY;
+        sa.sin_port = htons(HTTP_PORT);
 
-    if (bind(srv, (struct sockaddr *)&sa, sizeof(sa)) != 0) return 1;
-    if (listen(srv, 16) != 0) return 1;
+        if (bind(srv, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(srv, 16) != 0) {
+            fprintf(stderr, "[arabi_hub] warn: HTTP port %d bind/listen failed (%s), continuing bridge-only\n",
+                    HTTP_PORT, strerror(errno));
+            close(srv);
+            srv = -1;
+        }
+    }
 
-    while (1) {
-        int cfd = accept(srv, NULL, NULL);
-        if (cfd >= 0) {
-            pthread_t hth;
-            if (pthread_create(&hth, NULL, http_client_thread, (void *)(intptr_t)cfd) == 0) {
-                pthread_detach(hth);
-            } else {
-                handle_http_client(cfd);
+    if (srv >= 0) {
+        while (g_bridge_running) {
+            int cfd = accept(srv, NULL, NULL);
+            if (cfd >= 0) {
+                pthread_t hth;
+                if (pthread_create(&hth, NULL, http_client_thread, (void *)(intptr_t)cfd) == 0) {
+                    pthread_detach(hth);
+                } else {
+                    handle_http_client(cfd);
+                }
             }
+        }
+    } else {
+        while (g_bridge_running) {
+            sleep(1);
         }
     }
     return 0;
