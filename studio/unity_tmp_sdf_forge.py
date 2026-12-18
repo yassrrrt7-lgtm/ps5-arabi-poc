@@ -1,0 +1,701 @@
+#!/usr/bin/env python3
+"""
+PS5 Arabi Studio — Universal Unity TextMeshPro SDF Font Forge (`studio/unity_tmp_sdf_forge.py`)
+
+100% generic across all Unity games (Addressables .bundle, .assets, .sharedAssets):
+  1. Invokes `/usr/local/bin/msdf-atlas-gen` (`-type sdf`) with `Tajawal-Bold.ttf` (or any
+     specified TTF) to bake a single-channel SDF atlas (`PNG` + `JSON` glyph metrics)
+     covering:
+       - ASCII (0x20-0x7E)
+       - Arabic Core (0x0600-0x06FF)
+       - Arabic Presentation Forms-A (0xFB50-0xFDFF) & Forms-B (0xFE70-0xFEFC)
+     If the source TrueType font lacks any Presentation Forms-B codepoints (such as the
+     36 isolated forms in stock Tajawal), automatically completes them via
+     `arabi_font_factory.build_master_font` into a temporary TTF before baking.
+  2. Scans any `.bundle` or `.assets` via `UnityPy` to locate `TMP_FontAsset` MonoBehaviours
+     (`m_GlyphTable` / `m_CharacterTable` / `m_AtlasTextures` or `m_fontInfo`) and their
+     linked `Texture2D` atlas textures.
+  3. Protects against `Stripped TypeTree`: if a `MonoBehaviour` has no TypeTree, refuses
+     to write corrupt raw bytes and reports clearly what TypeTree data is needed.
+  4. Embeds the baked SDF atlas into the linked `Texture2D` in a compatible format
+     (`Alpha8` or `RGBA32`), sets `m_MipCount = 1`, clears `m_StreamData`
+     (`offset=0, size=0, path=""`) so the texture is self-contained inline, updates
+     `TMP_FontAsset` tables (`m_GlyphTable`, `m_CharacterTable`, `m_FaceInfo`,
+     `m_AtlasWidth`, `m_AtlasHeight`, `m_AtlasPadding`), and syncs `_TextureWidth`,
+     `_TextureHeight`, `_GradientScale` on any `Material` in the bundle referencing that
+     `Texture2D`.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+
+ROOT = Path(__file__).resolve().parents[1]
+DEFAULT_FONT = ROOT / "assets" / "fonts" / "Tajawal-Bold.ttf"
+MSDF_ATLAS_GEN_BIN = "/usr/local/bin/msdf-atlas-gen"
+
+CHARSET_SPEC = (
+    "[0x0020, 0x007E]\n"
+    "[0x0600, 0x06FF]\n"
+    "[0xFB50, 0xFDFF]\n"
+    "[0xFE70, 0xFEFC]\n"
+)
+
+
+def _prepare_complete_ttf(src_font: Path, work_dir: Path) -> Tuple[Path, bool]:
+    """
+    If `src_font` is a TrueType (glyf) font missing Presentation Forms-B codepoints,
+    synthesize a complete temporary TTF via `arabi_font_factory.build_master_font`.
+    """
+    try:
+        from fontTools.ttLib import TTFont
+
+        tt = TTFont(str(src_font))
+        cmap = tt.getBestCmap() or {}
+        missing_pfb = [cp for cp in range(0xFE80, 0xFEFD) if cp not in cmap]
+        if missing_pfb and "glyf" in tt:
+            sys.path.insert(0, str(ROOT / "studio"))
+            import arabi_font_factory as aff
+
+            fixed_path = work_dir / f"{src_font.stem}_complete.ttf"
+            aff.build_master_font(src_font, fixed_path)
+            return fixed_path, True
+    except Exception:
+        pass
+    return src_font, False
+
+
+def generate_sdf_atlas(
+    font_path: Path,
+    out_dir: Path,
+    em_size: int = 42,
+    padding: int = 5,
+    msdf_bin: str = MSDF_ATLAS_GEN_BIN,
+) -> Dict[str, Any]:
+    """Run `msdf-atlas-gen -type sdf` and return atlas metadata + PNG/JSON paths."""
+    if not shutil.which(msdf_bin) and not os.path.isfile(msdf_bin):
+        raise FileNotFoundError(f"msdf-atlas-gen binary not found at {msdf_bin}")
+    if not font_path.is_file():
+        raise FileNotFoundError(f"Source TTF font not found: {font_path}")
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    effective_font, synthesized = _prepare_complete_ttf(font_path, out_dir)
+
+    charset_file = out_dir / "charset.txt"
+    charset_file.write_text(CHARSET_SPEC, encoding="utf-8")
+
+    tag = f"s{em_size}_p{padding}"
+    png_path = out_dir / f"sdf_atlas_{tag}.png"
+    json_path = out_dir / f"sdf_atlas_{tag}.json"
+    pxrange = max(2, int(padding) * 2)
+
+    cmd = [
+        msdf_bin,
+        "-font", str(effective_font),
+        "-charset", str(charset_file),
+        "-type", "sdf",
+        "-format", "png",
+        "-pots",
+        "-size", str(em_size),
+        "-pxrange", str(pxrange),
+        "-yorigin", "bottom",
+        "-imageout", str(png_path),
+        "-json", str(json_path),
+    ]
+    proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"msdf-atlas-gen failed (exit {proc.returncode}): {proc.stderr or proc.stdout}"
+        )
+
+    atlas_meta = json.loads(json_path.read_text(encoding="utf-8"))
+    return {
+        "png_path": png_path,
+        "json_path": json_path,
+        "effective_font": str(effective_font),
+        "pfb_completed": synthesized,
+        "em_size": em_size,
+        "padding": padding,
+        "pxrange": pxrange,
+        "atlas": atlas_meta,
+    }
+
+
+def _check_monobehaviour_typetree(obj: Any) -> Tuple[bool, Optional[Dict[str, Any]], Optional[str]]:
+    """
+    Safely detect whether a MonoBehaviour has a valid TypeTree vs Stripped TypeTree.
+    Returns (has_typetree, tree_dict_or_None, error_reason_or_None).
+    """
+    st = getattr(obj, "serialized_type", None)
+    nodes = getattr(st, "nodes", None) if st is not None else None
+    if not nodes:
+        return False, None, "Stripped TypeTree (serialized_type.nodes is empty)"
+    try:
+        tree = obj.read_typetree()
+        if not isinstance(tree, dict):
+            return False, None, "TypeTree read returned non-dict object"
+        return True, tree, None
+    except Exception as exc:
+        return False, None, f"Failed to read TypeTree ({type(exc).__name__}: {exc})"
+
+
+def _is_tmp_font_asset(tree: Dict[str, Any]) -> bool:
+    if not isinstance(tree, dict):
+        return False
+    has_modern = "m_GlyphTable" in tree and "m_CharacterTable" in tree
+    has_legacy = "m_fontInfo" in tree and "m_glyphInfoList" in tree
+    has_tex_ref = "m_AtlasTextures" in tree or "atlas" in tree
+    return bool((has_modern or has_legacy) and has_tex_ref)
+
+
+def _get_linked_texture_path_ids(tree: Dict[str, Any]) -> List[Tuple[int, int]]:
+    """Return list of (m_FileID, m_PathID) pairs referenced by TMP_FontAsset."""
+    refs: List[Tuple[int, int]] = []
+    for p in tree.get("m_AtlasTextures") or []:
+        if isinstance(p, dict) and p.get("m_PathID", 0) != 0:
+            refs.append((int(p.get("m_FileID", 0)), int(p.get("m_PathID", 0))))
+    atlas_p = tree.get("atlas")
+    if isinstance(atlas_p, dict) and atlas_p.get("m_PathID", 0) != 0:
+        pair = (int(atlas_p.get("m_FileID", 0)), int(atlas_p.get("m_PathID", 0)))
+        if pair not in refs:
+            refs.append(pair)
+    return refs
+
+
+def inspect_unity_fonts(asset_path: str) -> Dict[str, Any]:
+    """Inspect all TMP_FontAsset candidates and Texture2Ds in a Unity .bundle / .assets."""
+    import UnityPy
+
+    env = UnityPy.load(asset_path)
+    tex_by_pid: Dict[int, Dict[str, Any]] = {}
+    for obj in env.objects:
+        if obj.type.name == "Texture2D":
+            tex = obj.read()
+            fmt_obj = getattr(tex, "m_TextureFormat", None)
+            try:
+                from UnityPy.enums import TextureFormat
+                fmt_name = TextureFormat(int(fmt_obj)).name
+            except Exception:
+                fmt_name = getattr(fmt_obj, "name", str(fmt_obj))
+            stream = getattr(tex, "m_StreamData", None)
+            tex_by_pid[int(obj.path_id)] = {
+                "path_id": int(obj.path_id),
+                "name": getattr(tex, "m_Name", ""),
+                "width": int(getattr(tex, "m_Width", 0)),
+                "height": int(getattr(tex, "m_Height", 0)),
+                "format": fmt_name,
+                "format_id": int(fmt_obj) if fmt_obj is not None else -1,
+                "mip_count": int(getattr(tex, "m_MipCount", 0)),
+                "stream_size": int(getattr(stream, "size", 0)) if stream is not None else 0,
+            }
+
+    tmp_assets: List[Dict[str, Any]] = []
+    stripped_monobehaviours = 0
+    for obj in env.objects:
+        if obj.type.name != "MonoBehaviour":
+            continue
+        has_tt, tree, err = _check_monobehaviour_typetree(obj)
+        if not has_tt:
+            stripped_monobehaviours += 1
+            continue
+        if not _is_tmp_font_asset(tree):
+            continue
+
+        refs = _get_linked_texture_path_ids(tree)
+        linked_textures = []
+        for file_id, pid in refs:
+            if file_id == 0 and pid in tex_by_pid:
+                linked_textures.append(tex_by_pid[pid])
+            else:
+                linked_textures.append({"file_id": file_id, "path_id": pid, "external": True})
+
+        face_info = tree.get("m_FaceInfo") or {}
+        legacy_info = tree.get("m_fontInfo") or {}
+        tmp_assets.append({
+            "path_id": int(obj.path_id),
+            "name": tree.get("m_Name", ""),
+            "version": tree.get("m_Version", ""),
+            "typetree": "full",
+            "mode": "modern" if "m_GlyphTable" in tree else "legacy",
+            "point_size": face_info.get("m_PointSize") or legacy_info.get("PointSize", 0),
+            "padding": tree.get("m_AtlasPadding") or legacy_info.get("Padding", 0),
+            "atlas_width": tree.get("m_AtlasWidth") or legacy_info.get("AtlasWidth", 0),
+            "atlas_height": tree.get("m_AtlasHeight") or legacy_info.get("AtlasHeight", 0),
+            "glyph_count": len(tree.get("m_GlyphTable") or tree.get("m_glyphInfoList") or []),
+            "char_count": len(tree.get("m_CharacterTable") or []),
+            "linked_textures": linked_textures,
+        })
+
+    return {
+        "ok": True,
+        "file": asset_path,
+        "total_objects": len(env.objects),
+        "tmp_font_assets": tmp_assets,
+        "stripped_monobehaviours": stripped_monobehaviours,
+        "has_stripped_typetrees": stripped_monobehaviours > 0,
+        "textures": list(tex_by_pid.values()),
+    }
+
+
+def _build_tmp_tables_from_msdf(
+    atlas_json: Dict[str, Any],
+    family_name: str,
+    style_name: str = "Bold",
+) -> Dict[str, Any]:
+    """Convert msdf-atlas-gen JSON output into TMP_FontAsset FaceInfo, GlyphTable, CharacterTable."""
+    atlas_info = atlas_json["atlas"]
+    metrics = atlas_json["metrics"]
+    em_size = float(atlas_info["size"])
+    dist_range = float(atlas_info.get("distanceRange", 8.0))
+    pad = dist_range / 2.0
+    pad_px = int(round(pad))
+    atlas_w = int(atlas_info["width"])
+    atlas_h = int(atlas_info["height"])
+
+    asc = float(metrics.get("ascender", 0.85)) * em_size
+    desc = float(metrics.get("descender", -0.25)) * em_size
+    line_h = float(metrics.get("lineHeight", 1.2)) * em_size
+
+    face_info = {
+        "m_FaceIndex": 0,
+        "m_FamilyName": family_name,
+        "m_StyleName": style_name,
+        "m_PointSize": int(round(em_size)),
+        "m_Scale": 1.0,
+        "m_UnitsPerEM": 1000,
+        "m_LineHeight": round(line_h, 4),
+        "m_AscentLine": round(asc, 4),
+        "m_CapLine": round(asc * 0.72, 4),
+        "m_MeanLine": round(asc * 0.52, 4),
+        "m_Baseline": 0.0,
+        "m_DescentLine": round(desc, 4),
+        "m_SuperscriptOffset": round(asc, 4),
+        "m_SuperscriptSize": 0.5,
+        "m_SubscriptOffset": round(desc, 4),
+        "m_SubscriptSize": 0.5,
+        "m_UnderlineOffset": round(float(metrics.get("underlineY", -0.1)) * em_size, 4),
+        "m_UnderlineThickness": round(max(1.0, float(metrics.get("underlineThickness", 0.05)) * em_size), 4),
+        "m_StrikethroughOffset": round(asc * 0.3, 4),
+        "m_StrikethroughThickness": round(max(1.0, float(metrics.get("underlineThickness", 0.05)) * em_size), 4),
+        "m_TabWidth": round(em_size * 0.5, 4),
+    }
+
+    glyph_table: List[Dict[str, Any]] = []
+    char_table: List[Dict[str, Any]] = []
+    used_rects: List[Dict[str, int]] = []
+
+    for idx, g in enumerate(atlas_json.get("glyphs") or []):
+        cp = int(g["unicode"])
+        adv = float(g.get("advance", 0.0)) * em_size
+        glyph_idx = idx + 1  # non-zero glyph index
+
+        ab = g.get("atlasBounds")
+        pb = g.get("planeBounds")
+        if ab and pb:
+            raw_x = int(round(float(ab["left"]) - 0.5))
+            raw_y = int(round(float(ab["bottom"]) - 0.5))
+            raw_w = int(round(float(ab["right"]) - float(ab["left"])))
+            raw_h = int(round(float(ab["top"]) - float(ab["bottom"])))
+
+            eff_pad_x = min(pad_px, max(0, (raw_w - 1) // 2))
+            eff_pad_y = min(pad_px, max(0, (raw_h - 1) // 2))
+
+            gx = max(0, raw_x + eff_pad_x)
+            gy = max(0, raw_y + eff_pad_y)
+            gw = max(1, raw_w - 2 * eff_pad_x)
+            gh = max(1, raw_h - 2 * eff_pad_y)
+
+            pw = (float(pb["right"]) - float(pb["left"])) * em_size - 2.0 * eff_pad_x
+            ph = (float(pb["top"]) - float(pb["bottom"])) * em_size - 2.0 * eff_pad_y
+            bx = float(pb["left"]) * em_size + eff_pad_x
+            by = float(pb["top"]) * em_size - eff_pad_y
+
+            g_metrics = {
+                "m_Width": round(max(0.5, pw), 4),
+                "m_Height": round(max(0.5, ph), 4),
+                "m_HorizontalBearingX": round(bx, 4),
+                "m_HorizontalBearingY": round(by, 4),
+                "m_HorizontalAdvance": round(adv, 4),
+            }
+            g_rect = {"m_X": gx, "m_Y": gy, "m_Width": gw, "m_Height": gh}
+            used_rects.append({"m_X": raw_x, "m_Y": raw_y, "m_Width": raw_w, "m_Height": raw_h})
+        else:
+            g_metrics = {
+                "m_Width": 0.0,
+                "m_Height": 0.0,
+                "m_HorizontalBearingX": 0.0,
+                "m_HorizontalBearingY": 0.0,
+                "m_HorizontalAdvance": round(adv, 4),
+            }
+            g_rect = {"m_X": 0, "m_Y": 0, "m_Width": 0, "m_Height": 0}
+
+        glyph_table.append({
+            "m_Index": glyph_idx,
+            "m_Metrics": g_metrics,
+            "m_GlyphRect": g_rect,
+            "m_Scale": 1.0,
+            "m_AtlasIndex": 0,
+            "m_ClassDefinitionType": 0,
+        })
+        char_table.append({
+            "m_ElementType": 1,
+            "m_Unicode": cp,
+            "m_GlyphIndex": glyph_idx,
+            "m_Scale": 1.0,
+        })
+
+    return {
+        "face_info": face_info,
+        "glyph_table": glyph_table,
+        "char_table": char_table,
+        "used_rects": used_rects,
+        "atlas_width": atlas_w,
+        "atlas_height": atlas_h,
+        "padding": pad_px,
+    }
+
+
+def _inject_texture2d(tex_obj: Any, sdf_png_path: Path) -> Dict[str, Any]:
+    """
+    Inject an SDF grayscale PNG into a UnityPy Texture2D in Alpha8 or RGBA32 format,
+    setting m_MipCount=1 and clearing m_StreamData so data is embedded inline.
+    """
+    from PIL import Image
+    from UnityPy.enums import TextureFormat
+
+    tex = tex_obj.read()
+    orig_fmt = getattr(tex, "m_TextureFormat", TextureFormat.Alpha8)
+    try:
+        orig_fmt_name = TextureFormat(int(orig_fmt)).name
+    except Exception:
+        orig_fmt_name = getattr(orig_fmt, "name", str(orig_fmt))
+
+    # Preserve Alpha8 when original is Alpha8; otherwise use RGBA32
+    if orig_fmt == TextureFormat.Alpha8:
+        target_fmt = TextureFormat.Alpha8
+    else:
+        target_fmt = TextureFormat.RGBA32
+
+    sdf_l = Image.open(sdf_png_path).convert("L")
+    w, h = sdf_l.size
+    if target_fmt == TextureFormat.Alpha8:
+        rgba = Image.new("RGBA", (w, h), (255, 255, 255, 255))
+        rgba.putalpha(sdf_l)
+    else:
+        # Put SDF distance in both RGB and Alpha so any TMP/custom shader variant works
+        rgba = Image.merge("RGBA", (sdf_l, sdf_l, sdf_l, sdf_l))
+
+    tex.m_Width = w
+    tex.m_Height = h
+    tex.m_MipCount = 1
+    tex.m_TextureFormat = target_fmt
+
+    stream = getattr(tex, "m_StreamData", None)
+    if stream is not None:
+        stream.offset = 0
+        stream.size = 0
+        stream.path = ""
+
+    tex.set_image(rgba, target_format=target_fmt, mipmap_count=1)
+    tex.save()
+
+    return {
+        "path_id": int(tex_obj.path_id),
+        "name": getattr(tex, "m_Name", ""),
+        "orig_format": orig_fmt_name,
+        "new_format": target_fmt.name,
+        "width": w,
+        "height": h,
+        "mip_count": int(getattr(tex, "m_MipCount", 1)),
+        "stream_size": int(getattr(getattr(tex, "m_StreamData", None), "size", 0)),
+        "image_data_bytes": len(getattr(tex, "image_data", b"")),
+    }
+
+
+def _sync_material_properties(
+    mat_obj: Any,
+    updated_textures: Dict[int, Dict[str, Any]],
+    tex_padding_map: Dict[int, int],
+) -> bool:
+    """Sync _TextureWidth, _TextureHeight, and _GradientScale on TMP Materials."""
+    try:
+        tree = mat_obj.read_typetree()
+    except Exception:
+        return False
+
+    saved = tree.get("m_SavedProperties") or {}
+    tex_envs = saved.get("m_TexEnvs") or []
+    target_info = None
+    target_pid = None
+    for name, val in tex_envs:
+        if name == "_MainTex" and isinstance(val, dict):
+            mtex = val.get("m_Texture") or {}
+            pid = int(mtex.get("m_PathID", 0))
+            if int(mtex.get("m_FileID", 0)) == 0 and pid in updated_textures:
+                target_info = updated_textures[pid]
+                target_pid = pid
+                break
+
+    if not target_info or target_pid is None:
+        return False
+
+    padding = tex_padding_map.get(target_pid, 5)
+    floats = saved.get("m_Floats") or []
+    new_floats = []
+    replacements = {
+        "_TextureWidth": float(target_info["width"]),
+        "_TextureHeight": float(target_info["height"]),
+        "_GradientScale": float(padding + 1),
+    }
+    for k, v in floats:
+        if k in replacements:
+            new_floats.append([k, replacements[k]])
+        else:
+            new_floats.append([k, v])
+    saved["m_Floats"] = new_floats
+    tree["m_SavedProperties"] = saved
+    mat_obj.save_typetree(tree)
+    return True
+
+
+def patch_unity_tmp_fonts(
+    asset_path: str,
+    out_path: str,
+    font_path: Path = DEFAULT_FONT,
+    em_size_override: Optional[int] = None,
+    padding_override: Optional[int] = None,
+    packer: str = "lz4",
+) -> Dict[str, Any]:
+    """
+    Locate all TMP_FontAsset + Texture2D objects in `asset_path`, generate SDF atlas
+    via `msdf-atlas-gen`, inject Texture2D + TMP_FontAsset tables, and write `out_path`.
+    """
+    import UnityPy
+
+    if not os.path.isfile(asset_path):
+        return {"ok": False, "file": asset_path, "reason": f"Input file not found: {asset_path}"}
+
+    env = UnityPy.load(asset_path)
+    obj_by_pid: Dict[int, Any] = {int(o.path_id): o for o in env.objects}
+
+    # Check MonoBehaviours for Stripped TypeTree & discover TMP_FontAsset objects
+    tmp_entries: List[Tuple[Any, Dict[str, Any]]] = []
+    stripped_errors: List[Dict[str, Any]] = []
+    for obj in env.objects:
+        if obj.type.name != "MonoBehaviour":
+            continue
+        has_tt, tree, err = _check_monobehaviour_typetree(obj)
+        if not has_tt:
+            stripped_errors.append({"path_id": int(obj.path_id), "reason": err})
+            continue
+        if _is_tmp_font_asset(tree):
+            tmp_entries.append((obj, tree))
+
+    if not tmp_entries:
+        if stripped_errors:
+            return {
+                "ok": False,
+                "file": asset_path,
+                "stripped_typetree": True,
+                "stripped_count": len(stripped_errors),
+                "reason": (
+                    "MonoBehaviour TypeTrees are stripped in this Unity asset; "
+                    "generate/supply TypeTree metadata (e.g. via TypeTreeGeneratorAPI) "
+                    "before patching TMP_FontAsset."
+                ),
+            }
+        return {
+            "ok": False,
+            "file": asset_path,
+            "stripped_typetree": False,
+            "reason": "No TMP_FontAsset MonoBehaviour objects found in asset.",
+        }
+
+    with tempfile.TemporaryDirectory(prefix="tmp_sdf_forge_") as tmpdir:
+        work_dir = Path(tmpdir)
+        atlas_cache: Dict[Tuple[int, int], Dict[str, Any]] = {}
+        patched_fonts: List[Dict[str, Any]] = []
+        updated_textures: Dict[int, Dict[str, Any]] = {}
+        tex_padding_map: Dict[int, int] = {}
+
+        for mb_obj, tree in tmp_entries:
+            face_info = tree.get("m_FaceInfo") or {}
+            orig_pt = int(round(float(face_info.get("m_PointSize") or 42)))
+            orig_pad = int(round(float(tree.get("m_AtlasPadding") or 5)))
+
+            em_size = int(em_size_override or max(32, orig_pt))
+            padding = int(padding_override or max(3, orig_pad))
+
+            cache_key = (em_size, padding)
+            if cache_key not in atlas_cache:
+                atlas_cache[cache_key] = generate_sdf_atlas(
+                    font_path=font_path,
+                    out_dir=work_dir,
+                    em_size=em_size,
+                    padding=padding,
+                )
+            baked = atlas_cache[cache_key]
+
+            if "m_GlyphTable" not in tree or "m_CharacterTable" not in tree:
+                return {
+                    "ok": False,
+                    "file": asset_path,
+                    "reason": f"TMP_FontAsset '{tree.get('m_Name')}' uses unsupported legacy layout without m_GlyphTable.",
+                }
+
+            tables = _build_tmp_tables_from_msdf(
+                baked["atlas"],
+                family_name=font_path.stem,
+                style_name="Bold" if "bold" in font_path.stem.lower() else "Regular",
+            )
+
+            # Inject linked inline Texture2D(s)
+            refs = _get_linked_texture_path_ids(tree)
+            tex_results = []
+            for file_id, tex_pid in refs:
+                if file_id != 0 or tex_pid not in obj_by_pid:
+                    continue
+                if tex_pid not in updated_textures:
+                    tex_res = _inject_texture2d(obj_by_pid[tex_pid], baked["png_path"])
+                    updated_textures[tex_pid] = tex_res
+                    tex_padding_map[tex_pid] = padding
+                tex_results.append(updated_textures[tex_pid])
+
+            if not tex_results:
+                return {
+                    "ok": False,
+                    "file": asset_path,
+                    "reason": f"TMP_FontAsset '{tree.get('m_Name')}' has no local Texture2D in this asset.",
+                }
+
+            # Update TMP_FontAsset fields
+            tree["m_FaceInfo"] = tables["face_info"]
+            tree["m_GlyphTable"] = tables["glyph_table"]
+            tree["m_CharacterTable"] = tables["char_table"]
+            tree["m_AtlasWidth"] = tables["atlas_width"]
+            tree["m_AtlasHeight"] = tables["atlas_height"]
+            tree["m_AtlasPadding"] = tables["padding"]
+            tree["m_AtlasPopulationMode"] = 0  # Static
+            if "m_IsMultiAtlasTexturesEnabled" in tree:
+                tree["m_IsMultiAtlasTexturesEnabled"] = 0
+            if "m_UsedGlyphRects" in tree:
+                tree["m_UsedGlyphRects"] = tables["used_rects"]
+            if "m_FreeGlyphRects" in tree:
+                tree["m_FreeGlyphRects"] = []
+            if "m_FontFeatureTable" in tree and isinstance(tree["m_FontFeatureTable"], dict):
+                if "m_GlyphPairAdjustmentRecords" in tree["m_FontFeatureTable"]:
+                    tree["m_FontFeatureTable"]["m_GlyphPairAdjustmentRecords"] = []
+            if "m_KerningTable" in tree and isinstance(tree["m_KerningTable"], dict):
+                if "kerningPairs" in tree["m_KerningTable"]:
+                    tree["m_KerningTable"]["kerningPairs"] = []
+            # Keep only primary atlas texture reference
+            if isinstance(tree.get("m_AtlasTextures"), list) and len(tree["m_AtlasTextures"]) > 1:
+                tree["m_AtlasTextures"] = [tree["m_AtlasTextures"][0]]
+
+            mb_obj.save_typetree(tree)
+
+            patched_fonts.append({
+                "path_id": int(mb_obj.path_id),
+                "name": tree.get("m_Name", ""),
+                "em_size": em_size,
+                "padding": padding,
+                "pfb_completed": baked["pfb_completed"],
+                "glyph_count": len(tables["glyph_table"]),
+                "char_count": len(tables["char_table"]),
+                "atlas_size": f"{tables['atlas_width']}x{tables['atlas_height']}",
+                "textures": tex_results,
+            })
+
+        # Sync TMP Materials in the same bundle
+        synced_materials = 0
+        for obj in env.objects:
+            if obj.type.name == "Material":
+                if _sync_material_properties(obj, updated_textures, tex_padding_map):
+                    synced_materials += 1
+
+        # Save bundle / assets
+        root_file = env.file
+        is_bundle = type(root_file).__name__ == "BundleFile"
+        if is_bundle:
+            packer_arg = None if packer in ("none", "raw", "") else packer
+            saved_bytes = root_file.save(packer=packer_arg)
+        else:
+            saved_bytes = root_file.save()
+
+        out_p = Path(out_path)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_p.write_bytes(saved_bytes)
+
+    # Verification pass: re-open output with UnityPy
+    ver_env = UnityPy.load(str(out_path))
+    ver_fonts = 0
+    ver_textures = 0
+    for obj in ver_env.objects:
+        if obj.type.name == "MonoBehaviour":
+            has_tt, t, _ = _check_monobehaviour_typetree(obj)
+            if has_tt and _is_tmp_font_asset(t):
+                ver_fonts += 1
+        elif obj.type.name == "Texture2D":
+            tex = obj.read()
+            _ = tex.image
+            ver_textures += 1
+
+    return {
+        "ok": True,
+        "input_file": asset_path,
+        "output_file": out_path,
+        "output_size": os.path.getsize(out_path),
+        "font_used": str(font_path),
+        "patched_font_count": len(patched_fonts),
+        "synced_materials": synced_materials,
+        "verified_font_objects": ver_fonts,
+        "verified_texture_objects": ver_textures,
+        "patched_fonts": patched_fonts,
+    }
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(
+        description="Universal Unity TMP_FontAsset SDF Forge (msdf-atlas-gen + UnityPy)"
+    )
+    ap.add_argument("asset", help="Path to Unity .bundle or .assets file")
+    ap.add_argument(
+        "--inspect",
+        action="store_true",
+        help="Inspect TMP_FontAsset & Texture2D metadata and TypeTree status without modifying",
+    )
+    ap.add_argument("--out", default=None, help="Output patched .bundle/.assets path")
+    ap.add_argument("--font", default=str(DEFAULT_FONT), help="Source TTF font path")
+    ap.add_argument("--size", type=int, default=None, help="Override SDF em size")
+    ap.add_argument("--padding", type=int, default=None, help="Override SDF padding")
+    ap.add_argument("--packer", default="lz4", help="Unity bundle packer (default: lz4)")
+    args = ap.parse_args()
+
+    if args.inspect:
+        res = inspect_unity_fonts(args.asset)
+    else:
+        if not args.out:
+            ap.error("--out is required unless --inspect is specified")
+        res = patch_unity_tmp_fonts(
+            asset_path=args.asset,
+            out_path=args.out,
+            font_path=Path(args.font),
+            em_size_override=args.size,
+            padding_override=args.padding,
+            packer=args.packer,
+        )
+
+    print(json.dumps(res, ensure_ascii=False, indent=2))
+    return 0 if res.get("ok") else 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -691,6 +691,7 @@ static int afr_alloc_wx_pages(
     pid_t pid,
     uint64_t *code_va_out,
     uint64_t *data_va_out,
+    int wait_timeout_ms,
     char *err_out,
     size_t err_sz
 ) {
@@ -823,7 +824,7 @@ static int afr_alloc_wx_pages(
         snprintf(err_out, err_sz, "wx arena prereq missing code=0x%llx state=0x%llx got=0x%llx",
                  (unsigned long long)boot_code_va, (unsigned long long)boot_state_va,
                  (unsigned long long)got_slot_va);
-        return -1;
+        return -2;
     }
     if (!synapse_verify_rw_state_va(pid, &boot_state_va, &boot_state_slack)) {
         snprintf(err_out, err_sz, "boot state_va outside RW vmmap");
@@ -874,17 +875,22 @@ static int afr_alloc_wx_pages(
         memset(&st_cur, 0, sizeof(st_cur));
         struct timespec t_start, t_now;
         clock_gettime(CLOCK_MONOTONIC, &t_start);
-        afr_trace("wx: pass=%d wait_loop", pass);
+        long max_wait_ms = (wait_timeout_ms > 0) ? (long)wait_timeout_ms : 4000L;
+        afr_trace("wx: pass=%d wait_loop max_ms=%ld", pass, max_wait_ms);
         for (;;) {
             usleep(2000);
             if (!synapse_is_pid_alive(pid)) break;
             if (mdbg_copyout(pid, (intptr_t)boot_state_va, &st_cur, sizeof(st_cur)) == 0 && st_cur.state == 2) break;
             clock_gettime(CLOCK_MONOTONIC, &t_now);
             long elapsed_ms = (t_now.tv_sec - t_start.tv_sec) * 1000L + (t_now.tv_nsec - t_start.tv_nsec) / 1000000L;
-            if (elapsed_ms >= 4000L) break;
+            if (elapsed_ms >= max_wait_ms) break;
         }
-        if (synapse_is_pid_alive(pid)) mdbg_copyin(pid, &orig_func_va, (intptr_t)got_slot_va, 8);
-        afr_trace("wx: pass=%d wait_done state=%u arena=0x%llx", pass, st_cur.state, (unsigned long long)st_cur.arena_base);
+        int restore_ok = 1;
+        if (synapse_is_pid_alive(pid)) {
+            restore_ok = (mdbg_copyin(pid, &orig_func_va, (intptr_t)got_slot_va, 8) == 0);
+        }
+        afr_trace("wx: pass=%d wait_done state=%u arena=0x%llx restore_ok=%d",
+                  pass, st_cur.state, (unsigned long long)st_cur.arena_base, restore_ok);
 
         if (!synapse_is_pid_alive(pid) || st_cur.state != 2 ||
             !synapse_is_arena_in_vmmap(pid, st_cur.arena_base, (uint64_t)req_sz)) {
@@ -892,7 +898,11 @@ static int afr_alloc_wx_pages(
                 if (kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ) != 0)
                     kernel_mprotect(pid, boot_pg, 0x4000, PROT_READ);
             }
-            snprintf(err_out, err_sz, "wx bootstrapper timeout (pass=%d)", pass);
+            if (synapse_is_pid_alive(pid) && st_cur.state == 0 && restore_ok) {
+                snprintf(err_out, err_sz, "wx bootstrapper idle (state=0, pass=%d) — retryable", pass);
+                return -2;
+            }
+            snprintf(err_out, err_sz, "wx bootstrapper timeout (pass=%d, state=%u)", pass, st_cur.state);
             return -1;
         }
         if ((st_cur.arena_base & 0x3FFFULL) != 0) {
@@ -1521,10 +1531,12 @@ static int afr_install_hooks(
 
     afr_trace("hook: alloc_wx_pages");
     uint64_t stub_code = 0, stub_data = 0;
-    if (afr_alloc_wx_pages(pid, &stub_code, &stub_data, err_out, err_sz) != 0) {
-        afr_trace("hook: alloc_wx_pages failed: %s", err_out);
+    int wx_wait_ms = low_addr_only ? 400 : 4000;
+    int wx_rc = afr_alloc_wx_pages(pid, &stub_code, &stub_data, wx_wait_ms, err_out, err_sz);
+    if (wx_rc != 0) {
+        afr_trace("hook: alloc_wx_pages %s: %s", (wx_rc == -2) ? "retryable" : "failed", err_out);
         free(pairs);
-        return -1;
+        return (wx_rc == -2) ? -2 : -1;
     }
     afr_trace("hook: alloc_wx_pages ok code=0x%llx data=0x%llx",
               (unsigned long long)stub_code, (unsigned long long)stub_data);
@@ -1765,7 +1777,7 @@ static void *afr_watcher_thread(void *arg) {
                 struct timespec now;
                 clock_gettime(CLOCK_MONOTONIC, &now);
                 long retry_ms = (now.tv_sec - retry_start_ts.tv_sec) * 1000L + (now.tv_nsec - retry_start_ts.tv_nsec) / 1000000L;
-                if (retry_ms >= 11000L) {
+                if (retry_ms >= 15000L) {
                     retry_exhausted = 1;
                     last_hooked_pid = pid;
                     snprintf(last_hooked_tid_local, sizeof(last_hooked_tid_local), "%s", use_tid);
@@ -1774,7 +1786,7 @@ static void *afr_watcher_thread(void *arg) {
                     continue;
                 }
                 char ready_err[192] = "";
-                if (retry_ms < 6000L || !synapse_is_proc_eboot_ready(pid, ready_err, sizeof(ready_err))) {
+                if (retry_ms < 400L || !synapse_is_proc_eboot_ready(pid, ready_err, sizeof(ready_err))) {
                     usleep(100000);
                     continue;
                 }
@@ -1813,6 +1825,12 @@ static void *afr_watcher_thread(void *arg) {
                             cached_data_size = g_afr_stub_data_size;
                             snprintf(g_afr_last_error, sizeof(g_afr_last_error), "waiting for eboot.bin GOT slots (0 hooks)");
                             pthread_mutex_unlock(&g_afr_lock);
+                        } else if (n == -2) {
+                            pthread_mutex_lock(&g_afr_lock);
+                            snprintf(g_afr_last_error, sizeof(g_afr_last_error), "%s", err);
+                            pthread_mutex_unlock(&g_afr_lock);
+                            usleep(150000);
+                            continue;
                         } else {
                             pthread_mutex_lock(&g_afr_lock);
                             snprintf(g_afr_last_error, sizeof(g_afr_last_error), "%s", err);
