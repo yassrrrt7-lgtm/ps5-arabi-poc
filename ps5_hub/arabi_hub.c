@@ -695,6 +695,7 @@ static int afr_alloc_wx_pages(
     char *err_out,
     size_t err_sz
 ) {
+    uint64_t incoming_code_va = *code_va_out;
     *code_va_out = 0;
     *data_va_out = 0;
 
@@ -840,8 +841,15 @@ static int afr_alloc_wx_pages(
         }
     }
 
-    uint64_t alloc_code = 0, alloc_data = 0;
-    for (int pass = 0; pass < 2; pass++) {
+    uint64_t alloc_code = (incoming_code_va && synapse_is_arena_in_vmmap(pid, incoming_code_va, (uint64_t)AFR_STUB_CODE_SIZE))
+                          ? incoming_code_va
+                          : 0;
+    uint64_t alloc_data = 0;
+    if (alloc_code) {
+        *code_va_out = alloc_code;
+        afr_trace("wx: reuse pass=0 code=0x%llx", (unsigned long long)alloc_code);
+    }
+    for (int pass = (alloc_code ? 1 : 0); pass < 2; pass++) {
         uint32_t req_sz = (pass == 0) ? (uint32_t)AFR_STUB_CODE_SIZE : (uint32_t)AFR_STUB_DATA_SIZE;
         afr_trace("wx: pass=%d build_boot req=%u", pass, req_sz);
         AfrBootstrapState st_init;
@@ -911,6 +919,7 @@ static int afr_alloc_wx_pages(
         }
         if (pass == 0) {
             alloc_code = st_cur.arena_base;
+            *code_va_out = alloc_code;
         } else {
             alloc_data = st_cur.arena_base;
         }
@@ -1530,14 +1539,38 @@ static int afr_install_hooks(
     if (orig_funcs_out) memcpy(orig_funcs_out, orig_funcs, sizeof(orig_funcs));
 
     afr_trace("hook: alloc_wx_pages");
+    static pid_t s_pending_wx_pid = -1;
+    static uint64_t s_pending_wx_code = 0;
     uint64_t stub_code = 0, stub_data = 0;
-    int wx_wait_ms = low_addr_only ? 400 : 4000;
+    pthread_mutex_lock(&g_afr_lock);
+    if (s_pending_wx_pid == pid && s_pending_wx_code != 0) {
+        stub_code = s_pending_wx_code;
+    } else if (s_pending_wx_pid != pid) {
+        s_pending_wx_pid = -1;
+        s_pending_wx_code = 0;
+    }
+    pthread_mutex_unlock(&g_afr_lock);
+
+    int wx_wait_ms = low_addr_only ? 3000 : 4000;
     int wx_rc = afr_alloc_wx_pages(pid, &stub_code, &stub_data, wx_wait_ms, err_out, err_sz);
     if (wx_rc != 0) {
+        pthread_mutex_lock(&g_afr_lock);
+        if (wx_rc == -2 && stub_code != 0) {
+            s_pending_wx_pid = pid;
+            s_pending_wx_code = stub_code;
+        } else if (wx_rc != -2) {
+            s_pending_wx_pid = -1;
+            s_pending_wx_code = 0;
+        }
+        pthread_mutex_unlock(&g_afr_lock);
         afr_trace("hook: alloc_wx_pages %s: %s", (wx_rc == -2) ? "retryable" : "failed", err_out);
         free(pairs);
         return (wx_rc == -2) ? -2 : -1;
     }
+    pthread_mutex_lock(&g_afr_lock);
+    s_pending_wx_pid = -1;
+    s_pending_wx_code = 0;
+    pthread_mutex_unlock(&g_afr_lock);
     afr_trace("hook: alloc_wx_pages ok code=0x%llx data=0x%llx",
               (unsigned long long)stub_code, (unsigned long long)stub_data);
 
