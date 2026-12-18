@@ -134,7 +134,7 @@ static int resolve_target_root(const char *target, char *root_out, size_t root_s
 #define AFR_MAX_HOOKS       4096
 #define AFR_STUB_CODE_SIZE  16384ULL
 #define AFR_STUB_DATA_SIZE  (512ULL * 1024ULL)
-#define AFR_NUM_FUNCS       14
+#define AFR_NUM_FUNCS       21
 #define AFR_DATA_HDR_SIZE   64ULL
 #define AFR_HASH_TABLE_OFF  64ULL
 #define AFR_HASH_SLOT_SIZE  32ULL
@@ -989,9 +989,9 @@ static void afr_build_stub_v2(
     memcpy(data_page + 0, &inserted, 8);
 
     /* ---- Populate stub_code (RX): Entry stubs + Constants + 3 ABI Dispatchers + Hash Matcher ---- */
-    const size_t OFF_SLOTS     = 0x0200; /* 14 * 8 = 112 bytes */
-    const size_t OFF_STUB_DATA = 0x0270; /* 8 bytes */
-    const size_t OFF_CODE      = 0x0280;
+    const size_t OFF_SLOTS     = 0x0400; /* up to 32 slots * 8 = 256 bytes */
+    const size_t OFF_STUB_DATA = 0x0500; /* 8 bytes */
+    const size_t OFF_CODE      = 0x0510;
 
     for (int i = 0; i < AFR_NUM_FUNCS; i++) {
         memcpy(code_page + OFF_SLOTS + (size_t)i * 8, &orig_funcs[i], 8);
@@ -1135,10 +1135,16 @@ static void afr_build_stub_v2(
     code_page[c++] = 0x80; code_page[c++] = 0x7E; code_page[c++] = 0x04; code_page[c++] = '/';
     size_t jne_app0_slash = c; code_page[c++] = 0x75; code_page[c++] = 0x00;
     code_page[c++] = 0x48; code_page[c++] = 0x83; code_page[c++] = 0xC6; code_page[c++] = 0x05;
-    code_page[c++] = 0xEB; size_t j_p3 = c; code_page[c++] = 0x00;
-    afr_emit_disp8_patch(code_page, j_p3, prefix_loop_off);
+    code_page[c++] = 0xE9; afr_emit_rel32_patch(code_page, c, prefix_loop_off); c += 4;
     afr_emit_disp8_patch(code_page, jne_app0_slash + 1, c);
-    /* check 'app0-patch0/' */
+    /* check 'app0:/' */
+    code_page[c++] = 0x66; code_page[c++] = 0x81; code_page[c++] = 0x7E; code_page[c++] = 0x04;
+    code_page[c++] = ':'; code_page[c++] = '/';
+    size_t jne_app0_colon = c; code_page[c++] = 0x75; code_page[c++] = 0x00;
+    code_page[c++] = 0x48; code_page[c++] = 0x83; code_page[c++] = 0xC6; code_page[c++] = 0x06;
+    code_page[c++] = 0xE9; afr_emit_rel32_patch(code_page, c, prefix_loop_off); c += 4;
+    afr_emit_disp8_patch(code_page, jne_app0_colon + 1, c);
+    /* check 'app0-patch0/' or 'app0-patch0:/' */
     code_page[c++] = 0x81; code_page[c++] = 0x7E; code_page[c++] = 0x04;
     code_page[c++] = '-'; code_page[c++] = 'p'; code_page[c++] = 'a'; code_page[c++] = 't';
     size_t jne_ap1 = c; code_page[c++] = 0x75; code_page[c++] = 0x00;
@@ -1146,13 +1152,22 @@ static void afr_build_stub_v2(
     code_page[c++] = 'c'; code_page[c++] = 'h'; code_page[c++] = '0'; code_page[c++] = '/';
     size_t jne_ap2 = c; code_page[c++] = 0x75; code_page[c++] = 0x00;
     code_page[c++] = 0x48; code_page[c++] = 0x83; code_page[c++] = 0xC6; code_page[c++] = 0x0C;
-    code_page[c++] = 0xEB; size_t j_p4 = c; code_page[c++] = 0x00;
-    afr_emit_disp8_patch(code_page, j_p4, prefix_loop_off);
+    code_page[c++] = 0xE9; afr_emit_rel32_patch(code_page, c, prefix_loop_off); c += 4;
+    afr_emit_disp8_patch(code_page, jne_ap2 + 1, c);
+    /* check 'app0-patch0:/' */
+    code_page[c++] = 0x81; code_page[c++] = 0x7E; code_page[c++] = 0x08;
+    code_page[c++] = 'c'; code_page[c++] = 'h'; code_page[c++] = '0'; code_page[c++] = ':';
+    size_t jne_ap3 = c; code_page[c++] = 0x75; code_page[c++] = 0x00;
+    code_page[c++] = 0x80; code_page[c++] = 0x7E; code_page[c++] = 0x0C; code_page[c++] = '/';
+    size_t jne_ap4 = c; code_page[c++] = 0x75; code_page[c++] = 0x00;
+    code_page[c++] = 0x48; code_page[c++] = 0x83; code_page[c++] = 0xC6; code_page[c++] = 0x0D;
+    code_page[c++] = 0xE9; afr_emit_rel32_patch(code_page, c, prefix_loop_off); c += 4;
     afr_emit_disp8_patch(code_page, jne_not_app0 + 1, c);
     afr_emit_disp8_patch(code_page, jne_ap1 + 1, c);
-    afr_emit_disp8_patch(code_page, jne_ap2 + 1, c);
+    afr_emit_disp8_patch(code_page, jne_ap3 + 1, c);
+    afr_emit_disp8_patch(code_page, jne_ap4 + 1, c);
 
-    /* check 'patch0/' */
+    /* check 'patch0/' or 'patch0:/' */
     code_page[c++] = 0x81; code_page[c++] = 0x3E;
     code_page[c++] = 'p'; code_page[c++] = 'a'; code_page[c++] = 't'; code_page[c++] = 'c';
     size_t jne_pt1 = c; code_page[c++] = 0x75; code_page[c++] = 0x00;
@@ -1162,11 +1177,17 @@ static void afr_build_stub_v2(
     code_page[c++] = 0x80; code_page[c++] = 0x7E; code_page[c++] = 0x06; code_page[c++] = '/';
     size_t jne_pt3 = c; code_page[c++] = 0x75; code_page[c++] = 0x00;
     code_page[c++] = 0x48; code_page[c++] = 0x83; code_page[c++] = 0xC6; code_page[c++] = 0x07;
-    code_page[c++] = 0xEB; size_t j_p5 = c; code_page[c++] = 0x00;
-    afr_emit_disp8_patch(code_page, j_p5, prefix_loop_off);
+    code_page[c++] = 0xE9; afr_emit_rel32_patch(code_page, c, prefix_loop_off); c += 4;
+    afr_emit_disp8_patch(code_page, jne_pt3 + 1, c);
+    /* check 'patch0:/' */
+    code_page[c++] = 0x66; code_page[c++] = 0x81; code_page[c++] = 0x7E; code_page[c++] = 0x06;
+    code_page[c++] = ':'; code_page[c++] = '/';
+    size_t jne_pt4 = c; code_page[c++] = 0x75; code_page[c++] = 0x00;
+    code_page[c++] = 0x48; code_page[c++] = 0x83; code_page[c++] = 0xC6; code_page[c++] = 0x08;
+    code_page[c++] = 0xE9; afr_emit_rel32_patch(code_page, c, prefix_loop_off); c += 4;
     afr_emit_disp8_patch(code_page, jne_pt1 + 1, c);
     afr_emit_disp8_patch(code_page, jne_pt2 + 1, c);
-    afr_emit_disp8_patch(code_page, jne_pt3 + 1, c);
+    afr_emit_disp8_patch(code_page, jne_pt4 + 1, c);
 
     /* if (*rsi == '\0') goto no_match */
     code_page[c++] = 0x80; code_page[c++] = 0x3E; code_page[c++] = 0x00;
@@ -1266,13 +1287,13 @@ static void afr_build_stub_v2(
     code_page[c++] = 0x00; code_page[c++] = 0x02; code_page[c++] = 0x00; code_page[c++] = 0x00;
     code_page[c++] = 0xC3;
 
-    /* Emit 14 entry stubs at 0x0000 + i * 0x20:
-     * 0..7   -> off_lookup[0] (rdi)
-     * 8..10  -> off_lookup[1] (rsi)
-     * 11..13 -> off_lookup[2] (rdx) */
+    /* Emit AFR_NUM_FUNCS (21) entry stubs at 0x0000 + i * 0x20:
+     *  0..7   -> off_lookup[0] (rdi)
+     *  8..15  -> off_lookup[1] (rsi)
+     * 16..20  -> off_lookup[2] (rdx) */
     for (int i = 0; i < AFR_NUM_FUNCS; i++) {
         size_t p = (size_t)i * 0x20;
-        int d = (i <= 7) ? 0 : ((i <= 10) ? 1 : 2);
+        int d = (i <= 7) ? 0 : ((i <= 15) ? 1 : 2);
         code_page[p + 0] = 0xE8;
         afr_emit_rel32_patch(code_page, p + 1, off_lookup[d]);
         code_page[p + 5] = 0xFF;
@@ -1314,17 +1335,31 @@ static void afr_resolve_orig_funcs(pid_t pid, uint64_t orig_funcs[AFR_NUM_FUNCS]
         }
     }
 
+    /* Optional non-fatal libSceFios2 resolution (skipped silently if not loaded) */
     uint32_t hf = 0;
-    if (kernel_dynlib_handle(pid, "libSceFios2.sprx", &hf) == 0 && hf != 0) {
-        const char *fios_syms[5] = {
+    const char *fios_cands[2] = {"libSceFios2.sprx", "libSceFios2.prx"};
+    for (int fi = 0; fi < 2; fi++) {
+        if (kernel_dynlib_handle(pid, fios_cands[fi], &hf) == 0 && hf != 0) break;
+    }
+    if (hf != 0) {
+        const char *fios_syms[12] = {
+            /* rsi (arg 2): 9..15 */
             "sceFiosFileExistsSync",
+            "sceFiosFileExists",
             "sceFiosFileGetSizeSync",
+            "sceFiosFileGetSize",
+            "sceFiosStatSync",
+            "sceFiosStat",
+            "sceFiosResolveSync",
+            /* rdx (arg 3): 16..20 */
             "sceFiosFHOpenSync",
             "sceFiosFHOpen",
+            "sceFiosFHOpenWithModeSync",
+            "sceFiosFHOpenWithMode",
             "sceFiosDHOpenSync",
         };
-        const int fios_idx[5] = {9, 10, 11, 12, 13};
-        for (int i = 0; i < 5; i++) {
+        const int fios_idx[12] = {9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20};
+        for (int i = 0; i < 12; i++) {
             if ((p = kernel_dynlib_dlsym(pid, hf, fios_syms[i])) > 0) {
                 orig_funcs[fios_idx[i]] = (uint64_t)p;
             }
