@@ -28,14 +28,19 @@ PS5 Arabi Studio — Universal Unity TextMeshPro SDF Font Forge (`studio/unity_t
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import ps_texture_swizzle as ps_swizzle
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -363,10 +368,18 @@ def _build_tmp_tables_from_msdf(
     }
 
 
-def _inject_texture2d(tex_obj: Any, sdf_png_path: Path) -> Dict[str, Any]:
+def _inject_texture2d(
+    tex_obj: Any,
+    sdf_png_path: Path,
+    swizzle_mode: str = "auto",
+    res_buffers: Optional[Dict[str, bytearray]] = None,
+) -> Dict[str, Any]:
     """
-    Inject an SDF grayscale PNG into a UnityPy Texture2D in Alpha8 or RGBA32 format,
-    setting m_MipCount=1 and clearing m_StreamData so data is embedded inline.
+    Inject an SDF grayscale PNG into a UnityPy Texture2D in Alpha8 or RGBA32 format.
+    If the original Texture2D uses an external `.resS` stream (`m_StreamData.size > 0`),
+    appends the encoded (and PlayStation GNM swizzled) bytes to `.resS` with 256-byte
+    alignment, updates `m_StreamData` (`offset`, `size`, `path`), and leaves inline
+    `image data` empty (`0` bytes) — matching native Unity PS4/PS5 asset layout.
     """
     from PIL import Image
     from UnityPy.enums import TextureFormat
@@ -378,11 +391,15 @@ def _inject_texture2d(tex_obj: Any, sdf_png_path: Path) -> Dict[str, Any]:
     except Exception:
         orig_fmt_name = getattr(orig_fmt, "name", str(orig_fmt))
 
+    target_platform = getattr(getattr(tex_obj, "assets_file", None), "target_platform", None)
+
     # Preserve Alpha8 when original is Alpha8; otherwise use RGBA32
     if orig_fmt == TextureFormat.Alpha8:
         target_fmt = TextureFormat.Alpha8
+        bpp = 1
     else:
         target_fmt = TextureFormat.RGBA32
+        bpp = 4
 
     sdf_l = Image.open(sdf_png_path).convert("L")
     w, h = sdf_l.size
@@ -393,30 +410,81 @@ def _inject_texture2d(tex_obj: Any, sdf_png_path: Path) -> Dict[str, Any]:
         # Put SDF distance in both RGB and Alpha so any TMP/custom shader variant works
         rgba = Image.merge("RGBA", (sdf_l, sdf_l, sdf_l, sdf_l))
 
+    stream = getattr(tex, "m_StreamData", None)
+    orig_stream_size = int(getattr(stream, "size", 0) or 0) if stream is not None else 0
+    orig_stream_path = str(getattr(stream, "path", "") or "") if stream is not None else ""
+    res_key = os.path.basename(orig_stream_path) if orig_stream_path else ""
+    use_ress = (
+        orig_stream_size > 0
+        and res_buffers is not None
+        and res_key in res_buffers
+    )
+
     tex.m_Width = w
     tex.m_Height = h
     tex.m_MipCount = 1
     tex.m_TextureFormat = target_fmt
 
-    stream = getattr(tex, "m_StreamData", None)
     if stream is not None:
         stream.offset = 0
         stream.size = 0
         stream.path = ""
 
     tex.set_image(rgba, target_format=target_fmt, mipmap_count=1)
+    linear_bytes = bytes(tex.image_data)
+
+    m_swiz = (swizzle_mode or "auto").strip().lower()
+    apply_swizzle = (m_swiz == "ps4") or (m_swiz == "auto" and ps_swizzle.is_ps_swizzle_platform(target_platform))
+    if apply_swizzle:
+        encoded_bytes = ps_swizzle.swizzle_texture_bytes(
+            linear_bytes, w, h, bpp=bpp, target_platform=target_platform, mode=m_swiz
+        )
+    else:
+        encoded_bytes = linear_bytes
+
+    if use_ress and stream is not None:
+        res_buf = res_buffers[res_key]
+        pad = (-len(res_buf)) % 256
+        if pad:
+            res_buf.extend(b"\x00" * pad)
+        new_offset = len(res_buf)
+        res_buf.extend(encoded_bytes)
+
+        tex.image_data = b""
+        if hasattr(tex, "m_CompleteImageSize"):
+            tex.m_CompleteImageSize = len(encoded_bytes)
+        stream.offset = new_offset
+        stream.size = len(encoded_bytes)
+        stream.path = orig_stream_path
+        inline_bytes = 0
+        stream_offset = new_offset
+        stream_size = len(encoded_bytes)
+    else:
+        tex.image_data = encoded_bytes
+        if hasattr(tex, "m_CompleteImageSize"):
+            tex.m_CompleteImageSize = len(encoded_bytes)
+        inline_bytes = len(encoded_bytes)
+        stream_offset = 0
+        stream_size = 0
+
     tex.save()
 
     return {
         "path_id": int(tex_obj.path_id),
         "name": getattr(tex, "m_Name", ""),
+        "target_platform": target_platform,
+        "swizzle_applied": bool(apply_swizzle),
+        "swizzle_mode": "ps4_1d_thin" if apply_swizzle else "linear",
+        "storage": "resS" if use_ress else "inline",
         "orig_format": orig_fmt_name,
         "new_format": target_fmt.name,
         "width": w,
         "height": h,
         "mip_count": int(getattr(tex, "m_MipCount", 1)),
-        "stream_size": int(getattr(getattr(tex, "m_StreamData", None), "size", 0)),
-        "image_data_bytes": len(getattr(tex, "image_data", b"")),
+        "stream_offset": stream_offset,
+        "stream_size": stream_size,
+        "stream_path": orig_stream_path if use_ress else "",
+        "image_data_bytes": inline_bytes,
     }
 
 
@@ -466,6 +534,125 @@ def _sync_material_properties(
     return True
 
 
+def discover_font_bundles(
+    catalog_path: Optional[str] = None,
+    tree_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """
+    100% generic discovery of candidate font bundles & asset files from
+    Unity Addressables `catalog.json` and/or `_tree.json`.
+    """
+    catalog_hits: Dict[str, List[str]] = {}
+    tree_hits: List[Dict[str, Any]] = []
+    tree_sizes: Dict[str, int] = {}
+
+    if tree_path and os.path.isfile(tree_path):
+        tdata = json.loads(Path(tree_path).read_text(encoding="utf-8"))
+        raw_tree = tdata.get("tree") if isinstance(tdata, dict) else {}
+        if isinstance(raw_tree, dict):
+            for p, sz in raw_tree.items():
+                if not isinstance(sz, int) or sz <= 0:
+                    continue
+                rel = p.lstrip("/")
+                tree_sizes[rel.lower()] = sz
+                low = rel.lower()
+                if low.endswith((".bundle", ".assets", ".sharedassets")) and not any(
+                    ex in low for ex in ("/audio/", "/sfx/", "/video/", "_scenes_")
+                ):
+                    if any(k in low for k in ("font", "shared", "resources", "tmp", "uiatlas")):
+                        tree_hits.append({"path": rel, "size": sz})
+
+    if catalog_path and os.path.isfile(catalog_path):
+        cat = json.loads(Path(catalog_path).read_text(encoding="utf-8"))
+        iids = cat.get("m_InternalIds") or []
+        ed_b64 = cat.get("m_EntryDataString") or ""
+        bd_b64 = cat.get("m_BucketDataString") or ""
+        if iids and ed_b64 and bd_b64:
+            ed = base64.b64decode(ed_b64)
+            bd = base64.b64decode(bd_b64)
+            (entry_cnt,) = struct.unpack_from("<I", ed, 0)
+            entries = []
+            off = 4
+            for _ in range(entry_cnt):
+                if off + 28 > len(ed):
+                    break
+                entries.append(struct.unpack_from("<7i", ed, off))
+                off += 28
+            (bucket_cnt,) = struct.unpack_from("<I", bd, 0)
+            buckets = []
+            off = 4
+            for _ in range(bucket_cnt):
+                if off + 8 > len(bd):
+                    break
+                _do, cnt = struct.unpack_from("<ii", bd, off)
+                off += 8
+                idxs = list(struct.unpack_from(f"<{cnt}i", bd, off)) if cnt > 0 and off + 4 * cnt <= len(bd) else []
+                off += 4 * cnt
+                buckets.append(idxs)
+
+            def _resolve_bundle(dep_idx: int) -> str:
+                if 0 <= dep_idx < len(buckets):
+                    for bi in buckets[dep_idx]:
+                        if 0 <= bi < len(entries):
+                            ii = entries[bi][0]
+                            if 0 <= ii < len(iids) and iids[ii].lower().endswith(".bundle"):
+                                b = iids[ii]
+                                for marker in ("/PS5/", "/PS4/", "/StandaloneWindows64/", "/Switch/"):
+                                    if marker in b:
+                                        return "Media/StreamingAssets/aa" + marker + b.split(marker)[-1]
+                                return b.lstrip("/")
+                return ""
+
+            font_kws = ("/fonts/", "/font/", "sdf", "fonttable", ".ttf", ".otf")
+            skip_exts = (".mat", ".shader", ".shadergraph", ".png", ".tga", ".jpg", ".psd")
+            for e in entries:
+                ii, _prov, dep_i = e[0], e[1], e[2]
+                if not (0 <= ii < len(iids)):
+                    continue
+                asset = iids[ii]
+                low = asset.lower()
+                if low.endswith(".bundle") or low.endswith(skip_exts):
+                    continue
+                if "/vfx/" in low or "mask" in low:
+                    continue
+                if any(k in low for k in font_kws):
+                    bpath = _resolve_bundle(dep_i)
+                    if bpath:
+                        catalog_hits.setdefault(bpath, [])
+                        if asset not in catalog_hits[bpath]:
+                            catalog_hits[bpath].append(asset)
+
+    candidates: List[Dict[str, Any]] = []
+    seen = set()
+    for bpath, assets in sorted(catalog_hits.items()):
+        seen.add(bpath.lower())
+        candidates.append({
+            "path": bpath,
+            "source": "catalog",
+            "size": tree_sizes.get(bpath.lower()),
+            "matched_assets": assets[:20],
+            "asset_count": len(assets),
+        })
+    for th in sorted(tree_hits, key=lambda x: x["size"]):
+        if th["path"].lower() not in seen:
+            seen.add(th["path"].lower())
+            candidates.append({
+                "path": th["path"],
+                "source": "tree",
+                "size": th["size"],
+                "matched_assets": [],
+                "asset_count": 0,
+            })
+
+    return {
+        "ok": True,
+        "catalog": catalog_path,
+        "tree": tree_path,
+        "candidate_count": len(candidates),
+        "candidates": candidates,
+    }
+
+
 def patch_unity_tmp_fonts(
     asset_path: str,
     out_path: str,
@@ -473,6 +660,7 @@ def patch_unity_tmp_fonts(
     em_size_override: Optional[int] = None,
     padding_override: Optional[int] = None,
     packer: str = "lz4",
+    swizzle_mode: str = "auto",
 ) -> Dict[str, Any]:
     """
     Locate all TMP_FontAsset + Texture2D objects in `asset_path`, generate SDF atlas
@@ -526,6 +714,18 @@ def patch_unity_tmp_fonts(
         updated_textures: Dict[int, Dict[str, Any]] = {}
         tex_padding_map: Dict[int, int] = {}
 
+        # Prepare mutable buffers for any `.resS` stream subfiles inside BundleFile
+        root_file = env.file
+        is_bundle = type(root_file).__name__ == "BundleFile"
+        res_buffers: Dict[str, bytearray] = {}
+        res_orig_flags: Dict[str, int] = {}
+        if is_bundle and hasattr(root_file, "files") and isinstance(root_file.files, dict):
+            for fname, fobj in root_file.files.items():
+                if fname.endswith(".resS") and hasattr(fobj, "bytes"):
+                    res_buffers[fname] = bytearray(bytes(fobj.bytes))
+                    res_orig_flags[fname] = int(getattr(fobj, "flags", 0))
+        res_initial_lens = {k: len(v) for k, v in res_buffers.items()}
+
         for mb_obj, tree in tmp_entries:
             face_info = tree.get("m_FaceInfo") or {}
             orig_pt = int(round(float(face_info.get("m_PointSize") or 42)))
@@ -564,7 +764,12 @@ def patch_unity_tmp_fonts(
                 if file_id != 0 or tex_pid not in obj_by_pid:
                     continue
                 if tex_pid not in updated_textures:
-                    tex_res = _inject_texture2d(obj_by_pid[tex_pid], baked["png_path"])
+                    tex_res = _inject_texture2d(
+                        obj_by_pid[tex_pid],
+                        baked["png_path"],
+                        swizzle_mode=swizzle_mode,
+                        res_buffers=res_buffers,
+                    )
                     updated_textures[tex_pid] = tex_res
                     tex_padding_map[tex_pid] = padding
                 tex_results.append(updated_textures[tex_pid])
@@ -621,9 +826,16 @@ def patch_unity_tmp_fonts(
                 if _sync_material_properties(obj, updated_textures, tex_padding_map):
                     synced_materials += 1
 
+        # Commit any modified `.resS` subfile buffers back into BundleFile
+        if is_bundle and res_buffers:
+            from UnityPy.streams import EndianBinaryWriter
+            for rname, rbuf in res_buffers.items():
+                if len(rbuf) != res_initial_lens.get(rname, 0):
+                    writer = EndianBinaryWriter(bytes(rbuf))
+                    writer.flags = res_orig_flags.get(rname, 0)
+                    root_file.files[rname] = writer
+
         # Save bundle / assets
-        root_file = env.file
-        is_bundle = type(root_file).__name__ == "BundleFile"
         if is_bundle:
             packer_arg = None if packer in ("none", "raw", "") else packer
             saved_bytes = root_file.save(packer=packer_arg)
@@ -664,26 +876,45 @@ def patch_unity_tmp_fonts(
 
 def main() -> int:
     ap = argparse.ArgumentParser(
-        description="Universal Unity TMP_FontAsset SDF Forge (msdf-atlas-gen + UnityPy)"
+        description="Universal Unity TMP_FontAsset SDF Forge (msdf-atlas-gen + UnityPy + PS Swizzle)"
     )
-    ap.add_argument("asset", help="Path to Unity .bundle or .assets file")
+    ap.add_argument("asset", nargs="?", default=None, help="Path to Unity .bundle or .assets file")
     ap.add_argument(
         "--inspect",
         action="store_true",
         help="Inspect TMP_FontAsset & Texture2D metadata and TypeTree status without modifying",
     )
+    ap.add_argument(
+        "--discover",
+        action="store_true",
+        help="Discover all candidate font bundles generically from --catalog and/or --tree",
+    )
+    ap.add_argument("--catalog", default=None, help="Path to Addressables catalog.json (with --discover)")
+    ap.add_argument("--tree", default=None, help="Path to _tree.json (with --discover)")
     ap.add_argument("--out", default=None, help="Output patched .bundle/.assets path")
     ap.add_argument("--font", default=str(DEFAULT_FONT), help="Source TTF font path")
     ap.add_argument("--size", type=int, default=None, help="Override SDF em size")
     ap.add_argument("--padding", type=int, default=None, help="Override SDF padding")
     ap.add_argument("--packer", default="lz4", help="Unity bundle packer (default: lz4)")
+    ap.add_argument(
+        "--swizzle",
+        choices=["auto", "ps4", "none"],
+        default="auto",
+        help="PlayStation GNM texture swizzle mode (default: auto)",
+    )
     args = ap.parse_args()
 
-    if args.inspect:
+    if args.discover:
+        if not args.catalog and not args.tree:
+            ap.error("--discover requires --catalog and/or --tree")
+        res = discover_font_bundles(catalog_path=args.catalog, tree_path=args.tree)
+    elif args.inspect:
+        if not args.asset:
+            ap.error("asset path is required with --inspect")
         res = inspect_unity_fonts(args.asset)
     else:
-        if not args.out:
-            ap.error("--out is required unless --inspect is specified")
+        if not args.asset or not args.out:
+            ap.error("asset path and --out are required unless --inspect or --discover is specified")
         res = patch_unity_tmp_fonts(
             asset_path=args.asset,
             out_path=args.out,
@@ -691,6 +922,7 @@ def main() -> int:
             em_size_override=args.size,
             padding_override=args.padding,
             packer=args.packer,
+            swizzle_mode=args.swizzle,
         )
 
     print(json.dumps(res, ensure_ascii=False, indent=2))

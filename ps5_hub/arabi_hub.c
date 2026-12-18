@@ -617,6 +617,34 @@ typedef struct {
     uint64_t rx_end;
 } AfrModRange;
 
+static int afr_is_system_module_path(const char *path) {
+    if (!path || !path[0]) return 0;
+    return (strstr(path, "libkernel") != NULL || strstr(path, "libSce") != NULL);
+}
+
+static int afr_is_eboot_low(pid_t pid) {
+    int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
+    size_t vmsz = 0;
+    if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) != 0 || vmsz == 0) return 1;
+    void *vmbuf = malloc(vmsz);
+    if (!vmbuf) return 1;
+    int low = 1;
+    if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
+        for (const char *vp = (const char *)vmbuf; vp < (const char *)vmbuf + vmsz;) {
+            const struct kinfo_vmentry *kve = (const struct kinfo_vmentry *)vp;
+            if (kve->kve_structsize <= 0) break;
+            vp += kve->kve_structsize;
+            if (!(kve->kve_protection & KVME_PROT_EXEC)) continue;
+            if (strstr(kve->kve_path, "eboot.bin") != NULL) {
+                low = (kve->kve_start < 0x100000000ULL) ? 1 : 0;
+                break;
+            }
+        }
+    }
+    free(vmbuf);
+    return low;
+}
+
 static int afr_collect_mod_rx_ranges(
     const void *vmbuf,
     size_t vmsz,
@@ -633,6 +661,7 @@ static int afr_collect_mod_rx_ranges(
         if (!(kve->kve_protection & KVME_PROT_EXEC)) continue;
         if (kve->kve_start >= 0x700000000000ULL) continue;
         if (code_end > code_base && kve->kve_start < code_end && kve->kve_end > code_base) continue;
+        if (afr_is_system_module_path(kve->kve_path)) continue;
         int is_mod = (strstr(kve->kve_path, "eboot.bin") != NULL ||
                       strstr(kve->kve_path, ".sprx") != NULL ||
                       strstr(kve->kve_path, ".prx") != NULL ||
@@ -655,12 +684,14 @@ static int afr_is_module_data_vma(
     uint64_t data_base,
     uint64_t data_end,
     int low_addr_only,
+    int allow_anon,
     uint64_t *seg_sz_out
 ) {
     int prot = kve->kve_protection;
     if (!((prot & KVME_PROT_READ) && !(prot & KVME_PROT_EXEC))) return 0;
     if (kve->kve_start >= 0x700000000000ULL) return 0; /* Exclude Stack */
     if (low_addr_only && kve->kve_start >= 0x100000000ULL) return 0;
+    if (afr_is_system_module_path(kve->kve_path)) return 0;
 
     uint64_t seg_sz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
     if (seg_sz == 0 || seg_sz > 16ULL * 1024 * 1024) return 0;
@@ -672,8 +703,8 @@ static int afr_is_module_data_vma(
     int is_mod_seg = (strstr(kve->kve_path, "eboot.bin") != NULL ||
                       strstr(kve->kve_path, ".sprx") != NULL ||
                       strstr(kve->kve_path, ".prx") != NULL);
-    if (!is_mod_seg && kve->kve_path[0] == '\0') {
-        /* Allow COW/anonymous data/RELRO segment within 64 MB after a loaded module RX end */
+    if (!is_mod_seg && allow_anon && kve->kve_path[0] == '\0') {
+        /* Allow COW/anonymous data/RELRO segment within 64 MB after a loaded game module RX end */
         for (int mi = 0; mi < n_mods; mi++) {
             if (kve->kve_start >= mods[mi].rx_end &&
                 kve->kve_start <= mods[mi].rx_end + (64ULL * 1024ULL * 1024ULL)) {
@@ -682,7 +713,7 @@ static int afr_is_module_data_vma(
             }
         }
     }
-    if (!is_mod_seg) return 0; /* Reject Heap and unknown regions */
+    if (!is_mod_seg) return 0; /* Reject Heap, system libs, and unknown regions */
     if (seg_sz_out) *seg_sz_out = seg_sz;
     return 1;
 }
@@ -791,7 +822,7 @@ static int afr_alloc_wx_pages(
                     if (kve->kve_structsize <= 0) break;
                     vp += kve->kve_structsize;
                     uint64_t seg_sz = 0;
-                    if (!afr_is_module_data_vma(kve, mods, n_mods, 0, 0, 0, 0, 0, &seg_sz)) continue;
+                    if (!afr_is_module_data_vma(kve, mods, n_mods, 0, 0, 0, 0, 0, 1, &seg_sz)) continue;
                     for (uint64_t off = 0; off < seg_sz && best_prio > 0; off += CHUNK_BUF_SIZE) {
                         size_t to_rd = CHUNK_BUF_SIZE;
                         if (off + to_rd > seg_sz) to_rd = (size_t)(seg_sz - off);
@@ -1392,7 +1423,7 @@ static int afr_scan_and_patch_got(
     uint64_t stub_code, size_t stub_code_sz,
     uint64_t stub_data, size_t stub_data_sz,
     const uint64_t orig_funcs[AFR_NUM_FUNCS],
-    int low_addr_only, int already_patched_count
+    int low_addr_only, int allow_anon, int already_patched_count
 ) {
     if (stub_code == 0 || stub_code_sz == 0) return 0;
 
@@ -1434,7 +1465,7 @@ static int afr_scan_and_patch_got(
                     vp += kve->kve_structsize;
                     int prot = kve->kve_protection;
                     uint64_t seg_sz = 0;
-                    if (!afr_is_module_data_vma(kve, mods, n_mods, code_base, code_end, data_base, data_end, low_addr_only, &seg_sz)) continue;
+                    if (!afr_is_module_data_vma(kve, mods, n_mods, code_base, code_end, data_base, data_end, low_addr_only, allow_anon, &seg_sz)) continue;
 
                     for (uint64_t off = 0; off < seg_sz && n_targets < max_new; off += CHUNK_BUF_SIZE) {
                         size_t to_rd = CHUNK_BUF_SIZE;
@@ -1480,14 +1511,10 @@ static int afr_scan_and_patch_got(
             if (kernel_mprotect(pid, (intptr_t)page_base, 0x4000, targets[i].prot | KVME_PROT_WRITE) != 0 &&
                 kernel_set_vmem_protection(pid, (intptr_t)page_base, 0x4000, targets[i].prot | KVME_PROT_WRITE) != 0)
                 continue;
+            /* Keep PROT_READ|PROT_WRITE (non-EXEC, W^X safe) to prevent SIGSEGV races with rtld/boot threads */
         }
         if (mdbg_copyin(pid, &targets[i].stub_addr, (intptr_t)targets[i].got_addr, 8) == 0) {
             patched++;
-        }
-        if (need_prot) {
-            if (kernel_mprotect(pid, (intptr_t)page_base, 0x4000, targets[i].prot) != 0) {
-                kernel_set_vmem_protection(pid, (intptr_t)page_base, 0x4000, targets[i].prot);
-            }
         }
     }
     free(targets);
@@ -1639,7 +1666,7 @@ static int afr_install_hooks(
     int patched = afr_scan_and_patch_got(
         pid, stub_code, (size_t)AFR_STUB_CODE_SIZE,
         stub_data, (size_t)AFR_STUB_DATA_SIZE,
-        orig_funcs, low_addr_only, 0
+        orig_funcs, low_addr_only, 1, 0
     );
     afr_trace("hook: done patched=%d", patched);
 
@@ -1738,11 +1765,12 @@ static void *afr_watcher_thread(void *arg) {
                         pthread_mutex_lock(&g_afr_lock);
                         cur_total = g_afr_hooks_installed;
                         pthread_mutex_unlock(&g_afr_lock);
+                        int stage_low = afr_is_eboot_low(last_hooked_pid);
                         int added = afr_scan_and_patch_got(
                             last_hooked_pid,
                             cached_stub_code, cached_stub_size,
                             cached_stub_data, cached_data_size,
-                            cached_orig_funcs, 0, cur_total);
+                            cached_orig_funcs, stage_low, 0, cur_total);
                         if (added > 0) {
                             pthread_mutex_lock(&g_afr_lock);
                             g_afr_hooks_installed += added;
@@ -1873,7 +1901,7 @@ static void *afr_watcher_thread(void *arg) {
                         int n = afr_scan_and_patch_got(
                             pid, cached_stub_code, cached_stub_size,
                             cached_stub_data, cached_data_size,
-                            cached_orig_funcs, 1, 0);
+                            cached_orig_funcs, 1, 1, 0);
                         if (n > 0) {
                             pthread_mutex_lock(&g_afr_lock);
                             g_afr_hooked_pid = pid;
