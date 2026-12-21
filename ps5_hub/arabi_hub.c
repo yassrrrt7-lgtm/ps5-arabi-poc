@@ -46,7 +46,7 @@
 #define ARABI_HUB_VERSION "v8.1-afr"
 #endif
 #ifndef ARABI_HUB_BUILD
-#define ARABI_HUB_BUILD 118
+#define ARABI_HUB_BUILD 119
 #endif
 
 static char g_tunnel_host[128] = "141.147.135.41";
@@ -732,6 +732,8 @@ static void afr_run_sandbox_probe(const char *tid) {
     }
 }
 
+#define AFR_BOOT_STATE_MAGIC 0xA4F119B00757A7E1ULL
+
 /* ---- Strict W^X Split Arena Allocator (stub_code=RX only, stub_data=RW only; zero .rodata RWX) ---- */
 typedef struct __attribute__((packed)) {
     uint64_t state;      /* +0x00: 0=idle, 1=busy, 2=done */
@@ -741,7 +743,7 @@ typedef struct __attribute__((packed)) {
     uint64_t call_count; /* +0x20: atomic entry counter */
     uint64_t arena_size; /* +0x28: actual allocated arena size */
     uint64_t req_size;   /* +0x30: requested mmap size (read dynamically from RW state page) */
-    uint64_t reserved;   /* +0x38..0x3F (total 64 bytes) */
+    uint64_t magic;      /* +0x38: 64-bit integrity sentinel (AFR_BOOT_STATE_MAGIC) */
 } AfrBootstrapState;
 _Static_assert(sizeof(AfrBootstrapState) == 64, "AfrBootstrapState must be 64 bytes");
 
@@ -997,17 +999,23 @@ static int afr_alloc_wx_pages(
     char layout_err[256] = "";
     uint64_t boot_code_va = 0, boot_code_slack = 0, boot_state_va = 0, boot_state_slack = 0;
     int boot_needs_rx = 0;
+    const char *code_src = "none";
+    const char *state_src = "none";
 
     afr_trace("wx: find_eboot_layout pid=%d", (int)pid);
     if (synapse_find_eboot_layout(pid, &mapbase, &ehdr, phdrs, &first_vaddr, &from_file, layout_err, sizeof(layout_err)) == 0) {
-        afr_trace("wx: scan_eboot_slacks");
-        synapse_scan_eboot_slacks(pid, mapbase, &ehdr, phdrs, first_vaddr, from_file,
-                                  &boot_code_va, &boot_needs_rx, &boot_code_slack,
-                                  &boot_state_va, &boot_state_slack);
+        afr_trace("wx: scan_eboot_slacks from_file=%d", from_file);
+        if (from_file) {
+            synapse_scan_eboot_slacks(pid, mapbase, &ehdr, phdrs, first_vaddr, from_file,
+                                      &boot_code_va, &boot_needs_rx, &boot_code_slack,
+                                      &boot_state_va, &boot_state_slack);
+            if (boot_code_va != 0) code_src = "eboot_memsz";
+            if (boot_state_va != 0) state_src = "eboot_memsz";
+        }
     }
     free(phdrs);
     if (boot_code_va == 0 || boot_state_va == 0) {
-        afr_trace("wx: scan_elf_slacks_fallback");
+        afr_trace("wx: scan_elf_slacks_tier2");
         int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
         size_t vmsz = 0;
         if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) == 0 && vmsz > 0) {
@@ -1020,9 +1028,13 @@ static int afr_alloc_wx_pages(
                         vp += kve->kve_structsize;
                         if ((kve->kve_start & 0x3FFFULL) != 0) continue;
                         if (!(kve->kve_protection & KVME_PROT_READ)) continue;
+                        if (afr_is_system_module_path(kve->kve_path)) continue;
+                        uint64_t prev_c = boot_code_va, prev_s = boot_state_va;
                         synapse_scan_elf_slacks(pid, kve->kve_start,
                                                 &boot_code_va, &boot_needs_rx, &boot_code_slack,
                                                 &boot_state_va, &boot_state_slack);
+                        if (prev_c == 0 && boot_code_va != 0) code_src = "elf_memsz";
+                        if (prev_s == 0 && boot_state_va != 0) state_src = "elf_memsz";
                     }
                 }
                 free(vmbuf);
@@ -1153,18 +1165,32 @@ static int afr_alloc_wx_pages(
     }
 
     uint64_t first_got = (n_cands > 0) ? cands[0].got_addr : 0;
-    afr_trace("wx: prereq code=0x%llx state=0x%llx cands=%d first_got=0x%llx",
-              (unsigned long long)boot_code_va, (unsigned long long)boot_state_va,
-              n_cands, (unsigned long long)first_got);
+    uint64_t t_gate_ms = 0;
+    synapse_note_seen_pid(pid, &t_gate_ms);
+    afr_trace("wx: prereq from_file=%d code=0x%llx(%s) state=0x%llx(%s) cands=%d first_got=0x%llx t_ms=%llu",
+              from_file,
+              (unsigned long long)boot_code_va, code_src,
+              (unsigned long long)boot_state_va, state_src,
+              n_cands, (unsigned long long)first_got,
+              (unsigned long long)t_gate_ms);
 
     if (boot_code_va == 0 || boot_state_va == 0 || n_cands == 0) {
-        snprintf(err_out, err_sz, "wx arena prereq missing code=0x%llx state=0x%llx cands=%d",
-                 (unsigned long long)boot_code_va, (unsigned long long)boot_state_va, n_cands);
+        snprintf(err_out, err_sz, "wx arena prereq missing from_file=%d code=0x%llx(%s) state=0x%llx(%s) cands=%d",
+                 from_file, (unsigned long long)boot_code_va, code_src,
+                 (unsigned long long)boot_state_va, state_src, n_cands);
+        return -2;
+    }
+    /* Safe startup pacing (#119): while < 500ms since PID first seen, wait cleanly (-2) if
+     * eboot headers weren't ready from file yet or candidate count is still low (< 10).
+     * After 500ms, proceed with any cands >= 1 as long as mathematical p_memsz slack exists. */
+    if ((from_file == 0 || n_cands < 10) && t_gate_ms < 500ULL) {
+        snprintf(err_out, err_sz, "wx early-boot wait (from_file=%d, cands=%d, t_ms=%llu)",
+                 from_file, n_cands, (unsigned long long)t_gate_ms);
         return -2;
     }
     if (!synapse_verify_rw_state_va(pid, &boot_state_va, &boot_state_slack)) {
-        snprintf(err_out, err_sz, "boot state_va outside RW vmmap");
-        return -1;
+        snprintf(err_out, err_sz, "boot state_va outside RW vmmap (%s)", state_src);
+        return -2;
     }
 
     /* Write candidate- & pass-invariant bootstrapper ONCE and lock boot_pg to RX ONCE
@@ -1220,6 +1246,7 @@ static int afr_alloc_wx_pages(
             st_init.mmap_addr = mmap_addr;
             st_init.orig_func = orig_func_va;
             st_init.req_size  = (uint64_t)req_sz;
+            st_init.magic     = AFR_BOOT_STATE_MAGIC;
 
             /* Only update RW boot_state_va; boot_code_va stays strictly RX untouched. */
             if (mdbg_copyin(pid, &st_init, (intptr_t)boot_state_va, sizeof(st_init)) != 0 ||
@@ -1235,12 +1262,14 @@ static int afr_alloc_wx_pages(
 
             AfrBootstrapState st_cur;
             memset(&st_cur, 0, sizeof(st_cur));
+            st_cur.magic = AFR_BOOT_STATE_MAGIC;
             struct timespec t_start, t_now;
             clock_gettime(CLOCK_MONOTONIC, &t_start);
             for (;;) {
                 usleep(2000);
                 if (!synapse_is_pid_alive(pid)) break;
-                if (mdbg_copyout(pid, (intptr_t)boot_state_va, &st_cur, sizeof(st_cur)) == 0 && st_cur.state == 2) break;
+                if (mdbg_copyout(pid, (intptr_t)boot_state_va, &st_cur, sizeof(st_cur)) == 0 &&
+                    (st_cur.magic != AFR_BOOT_STATE_MAGIC || st_cur.state == 2)) break;
                 clock_gettime(CLOCK_MONOTONIC, &t_now);
                 long elapsed_ms = (t_now.tv_sec - t_start.tv_sec) * 1000L + (t_now.tv_nsec - t_start.tv_nsec) / 1000000L;
                 if (elapsed_ms >= max_wait_ms) break;
@@ -1287,7 +1316,8 @@ static int afr_alloc_wx_pages(
                     for (;;) {
                         usleep(1000);
                         if (!synapse_is_pid_alive(pid)) break;
-                        if (mdbg_copyout(pid, (intptr_t)boot_state_va, &st_cur, sizeof(st_cur)) == 0 && st_cur.state == 2) break;
+                        if (mdbg_copyout(pid, (intptr_t)boot_state_va, &st_cur, sizeof(st_cur)) == 0 &&
+                    (st_cur.magic != AFR_BOOT_STATE_MAGIC || st_cur.state == 2)) break;
                         clock_gettime(CLOCK_MONOTONIC, &tw1);
                         long wms = (tw1.tv_sec - tw0.tv_sec) * 1000L + (tw1.tv_nsec - tw0.tv_nsec) / 1000000L;
                         if (wms >= 1500L) break;
@@ -1298,12 +1328,23 @@ static int afr_alloc_wx_pages(
             uint64_t t_pass_ms = 0;
             synapse_note_seen_pid(pid, &t_pass_ms);
 
-            if (synapse_is_pid_alive(pid) && st_cur.state == 2 &&
+            /* Magic integrity guard (#119): abort immediately if foreign write altered boot_state_va. */
+            if (synapse_is_pid_alive(pid) && st_cur.magic != AFR_BOOT_STATE_MAGIC) {
+                afr_trace("wx: magic_mismatch pass=%d name=%s got_magic=0x%llx state=%u arena=0x%llx keep_rx=1 t_ms=%llu",
+                          pass, cand_name, (unsigned long long)st_cur.magic,
+                          (unsigned)st_cur.state, (unsigned long long)st_cur.arena_base,
+                          (unsigned long long)t_pass_ms);
+                snprintf(err_out, err_sz, "wx boot_state magic_mismatch (pass=%d, %s)", pass, cand_name);
+                return -1;
+            }
+
+            if (synapse_is_pid_alive(pid) &&
+                st_cur.magic == AFR_BOOT_STATE_MAGIC &&
+                st_cur.call_count > 0 &&
+                st_cur.state == 2 &&
+                st_cur.arena_base >= 0x10000000ULL &&
+                (st_cur.arena_base & 0x3FFFULL) == 0 &&
                 synapse_is_arena_in_vmmap(pid, st_cur.arena_base, (uint64_t)req_sz)) {
-                if ((st_cur.arena_base & 0x3FFFULL) != 0) {
-                    snprintf(err_out, err_sz, "allocated page not 16KB aligned: 0x%llx", (unsigned long long)st_cur.arena_base);
-                    return -1;
-                }
                 if (pass == 0) {
                     alloc_code = st_cur.arena_base;
                     *code_va_out = alloc_code;
@@ -3566,6 +3607,7 @@ static int synapse_is_proc_ready(pid_t pid, char *reason_out, size_t reason_sz) 
 }
 
 static int synapse_verify_rw_state_va(pid_t pid, uint64_t *state_va_io, uint64_t *state_slack_io) {
+    (void)state_slack_io;
     int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
     size_t vmsz = 0;
     if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) != 0 || vmsz == 0) return 0;
@@ -3586,30 +3628,8 @@ static int synapse_verify_rw_state_va(pid_t pid, uint64_t *state_va_io, uint64_t
                 }
             }
         }
-        if (!ok) {
-            /* Fallback: find a prot==3 (RW) segment whose last 64 bytes are zeroed */
-            for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz;) {
-                struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
-                if (kve->kve_structsize <= 0) break;
-                vp += kve->kve_structsize;
-                if (kve->kve_protection != (KVME_PROT_READ | KVME_PROT_WRITE)) continue;
-                if (kve->kve_end <= kve->kve_start || (kve->kve_end - kve->kve_start) < 4096ULL) continue;
-                uint64_t tail_va = (kve->kve_end - 64ULL) & ~15ULL;
-                uint8_t zchk[64];
-                if (mdbg_copyout(pid, (intptr_t)tail_va, zchk, sizeof(zchk)) == 0) {
-                    int all_zero = 1;
-                    for (size_t zi = 0; zi < sizeof(zchk); zi++) {
-                        if (zchk[zi] != 0) { all_zero = 0; break; }
-                    }
-                    if (all_zero) {
-                        *state_va_io = tail_va;
-                        *state_slack_io = kve->kve_end - tail_va;
-                        ok = 1;
-                        break;
-                    }
-                }
-            }
-        }
+        /* Strictly NO zero-tail fallback on arbitrary RW segments (#119):
+         * state_va must come from verified mathematical PT_LOAD p_memsz slack. */
     }
     free(vmbuf);
     if (!ok) return 0;
@@ -3915,7 +3935,7 @@ static int synapse_find_eboot_layout(
     return 0;
 }
 
-static void synapse_tail_pad_scan(
+static __attribute__((unused)) void synapse_tail_pad_scan(
     pid_t game_pid, uint64_t seg_start, uint64_t seg_end,
     uint64_t min_bytes, int allow_cc,
     uint64_t *va_out, uint64_t *slack_out
@@ -3979,18 +3999,10 @@ static void synapse_scan_eboot_slacks(
         }
     }
 
-    /* Tail padding scan fallback for .text (0x00/0xCC) and .data/.bss (0x00) */
-    for (int i = 0; i < eh->e_phnum; i++) {
-        if (phdrs[i].p_type != PT_LOAD || phdrs[i].p_memsz == 0) continue;
-        uint64_t seg_va = mod_base + (phdrs[i].p_vaddr - first_vaddr);
-        uint64_t page_end = (seg_va + phdrs[i].p_memsz + (SYNAPSE_PAGE_SIZE - 1ULL)) & ~(SYNAPSE_PAGE_SIZE - 1ULL);
-        if (*code_va_out == 0 && (phdrs[i].p_flags & PF_R) && (phdrs[i].p_flags & PF_X) && !(phdrs[i].p_flags & PF_W)) {
-            synapse_tail_pad_scan(game_pid, seg_va, page_end, SYNAPSE_CODE_MIN_SLACK, 1, code_va_out, code_slack_out);
-            if (*code_va_out) *code_needs_rx_out = 0;
-        }
-        if (*state_va_out == 0 && !from_file && (phdrs[i].p_flags & PF_R) && (phdrs[i].p_flags & PF_W)) {
-            synapse_tail_pad_scan(game_pid, seg_va, page_end, SYNAPSE_STATE_MIN_SLACK, 0, state_va_out, state_slack_out);
-        }
+    /* NEVER guess .text/.bss via zero-byte tail scanning when !from_file (#119):
+     * code_va and state_va must come strictly from real PT_LOAD p_memsz slack. */
+    if (!from_file) {
+        return;
     }
 
     if (*code_va_out == 0 && from_file) {
