@@ -55,6 +55,8 @@ class PS5ReverseBridge:
         self.connected = False
         self.title_id = ""
         self.ps5_ip = ""
+        self.hub_version = ""
+        self.hub_build = 0
         self.tree: Dict[str, int] = {}  # "/rel/path" -> size (bytes), -1 for dir
         self.dirs: Dict[str, List[str]] = {"/": []}
         self.pkg_files: Dict[str, int] = {}  # "/app.pkg", "/patch.pkg" -> size (bytes)
@@ -114,6 +116,10 @@ class PS5ReverseBridge:
                 resp, _ = self._rpc({"cmd": "PING"})
                 if not resp.get("ok"):
                     raise ConnectionError("PS5 PING failed")
+                if "version" in resp:
+                    self.hub_version = str(resp.get("version") or "")
+                if "build" in resp:
+                    self.hub_build = int(resp.get("build") or 0)
             except Exception:
                 self._close_active_socket()
 
@@ -148,6 +154,8 @@ class PS5ReverseBridge:
                     self.connected = True
                     self.title_id = new_title
                     self.ps5_ip = hello.get("ip", addr[0])
+                    self.hub_version = str(hello.get("version") or "")
+                    self.hub_build = int(hello.get("build") or 0)
                     self.last_seen = time.time()
                     if is_idle:
                         self.tree = {}
@@ -760,6 +768,13 @@ class PS5ReverseBridge:
             raise RuntimeError(resp.get("error", "فشل AFR_HOOK"))
         return resp
 
+    def afr_watchdog_clear(self, title_id: str = "") -> dict:
+        """Clear AFR auto-quarantine watchdog and attempt lock on the connected PS5."""
+        resp, _ = self._rpc({"cmd": "AFR_WATCHDOG_CLEAR", "title_id": (title_id or "").strip()})
+        if not resp.get("ok"):
+            raise RuntimeError(resp.get("error", "فشل AFR_WATCHDOG_CLEAR"))
+        return resp
+
     def dump_eboot_mem(self, title_id: str = "") -> dict:
         """Gate 1: Stream decrypted eboot.bin PT_LOAD segments from PS5 memory into workspace/<TITLE_ID>_synapse/."""
         with self._lock:
@@ -1018,6 +1033,8 @@ class PS5ReverseBridge:
             "connected": self.connected,
             "title_id": self.title_id,
             "ps5_ip": self.ps5_ip,
+            "hub_version": self.hub_version,
+            "hub_build": self.hub_build,
             "files_indexed": sum(1 for v in self.tree.values() if v >= 0),
             "bytes_pulled": self.bytes_pulled,
             "bytes_pushed": self.bytes_pushed,

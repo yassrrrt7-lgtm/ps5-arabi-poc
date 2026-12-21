@@ -30,7 +30,7 @@ jobs:
         run: |
           SDK_DIR=$(dirname $(dirname $(find /tmp/ps5sdk -name prospero.mk | head -n 1)))
           echo "SDK_DIR=$SDK_DIR"
-          make -C ps5_hub PS5_PAYLOAD_SDK="$SDK_DIR"
+          make -C ps5_hub PS5_PAYLOAD_SDK="$SDK_DIR" EXTRA_CFLAGS="-DARABI_HUB_BUILD=${{ github.run_number }}"
           ls -lh ps5_hub/arabi_hub.elf
 
       - name: Upload arabi_hub.elf Artifact

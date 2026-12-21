@@ -1710,6 +1710,15 @@ async def api_ps5_afr_hook(body: dict = None):
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@app.post("/api/ps5/afr_watchdog_clear")
+async def api_ps5_afr_watchdog_clear(body: dict = None):
+    try:
+        tid = (body or {}).get("title_id", "") if isinstance(body, dict) else ""
+        return await asyncio.to_thread(bridge.afr_watchdog_clear, tid)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.post("/api/ps5/dump_eboot")
 async def api_ps5_dump_eboot(body: dict = None):
     try:
