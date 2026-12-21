@@ -42,14 +42,14 @@ BIDI_CTRL_RE = re.compile(r"[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]")
 #   - {var}, {0}, {var:plural:a|b} (nested single-brace placeholders)
 #   - <...> (Rich Text / HTML / XML / TMP tags including <color=...>, </color>, <sprite=...>, <br>)
 #   - printf specifiers (%s, %d, %1$d, %.2f, %%)
-#   - $1, $2 positional vars
+#   - $1..$9 positional vars (excludes currency prices like $49.95, $5.00, $10)
 #   - [BTN] / [ICON] bracket tags
 TOKEN_RE = re.compile(
     r"(~[^~\r\n]{1,40}~"
     r"|\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}"
     r"|<[^>]+>"
     r"|%(?:\d+\$)?[+-]?(?:\d+)?(?:\.\d+)?[diuoxXfFeEgGaAcspn%]"
-    r"|\$\d+"
+    r"|\$[1-9](?!\d|\.\d)"
     r"|\[[A-Za-z0-9_:\-]+\])"
 )
 CRITICAL_PRINTF_RE = re.compile(r"%(?:\d+\$)?[+-]?(?:\d+)?(?:\.\d+)?[diuoxXfFeEgGaAcspn]")

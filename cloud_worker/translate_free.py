@@ -42,6 +42,19 @@ from arabi_shaper import TOKEN_RE as UNIFIED_TOKEN_RE  # noqa: E402
 # Explicit line-break / escape tokens checked alongside unified TOKEN_RE
 NEWLINE_TOKEN_RE = re.compile(r"(\\r\\n|\\n|\\r|\r\n|\n)")
 
+# Generic technical identifier guard: single token with underscore and identifier chars only
+# (e.g. Boss_Packmore, ID_Name, UI_BTN_CONFIRM) — never translate!
+TECH_UNDERSCORE_ID_RE = re.compile(r"^[A-Za-z0-9.\-:/]*_[A-Za-z0-9_.\-:/]*$")
+
+
+def is_technical_identifier(text: str) -> bool:
+    """Return True for technical ASCII identifiers containing `_` with no whitespace."""
+    s = str(text or "").strip()
+    if not s or any(ch.isspace() for ch in s):
+        return False
+    # Do not treat pure placeholder tokens like {action_name} as raw text IDs needing skip
+    return bool(TECH_UNDERSCORE_ID_RE.match(s))
+
 DEFAULT_MODEL = "gemini-3.5-flash-lite"
 DEFAULT_FALLBACK_MODEL = "gemini-3.1-flash-lite-preview"
 ARABI_ENV_PATH = Path.home() / ".arabi_env.json"
@@ -244,10 +257,13 @@ def build_dedup_plan(
                     merged[k] = text_to_ar[text]
 
     pending_groups: Dict[str, List[Tuple[str, str]]] = defaultdict(list)
+    skipped_tech_ids = 0
     for text, keys in text_to_keys.items():
         if text in text_to_ar:
             continue
-        if not text.strip():
+        if not text.strip() or is_technical_identifier(text):
+            if is_technical_identifier(text):
+                skipped_tech_ids += len(keys)
             for k in keys:
                 merged[k] = text
             continue
@@ -269,6 +285,7 @@ def build_dedup_plan(
             "unique_strings": unique_total,
             "duplicate_keys_saved": saved_duplicates,
             "already_translated_keys": len(merged),
+            "skipped_tech_ids": skipped_tech_ids,
             "pending_unique_strings": pending_unique,
             "table_count": len(pending_groups) if pending_groups else len({infer_table_name(k, table_map) for k in src}),
             "tables": {t: len(items) for t, items in sorted(pending_groups.items())},
