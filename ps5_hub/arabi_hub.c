@@ -45,7 +45,7 @@
 #define ARABI_HUB_VERSION "v8.1-afr"
 #endif
 #ifndef ARABI_HUB_BUILD
-#define ARABI_HUB_BUILD 115
+#define ARABI_HUB_BUILD 116
 #endif
 
 static char g_tunnel_host[128] = "141.147.135.41";
@@ -612,14 +612,138 @@ static void afr_run_sandbox_probe(const char *tid) {
 
 /* ---- Strict W^X Split Arena Allocator (stub_code=RX only, stub_data=RW only; zero .rodata RWX) ---- */
 typedef struct __attribute__((packed)) {
-    uint64_t state;
-    uint64_t arena_base;
-    uint64_t mmap_addr;
-    uint64_t orig_func;
-    uint64_t call_count;
-    uint64_t arena_size;
-    uint64_t reserved[2];
+    uint64_t state;      /* +0x00: 0=idle, 1=busy, 2=done */
+    uint64_t arena_base; /* +0x08: mmap result */
+    uint64_t mmap_addr;  /* +0x10: libkernel mmap address */
+    uint64_t orig_func;  /* +0x18: original GOT target (read dynamically from RW state page) */
+    uint64_t call_count; /* +0x20: atomic entry counter */
+    uint64_t arena_size; /* +0x28: actual allocated arena size */
+    uint64_t req_size;   /* +0x30: requested mmap size (read dynamically from RW state page) */
+    uint64_t reserved;   /* +0x38..0x3F (total 64 bytes) */
 } AfrBootstrapState;
+_Static_assert(sizeof(AfrBootstrapState) == 64, "AfrBootstrapState must be 64 bytes");
+
+/* Candidate- & pass-invariant bootstrapper: reads orig_func ([r11+0x18]),
+ * mmap_addr ([r11+0x10]), and req_size ([r11+0x30]) dynamically from RW state_va
+ * so boot_code_va is written once and locked PROT_READ|PROT_EXEC once without
+ * ever stripping PROT_EXEC during candidate rotation. */
+static size_t afr_build_bootstrapper(uint8_t *out, uint64_t state_va) {
+    uint32_t prot_rw = (uint32_t)(PROT_READ | PROT_WRITE);
+    uint32_t map_flags = (uint32_t)(MAP_PRIVATE | MAP_ANON);
+    size_t p = 0;
+
+    /* movabs r11, state_va */
+    out[p++] = 0x49; out[p++] = 0xBB;
+    memcpy(out + p, &state_va, 8); p += 8;
+    /* lock inc qword ptr [r11 + 0x20] */
+    out[p++] = 0xF0; out[p++] = 0x49; out[p++] = 0xFF; out[p++] = 0x43; out[p++] = 0x20;
+    /* cmp qword ptr [r11], 0 */
+    out[p++] = 0x49; out[p++] = 0x83; out[p++] = 0x3B; out[p++] = 0x00;
+    /* jne fast_exit (+17) */
+    out[p++] = 0x75; out[p++] = 0x11;
+    /* push rax */
+    out[p++] = 0x50;
+    /* xor eax, eax */
+    out[p++] = 0x31; out[p++] = 0xC0;
+    /* mov r10d, 1 */
+    out[p++] = 0x41; out[p++] = 0xBA;
+    out[p++] = 0x01; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x00;
+    /* lock cmpxchg qword ptr [r11], r10 */
+    out[p++] = 0xF0; out[p++] = 0x4D; out[p++] = 0x0F; out[p++] = 0xB1; out[p++] = 0x13;
+    /* je winner (+5) */
+    out[p++] = 0x74; out[p++] = 0x05;
+    /* pop rax */
+    out[p++] = 0x58;
+    /* fast_exit: jmp qword ptr [r11 + 0x18] */
+    out[p++] = 0x41; out[p++] = 0xFF; out[p++] = 0x63; out[p++] = 0x18;
+
+    /* winner: (RSP is 16-byte aligned from push rax) */
+    out[p++] = 0x57; /* push rdi */
+    out[p++] = 0x56; /* push rsi */
+    out[p++] = 0x52; /* push rdx */
+    out[p++] = 0x51; /* push rcx */
+    out[p++] = 0x41; out[p++] = 0x50; /* push r8 */
+    out[p++] = 0x41; out[p++] = 0x51; /* push r9 */
+    out[p++] = 0x41; out[p++] = 0x53; /* push r11 */
+    out[p++] = 0x48; out[p++] = 0x83; out[p++] = 0xEC; out[p++] = 0x08; /* sub rsp, 8 */
+
+    /* mov esi, dword ptr [r11 + 0x30] (dynamic req_size from RW state_va) */
+    out[p++] = 0x41; out[p++] = 0x8B; out[p++] = 0x73; out[p++] = 0x30;
+
+    size_t retry_off = p;
+    /* mov dword ptr [rsp], esi */
+    out[p++] = 0x89; out[p++] = 0x34; out[p++] = 0x24;
+    /* xor edi, edi */
+    out[p++] = 0x31; out[p++] = 0xFF;
+    /* mov edx, PROT_READ|PROT_WRITE */
+    out[p++] = 0xBA; memcpy(out + p, &prot_rw, 4); p += 4;
+    /* mov ecx, MAP_PRIVATE|MAP_ANON */
+    out[p++] = 0xB9; memcpy(out + p, &map_flags, 4); p += 4;
+    /* mov r8, -1 */
+    out[p++] = 0x49; out[p++] = 0xC7; out[p++] = 0xC0;
+    out[p++] = 0xFF; out[p++] = 0xFF; out[p++] = 0xFF; out[p++] = 0xFF;
+    /* xor r9d, r9d */
+    out[p++] = 0x45; out[p++] = 0x31; out[p++] = 0xC9;
+    /* mov r11, [rsp + 8] */
+    out[p++] = 0x4C; out[p++] = 0x8B; out[p++] = 0x5C; out[p++] = 0x24; out[p++] = 0x08;
+    /* mov rax, [r11 + 0x10] */
+    out[p++] = 0x49; out[p++] = 0x8B; out[p++] = 0x43; out[p++] = 0x10;
+    /* call rax */
+    out[p++] = 0xFF; out[p++] = 0xD0;
+    /* mov esi, dword ptr [rsp] */
+    out[p++] = 0x8B; out[p++] = 0x34; out[p++] = 0x24;
+    /* cmp rax, -1 */
+    out[p++] = 0x48; out[p++] = 0x83; out[p++] = 0xF8; out[p++] = 0xFF;
+    /* jne got_arena */
+    out[p++] = 0x75;
+    size_t jne_got_arena_disp = p++;
+    /* shr esi, 1 */
+    out[p++] = 0xD1; out[p++] = 0xEE;
+    /* cmp esi, 0x01000000 (16 MB -> skip to 8 MB) */
+    out[p++] = 0x81; out[p++] = 0xFE; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x01;
+    /* jne +2 */
+    out[p++] = 0x75; out[p++] = 0x02;
+    /* shr esi, 1 */
+    out[p++] = 0xD1; out[p++] = 0xEE;
+
+    /* cmp esi, 0x00080000 (512 KB) */
+    out[p++] = 0x81; out[p++] = 0xFE; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x08; out[p++] = 0x00;
+    /* jae retry_mmap */
+    out[p++] = 0x73;
+    {
+        int disp = (int)retry_off - (int)(p + 1);
+        out[p++] = (uint8_t)disp;
+    }
+    /* xor esi, esi */
+    out[p++] = 0x31; out[p++] = 0xF6;
+
+    /* got_arena: */
+    out[jne_got_arena_disp] = (uint8_t)(p - (jne_got_arena_disp + 1));
+    /* mov r11, [rsp + 8] */
+    out[p++] = 0x4C; out[p++] = 0x8B; out[p++] = 0x5C; out[p++] = 0x24; out[p++] = 0x08;
+    /* mov [r11 + 0x08], rax */
+    out[p++] = 0x49; out[p++] = 0x89; out[p++] = 0x43; out[p++] = 0x08;
+    /* mov [r11 + 0x28], rsi */
+    out[p++] = 0x49; out[p++] = 0x89; out[p++] = 0x73; out[p++] = 0x28;
+    /* mov qword ptr [r11], 2 */
+    out[p++] = 0x49; out[p++] = 0xC7; out[p++] = 0x03;
+    out[p++] = 0x02; out[p++] = 0x00; out[p++] = 0x00; out[p++] = 0x00;
+
+    /* add rsp, 8 */
+    out[p++] = 0x48; out[p++] = 0x83; out[p++] = 0xC4; out[p++] = 0x08;
+    out[p++] = 0x41; out[p++] = 0x5B; /* pop r11 */
+    out[p++] = 0x41; out[p++] = 0x59; /* pop r9 */
+    out[p++] = 0x41; out[p++] = 0x58; /* pop r8 */
+    out[p++] = 0x59; /* pop rcx */
+    out[p++] = 0x5A; /* pop rdx */
+    out[p++] = 0x5E; /* pop rsi */
+    out[p++] = 0x5F; /* pop rdi */
+    out[p++] = 0x58; /* pop rax */
+    /* jmp qword ptr [r11 + 0x18] */
+    out[p++] = 0x41; out[p++] = 0xFF; out[p++] = 0x63; out[p++] = 0x18;
+
+    return p;
+}
 
 /* ---- Shared Module-Only VMA Filter (excludes Stack, distant Heap, stub_code, stub_data) ---- */
 typedef struct {
@@ -921,7 +1045,20 @@ static int afr_alloc_wx_pages(
         return -1;
     }
 
+    /* Write candidate- & pass-invariant bootstrapper ONCE and lock boot_pg to RX ONCE
+     * before patching any GOT slot. Never strip PROT_EXEC during candidate rotation. */
     intptr_t boot_pg = (intptr_t)(boot_code_va & ~0x3FFFULL);
+    uint8_t boot[192];
+    memset(boot, 0xCC, sizeof(boot));
+    size_t boot_len = afr_build_bootstrapper(boot, boot_state_va);
+    if (boot_len == 0 || boot_len > sizeof(boot)) {
+        snprintf(err_out, err_sz, "invalid bootstrapper size=%zu", boot_len);
+        return -1;
+    }
+    if (mdbg_copyin(pid, boot, (intptr_t)boot_code_va, boot_len) != 0) {
+        snprintf(err_out, err_sz, "boot_code initial copyin failed");
+        return -1;
+    }
     if (boot_needs_rx) {
         if (kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ | PROT_EXEC) != 0 &&
             kernel_mprotect(pid, boot_pg, 0x4000, PROT_READ | PROT_EXEC) != 0) {
@@ -960,21 +1097,13 @@ static int afr_alloc_wx_pages(
             memset(&st_init, 0, sizeof(st_init));
             st_init.mmap_addr = mmap_addr;
             st_init.orig_func = orig_func_va;
+            st_init.req_size  = (uint64_t)req_sz;
 
-            uint8_t boot[192];
-            memset(boot, 0xCC, sizeof(boot));
-            size_t boot_len = synapse_build_bootstrapper(boot, boot_state_va, req_sz);
-
-            if (boot_needs_rx && (pass > 0 || ci > start_ci)) {
-                kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ | PROT_WRITE);
-            }
-            int wr_ok = (mdbg_copyin(pid, &st_init, (intptr_t)boot_state_va, sizeof(st_init)) == 0 &&
-                         mdbg_copyin(pid, boot, (intptr_t)boot_code_va, boot_len) == 0);
-            if (boot_needs_rx && (pass > 0 || ci > start_ci)) {
-                kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ | PROT_EXEC);
-            }
-            if (!wr_ok || mdbg_copyin(pid, &boot_code_va, (intptr_t)got_slot_va, 8) != 0) {
+            /* Only update RW boot_state_va; boot_code_va stays strictly RX untouched. */
+            if (mdbg_copyin(pid, &st_init, (intptr_t)boot_state_va, sizeof(st_init)) != 0 ||
+                mdbg_copyin(pid, &boot_code_va, (intptr_t)got_slot_va, 8) != 0) {
                 if (boot_needs_rx && synapse_is_pid_alive(pid)) {
+                    usleep(2000);
                     if (kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ) != 0)
                         kernel_mprotect(pid, boot_pg, 0x4000, PROT_READ);
                 }
@@ -995,12 +1124,14 @@ static int afr_alloc_wx_pages(
                 if (elapsed_ms >= max_wait_ms) break;
             }
 
+            /* 1) Restore previous GOT slot FIRST before checking quiescence or moving on */
             int restore_ok = 1;
             if (synapse_is_pid_alive(pid)) {
                 restore_ok = (mdbg_copyin(pid, &orig_func_va, (intptr_t)got_slot_va, 8) == 0);
             }
             if (!restore_ok) {
                 if (boot_needs_rx && synapse_is_pid_alive(pid)) {
+                    usleep(2000);
                     if (kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ) != 0)
                         kernel_mprotect(pid, boot_pg, 0x4000, PROT_READ);
                 }
@@ -1008,10 +1139,30 @@ static int afr_alloc_wx_pages(
                 return -1;
             }
 
-            /* Concurrency guard: after restoring GOT, re-check state; if state==1, wait until state==2 */
+            /* 2) Quiescence & concurrency guard: check state AND call_count ([r11+0x20]).
+             *    Wait briefly (2-5ms) so any thread inside fast_exit finishes jumping to orig_func
+             *    before we overwrite boot_state_va for the next candidate.
+             *    If state becomes 1 or 2, wait for 2 and use that winner immediately. */
             if (synapse_is_pid_alive(pid) && st_cur.state != 2) {
-                (void)mdbg_copyout(pid, (intptr_t)boot_state_va, &st_cur, sizeof(st_cur));
-                if (st_cur.state == 1) {
+                uint64_t prev_calls = st_cur.call_count;
+                if (mdbg_copyout(pid, (intptr_t)boot_state_va, &st_cur, sizeof(st_cur)) == 0) {
+                    prev_calls = st_cur.call_count;
+                }
+                if (st_cur.state == 0) {
+                    struct timespec tq0, tq1;
+                    clock_gettime(CLOCK_MONOTONIC, &tq0);
+                    for (;;) {
+                        usleep(2000);
+                        if (!synapse_is_pid_alive(pid)) break;
+                        if (mdbg_copyout(pid, (intptr_t)boot_state_va, &st_cur, sizeof(st_cur)) != 0) break;
+                        if (st_cur.state != 0) break;
+                        clock_gettime(CLOCK_MONOTONIC, &tq1);
+                        long qms = (tq1.tv_sec - tq0.tv_sec) * 1000L + (tq1.tv_nsec - tq0.tv_nsec) / 1000000L;
+                        if (st_cur.call_count == prev_calls || qms >= 5L) break;
+                        prev_calls = st_cur.call_count;
+                    }
+                }
+                if (synapse_is_pid_alive(pid) && st_cur.state == 1) {
                     struct timespec tw0, tw1;
                     clock_gettime(CLOCK_MONOTONIC, &tw0);
                     for (;;) {
@@ -1038,13 +1189,17 @@ static int afr_alloc_wx_pages(
                     alloc_code = st_cur.arena_base;
                     *code_va_out = alloc_code;
                     win_idx = ci;
-                    afr_trace("wx: pass=0 hit name=%s got=0x%llx arena=0x%llx t_ms=%llu",
+                    afr_trace("wx: pass=0 hit name=%s got=0x%llx arena=0x%llx calls=%llu t_ms=%llu",
                               cand_name, (unsigned long long)got_slot_va,
-                              (unsigned long long)alloc_code, (unsigned long long)t_pass_ms);
+                              (unsigned long long)alloc_code,
+                              (unsigned long long)st_cur.call_count,
+                              (unsigned long long)t_pass_ms);
                 } else {
                     alloc_data = st_cur.arena_base;
-                    afr_trace("wx: pass=1 wait_done name=%s state=2 arena=0x%llx restore_ok=1 t_ms=%llu",
-                              cand_name, (unsigned long long)alloc_data, (unsigned long long)t_pass_ms);
+                    afr_trace("wx: pass=1 wait_done name=%s state=2 arena=0x%llx calls=%llu restore_ok=1 t_ms=%llu",
+                              cand_name, (unsigned long long)alloc_data,
+                              (unsigned long long)st_cur.call_count,
+                              (unsigned long long)t_pass_ms);
                 }
                 pass_done = 1;
                 break;
@@ -1056,13 +1211,16 @@ static int afr_alloc_wx_pages(
             }
             if (st_cur.state == 0) {
                 any_state0_retry = 1;
-                afr_trace("wx: skip pass=%d name=%s got=0x%llx t_ms=%llu",
-                          pass, cand_name, (unsigned long long)got_slot_va, (unsigned long long)t_pass_ms);
+                afr_trace("wx: skip pass=%d name=%s got=0x%llx calls=%llu t_ms=%llu",
+                          pass, cand_name, (unsigned long long)got_slot_va,
+                          (unsigned long long)st_cur.call_count,
+                          (unsigned long long)t_pass_ms);
             } else {
                 afr_trace("wx: pass=%d wait_done name=%s state=%u arena=0x%llx restore_ok=%d t_ms=%llu",
                           pass, cand_name, (unsigned)st_cur.state, (unsigned long long)st_cur.arena_base,
                           restore_ok, (unsigned long long)t_pass_ms);
                 if (boot_needs_rx && synapse_is_pid_alive(pid)) {
+                    usleep(2000);
                     if (kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ) != 0)
                         kernel_mprotect(pid, boot_pg, 0x4000, PROT_READ);
                 }
@@ -1074,6 +1232,7 @@ static int afr_alloc_wx_pages(
 
         if (!pass_done) {
             if (boot_needs_rx && synapse_is_pid_alive(pid)) {
+                usleep(2000);
                 if (kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ) != 0)
                     kernel_mprotect(pid, boot_pg, 0x4000, PROT_READ);
             }
@@ -1088,6 +1247,7 @@ static int afr_alloc_wx_pages(
     }
 
     if (boot_needs_rx && synapse_is_pid_alive(pid)) {
+        usleep(2000);
         if (kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ) != 0)
             kernel_mprotect(pid, boot_pg, 0x4000, PROT_READ);
     }
