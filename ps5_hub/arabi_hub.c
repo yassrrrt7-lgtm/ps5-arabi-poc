@@ -45,7 +45,7 @@
 #define ARABI_HUB_VERSION "v8.1-afr"
 #endif
 #ifndef ARABI_HUB_BUILD
-#define ARABI_HUB_BUILD 113
+#define ARABI_HUB_BUILD 114
 #endif
 
 static char g_tunnel_host[128] = "141.147.135.41";
@@ -802,7 +802,7 @@ static int afr_alloc_wx_pages(
     uint64_t mmap_addr = (uint64_t)pm;
 
     const char *hot_names[10] = {
-        "sceKernelGetProcessTime", "sceKernelGetProcessTimeCounter", "sceKernelClockGettime",
+        "sceKernelGetProcessTimeCounter", "sceKernelGetProcessTime", "sceKernelClockGettime",
         "clock_gettime", "gettimeofday", "sceKernelUsleep", "usleep", "nanosleep",
         "sceKernelOpen", "open"
     };
@@ -934,7 +934,7 @@ static int afr_alloc_wx_pages(
             uint64_t got_slot_va = cands[ci].got_addr;
             uint64_t orig_func_va = cands[ci].orig_addr;
             const char *cand_name = hot_names[cands[ci].prio];
-            long max_wait_ms = (pass == 0) ? 150L : ((win_idx >= 0) ? 1500L : 150L);
+            long max_wait_ms = (pass == 0) ? 50L : ((win_idx >= 0) ? 1500L : 50L);
             if (pass == 1 && wait_timeout_ms > 0 && win_idx >= 0 && wait_timeout_ms < max_wait_ms) {
                 max_wait_ms = (long)wait_timeout_ms;
             }
@@ -1694,7 +1694,6 @@ static int afr_install_hooks(
 ) {
     uint64_t t_start_ms = 0;
     synapse_note_seen_pid(pid, &t_start_ms);
-    afr_trace_reset();
     afr_trace("hook: start tid=%s pid=%d low=%d t_ms=%llu",
               tid ? tid : "", (int)pid, low_addr_only, (unsigned long long)t_start_ms);
 
@@ -1720,9 +1719,6 @@ static int afr_install_hooks(
         snprintf(err_out, err_sz, "no files in %s", afr_dir);
         return -1;
     }
-
-    afr_trace("hook: sandbox_probe");
-    afr_run_sandbox_probe(tid);
 
     afr_trace("hook: resolve_orig_funcs");
     uint64_t orig_funcs[AFR_NUM_FUNCS];
@@ -1842,6 +1838,8 @@ static int afr_install_hooks(
     synapse_note_seen_pid(pid, &hook_elapsed_ms);
     afr_trace("hook: done patched=%d elapsed_ms=%llu", patched, (unsigned long long)hook_elapsed_ms);
 
+    afr_run_sandbox_probe(tid);
+
     pthread_mutex_lock(&g_afr_lock);
     g_afr_hooked_pid = (patched > 0 || !low_addr_only) ? pid : -1;
     snprintf(g_afr_hooked_tid, sizeof(g_afr_hooked_tid), "%s", (patched > 0 || !low_addr_only) ? tid : "");
@@ -1882,6 +1880,8 @@ static void *afr_watcher_thread(void *arg) {
     char last_hooked_tid_local[16] = "";
     pid_t retry_pid = -1;
     int retry_exhausted = 0;
+    int retry_count = 0;
+    char last_retry_reason[128] = "";
     struct timespec retry_start_ts = {0, 0};
     uint64_t cached_orig_funcs[AFR_NUM_FUNCS] = {0};
     uint64_t cached_stub_code = 0, cached_stub_data = 0;
@@ -1968,6 +1968,8 @@ static void *afr_watcher_thread(void *arg) {
             afr_reset_state();
             retry_pid = -1;
             retry_exhausted = 0;
+            retry_count = 0;
+            last_retry_reason[0] = '\0';
             cached_stub_code = 0;
             cached_stub_data = 0;
             cached_stub_size = 0;
@@ -1998,12 +2000,18 @@ static void *afr_watcher_thread(void *arg) {
             if (pid != retry_pid) {
                 retry_pid = pid;
                 retry_exhausted = 0;
+                retry_count = 0;
+                last_retry_reason[0] = '\0';
                 cached_stub_code = 0;
                 cached_stub_data = 0;
                 cached_stub_size = 0;
                 cached_data_size = 0;
                 memset(cached_orig_funcs, 0, sizeof(cached_orig_funcs));
                 clock_gettime(CLOCK_MONOTONIC, &retry_start_ts);
+                uint64_t t_watch_ms = 0;
+                synapse_note_seen_pid(pid, &t_watch_ms);
+                afr_trace_reset();
+                afr_trace("watch: pid=%d tid=%s t_ms=%llu", (int)pid, use_tid, (unsigned long long)t_watch_ms);
             }
             if (!retry_exhausted) {
                 struct timespec now;
@@ -2060,6 +2068,14 @@ static void *afr_watcher_thread(void *arg) {
                             snprintf(g_afr_last_error, sizeof(g_afr_last_error), "waiting for eboot.bin GOT slots (0 hooks)");
                             pthread_mutex_unlock(&g_afr_lock);
                         } else if (n == -2) {
+                            retry_count++;
+                            if (retry_count == 1 || strcmp(err, last_retry_reason) != 0) {
+                                snprintf(last_retry_reason, sizeof(last_retry_reason), "%s", err);
+                                uint64_t t_retry_ms = 0;
+                                synapse_note_seen_pid(pid, &t_retry_ms);
+                                afr_trace("retry: count=%d reason=%s t_ms=%llu",
+                                          retry_count, err, (unsigned long long)t_retry_ms);
+                            }
                             pthread_mutex_lock(&g_afr_lock);
                             snprintf(g_afr_last_error, sizeof(g_afr_last_error), "%s", err);
                             pthread_mutex_unlock(&g_afr_lock);
@@ -5921,6 +5937,7 @@ static void *bridge_thread_fn(void *arg) {
                     send_all(sock, err, strlen(err));
                 } else {
                     char err[128] = "";
+                    afr_trace_reset();
                     int n = afr_install_hooks(gpid, found_tid, 0, NULL, err, sizeof(err));
                     char resp[384];
                     if (n >= 0) {
