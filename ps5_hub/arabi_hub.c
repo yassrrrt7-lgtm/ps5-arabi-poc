@@ -45,7 +45,7 @@
 #define ARABI_HUB_VERSION "v8.1-afr"
 #endif
 #ifndef ARABI_HUB_BUILD
-#define ARABI_HUB_BUILD 111
+#define ARABI_HUB_BUILD 112
 #endif
 
 static char g_tunnel_host[128] = "141.147.135.41";
@@ -254,6 +254,7 @@ static int g_afr_wd_cnt = 0;
 
 /* Forward declarations of SYNAPSE clean-arena helpers (defined later in file) */
 static int synapse_is_pid_alive(pid_t pid);
+static void synapse_note_seen_pid(pid_t pid, uint64_t *elapsed_ms_out);
 static int synapse_is_proc_eboot_ready(pid_t pid, char *reason_out, size_t reason_sz);
 static int synapse_query_arena_vmmap(pid_t pid, uint64_t base, uint64_t min_size, int *out_prot);
 static int synapse_is_arena_in_vmmap(pid_t pid, uint64_t base, uint64_t min_size);
@@ -801,7 +802,7 @@ static int afr_alloc_wx_pages(
     uint64_t mmap_addr = (uint64_t)pm;
 
     const char *hot_names[5] = {
-        "sceKernelUsleep", "clock_gettime", "sceKernelGetProcessTime", "open", "sceKernelOpen"
+        "clock_gettime", "sceKernelGetProcessTime", "sceKernelUsleep", "open", "sceKernelOpen"
     };
     uint64_t hot_addrs[5] = {0};
     for (int hi = 0; hi < 5; hi++) {
@@ -817,7 +818,9 @@ static int afr_alloc_wx_pages(
         return -1;
     }
 
-    afr_trace("wx: scan_vmmap_got");
+    uint64_t t_scan_ms = 0;
+    synapse_note_seen_pid(pid, &t_scan_ms);
+    afr_trace("wx: scan_vmmap_got t_ms=%llu", (unsigned long long)t_scan_ms);
     int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
     size_t vmsz = 0;
     if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) == 0 && vmsz > 0) {
@@ -937,8 +940,11 @@ static int afr_alloc_wx_pages(
         if (synapse_is_pid_alive(pid)) {
             restore_ok = (mdbg_copyin(pid, &orig_func_va, (intptr_t)got_slot_va, 8) == 0);
         }
-        afr_trace("wx: pass=%d wait_done state=%u arena=0x%llx restore_ok=%d",
-                  pass, st_cur.state, (unsigned long long)st_cur.arena_base, restore_ok);
+        uint64_t t_pass_ms = 0;
+        synapse_note_seen_pid(pid, &t_pass_ms);
+        afr_trace("wx: pass=%d wait_done state=%u arena=0x%llx restore_ok=%d t_ms=%llu",
+                  pass, st_cur.state, (unsigned long long)st_cur.arena_base, restore_ok,
+                  (unsigned long long)t_pass_ms);
 
         if (!synapse_is_pid_alive(pid) || st_cur.state != 2 ||
             !synapse_is_arena_in_vmmap(pid, st_cur.arena_base, (uint64_t)req_sz)) {
@@ -1553,10 +1559,9 @@ static int afr_scan_and_patch_got(
     return patched;
 }
 
-static void synapse_note_seen_pid(pid_t pid, uint64_t *elapsed_ms_out);
-
-/* Fast zero-disk-I/O check: ensures rtld loaded libkernel + populated >=1 module GOT slot */
+/* Lightweight zero-mdbg_copyout readiness check: vm_cnt >= 4 + libkernel handle resolved */
 static int afr_is_eboot_got_ready(pid_t pid, int low_addr_only) {
+    (void)low_addr_only;
     if (!synapse_is_pid_alive(pid)) return 0;
     uint32_t hk = 0;
     const char *lk_cands[3] = {"libkernel.sprx", "libkernel_web.sprx", "libkernel_sys.sprx"};
@@ -1565,76 +1570,34 @@ static int afr_is_eboot_got_ready(pid_t pid, int low_addr_only) {
     }
     if (!hk) return 0;
 
-    const char *hot_names[5] = {
-        "sceKernelUsleep", "clock_gettime", "sceKernelGetProcessTime", "open", "sceKernelOpen"
-    };
-    uint64_t hot_addrs[5] = {0};
-    int n_hot = 0;
-    for (int hi = 0; hi < 5; hi++) {
-        intptr_t p = kernel_dynlib_dlsym(pid, hk, hot_names[hi]);
-        if (p > 0) {
-            hot_addrs[hi] = (uint64_t)p;
-            n_hot++;
-        }
-    }
-    if (n_hot == 0) return 0;
-
     int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
     size_t vmsz = 0;
     if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) != 0 || vmsz == 0) return 0;
     void *vmbuf = malloc(vmsz);
     if (!vmbuf) return 0;
 
-    int ready = 0;
+    int vm_cnt = 0;
     if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
-        int vm_cnt = 0;
         for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz;) {
             const struct kinfo_vmentry *kve = (const struct kinfo_vmentry *)vp;
             if (kve->kve_structsize <= 0) break;
             vp += kve->kve_structsize;
             vm_cnt++;
         }
-        if (vm_cnt >= 4) {
-            AfrModRange *mods = (AfrModRange *)calloc(256, sizeof(AfrModRange));
-            uint8_t *io_buf = (uint8_t *)malloc(CHUNK_BUF_SIZE);
-            int n_mods = (mods && io_buf) ? afr_collect_mod_rx_ranges(vmbuf, vmsz, 0, 0, mods, 256) : 0;
-            for (char *vp = (char *)vmbuf; mods && io_buf && n_mods > 0 && vp < (char *)vmbuf + vmsz && !ready;) {
-                const struct kinfo_vmentry *kve = (const struct kinfo_vmentry *)vp;
-                if (kve->kve_structsize <= 0) break;
-                vp += kve->kve_structsize;
-                uint64_t seg_sz = 0;
-                if (!afr_is_module_data_vma(kve, mods, n_mods, 0, 0, 0, 0, low_addr_only, 1, &seg_sz)) continue;
-                for (uint64_t off = 0; off < seg_sz && !ready; off += CHUNK_BUF_SIZE) {
-                    size_t to_rd = CHUNK_BUF_SIZE;
-                    if (off + to_rd > seg_sz) to_rd = (size_t)(seg_sz - off);
-                    if (mdbg_copyout(pid, (intptr_t)(kve->kve_start + off), io_buf, to_rd) != 0) break;
-                    for (size_t b = 0; b + 8 <= to_rd && !ready; b += 8) {
-                        uint64_t val = 0;
-                        memcpy(&val, io_buf + b, 8);
-                        if (val < 0x10000ULL) continue;
-                        for (int hi = 0; hi < 5; hi++) {
-                            if (hot_addrs[hi] && val == hot_addrs[hi]) {
-                                ready = 1;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            free(io_buf);
-            free(mods);
-        }
     }
     free(vmbuf);
-    return ready;
+    return (vm_cnt >= 4) ? 1 : 0;
 }
 
 static int afr_install_hooks(
     pid_t pid, const char *tid, int low_addr_only,
     uint64_t orig_funcs_out[AFR_NUM_FUNCS], char *err_out, size_t err_sz
 ) {
+    uint64_t t_start_ms = 0;
+    synapse_note_seen_pid(pid, &t_start_ms);
     afr_trace_reset();
-    afr_trace("hook: start tid=%s pid=%d low=%d", tid ? tid : "", (int)pid, low_addr_only);
+    afr_trace("hook: start tid=%s pid=%d low=%d t_ms=%llu",
+              tid ? tid : "", (int)pid, low_addr_only, (unsigned long long)t_start_ms);
 
     char wd_diag[256] = "";
     if (afr_wd_is_disabled(tid, wd_diag, sizeof(wd_diag))) {
@@ -1879,7 +1842,7 @@ static void *afr_watcher_thread(void *arg) {
                             last_hooked_pid,
                             cached_stub_code, cached_stub_size,
                             cached_stub_data, cached_data_size,
-                            cached_orig_funcs, stage_low, 1, cur_total);
+                            cached_orig_funcs, stage_low, 0, cur_total);
                         if (added > 0) {
                             pthread_mutex_lock(&g_afr_lock);
                             g_afr_hooks_installed += added;
@@ -1957,9 +1920,9 @@ static void *afr_watcher_thread(void *arg) {
                 }
                 char ready_err[192] = "";
                 int init_low = afr_is_eboot_low(pid);
-                if (retry_ms < 20L || !synapse_is_proc_eboot_ready(pid, ready_err, sizeof(ready_err)) ||
+                if (retry_ms < 100L || !synapse_is_proc_eboot_ready(pid, ready_err, sizeof(ready_err)) ||
                     (!afr_is_eboot_got_ready(pid, init_low) && retry_ms < 600L)) {
-                    usleep(5000);
+                    usleep(10000);
                     continue;
                 }
 
