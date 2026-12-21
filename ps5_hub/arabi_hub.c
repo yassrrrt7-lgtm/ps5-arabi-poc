@@ -45,7 +45,7 @@
 #define ARABI_HUB_VERSION "v8.1-afr"
 #endif
 #ifndef ARABI_HUB_BUILD
-#define ARABI_HUB_BUILD 112
+#define ARABI_HUB_BUILD 113
 #endif
 
 static char g_tunnel_host[128] = "141.147.135.41";
@@ -801,17 +801,32 @@ static int afr_alloc_wx_pages(
     }
     uint64_t mmap_addr = (uint64_t)pm;
 
-    const char *hot_names[5] = {
-        "clock_gettime", "sceKernelGetProcessTime", "sceKernelUsleep", "open", "sceKernelOpen"
+    const char *hot_names[10] = {
+        "sceKernelGetProcessTime", "sceKernelGetProcessTimeCounter", "sceKernelClockGettime",
+        "clock_gettime", "gettimeofday", "sceKernelUsleep", "usleep", "nanosleep",
+        "sceKernelOpen", "open"
     };
-    uint64_t hot_addrs[5] = {0};
-    for (int hi = 0; hi < 5; hi++) {
+    uint64_t hot_addrs[10] = {0};
+    uint32_t hc = 0;
+    const char *libc_cands[3] = {"libc.prx", "libSceLibcInternal.sprx", "libc.sprx"};
+    for (int ci = 0; ci < 3; ci++) {
+        if (kernel_dynlib_handle(pid, libc_cands[ci], &hc) == 0 && hc != 0) break;
+    }
+    for (int hi = 0; hi < 10; hi++) {
         intptr_t p = kernel_dynlib_dlsym(pid, hk, hot_names[hi]);
+        if (p <= 0 && hc != 0) p = kernel_dynlib_dlsym(pid, hc, hot_names[hi]);
         if (p > 0) hot_addrs[hi] = (uint64_t)p;
     }
 
-    uint64_t got_slot_va = 0, orig_func_va = 0;
-    int best_prio = 99;
+    typedef struct {
+        uint64_t got_addr;
+        uint64_t orig_addr;
+        int prio;
+    } AfrHotCand;
+    enum { MAX_HOT_CANDS = 32 };
+    AfrHotCand cands[MAX_HOT_CANDS];
+    int n_cands = 0;
+
     uint8_t *io_buf = (uint8_t *)malloc(CHUNK_BUF_SIZE);
     if (!io_buf) {
         snprintf(err_out, err_sz, "oom io_buf");
@@ -829,24 +844,26 @@ static int afr_alloc_wx_pages(
             if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
                 AfrModRange *mods = (AfrModRange *)calloc(256, sizeof(AfrModRange));
                 int n_mods = mods ? afr_collect_mod_rx_ranges(vmbuf, vmsz, 0, 0, mods, 256) : 0;
-                for (char *vp = (char *)vmbuf; mods && vp < (char *)vmbuf + vmsz && best_prio > 0;) {
+                for (char *vp = (char *)vmbuf; mods && vp < (char *)vmbuf + vmsz && n_cands < MAX_HOT_CANDS;) {
                     struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
                     if (kve->kve_structsize <= 0) break;
                     vp += kve->kve_structsize;
                     uint64_t seg_sz = 0;
                     if (!afr_is_module_data_vma(kve, mods, n_mods, 0, 0, 0, 0, 0, 1, &seg_sz)) continue;
-                    for (uint64_t off = 0; off < seg_sz && best_prio > 0; off += CHUNK_BUF_SIZE) {
+                    for (uint64_t off = 0; off < seg_sz && n_cands < MAX_HOT_CANDS; off += CHUNK_BUF_SIZE) {
                         size_t to_rd = CHUNK_BUF_SIZE;
                         if (off + to_rd > seg_sz) to_rd = (size_t)(seg_sz - off);
                         if (mdbg_copyout(pid, (intptr_t)(kve->kve_start + off), io_buf, to_rd) != 0) break;
-                        for (size_t b = 0; b + 8 <= to_rd; b += 8) {
+                        for (size_t b = 0; b + 8 <= to_rd && n_cands < MAX_HOT_CANDS; b += 8) {
                             uint64_t val = 0;
                             memcpy(&val, io_buf + b, 8);
-                            for (int hi = 0; hi < 5 && hi < best_prio; hi++) {
+                            if (val < 0x10000ULL) continue;
+                            for (int hi = 0; hi < 10; hi++) {
                                 if (hot_addrs[hi] && val == hot_addrs[hi]) {
-                                    best_prio = hi;
-                                    got_slot_va = kve->kve_start + off + b;
-                                    orig_func_va = val;
+                                    cands[n_cands].got_addr = kve->kve_start + off + b;
+                                    cands[n_cands].orig_addr = val;
+                                    cands[n_cands].prio = hi;
+                                    n_cands++;
                                     break;
                                 }
                             }
@@ -860,14 +877,26 @@ static int afr_alloc_wx_pages(
     }
     free(io_buf);
 
-    afr_trace("wx: prereq code=0x%llx state=0x%llx got=0x%llx",
-              (unsigned long long)boot_code_va, (unsigned long long)boot_state_va,
-              (unsigned long long)got_slot_va);
+    /* Sort candidates by hot_names priority ASC, then address ASC (eboot.bin first) */
+    for (int i = 0; i < n_cands; i++) {
+        for (int j = i + 1; j < n_cands; j++) {
+            if (cands[j].prio < cands[i].prio ||
+                (cands[j].prio == cands[i].prio && cands[j].got_addr < cands[i].got_addr)) {
+                AfrHotCand sw = cands[i];
+                cands[i] = cands[j];
+                cands[j] = sw;
+            }
+        }
+    }
 
-    if (boot_code_va == 0 || boot_state_va == 0 || got_slot_va == 0) {
-        snprintf(err_out, err_sz, "wx arena prereq missing code=0x%llx state=0x%llx got=0x%llx",
-                 (unsigned long long)boot_code_va, (unsigned long long)boot_state_va,
-                 (unsigned long long)got_slot_va);
+    uint64_t first_got = (n_cands > 0) ? cands[0].got_addr : 0;
+    afr_trace("wx: prereq code=0x%llx state=0x%llx cands=%d first_got=0x%llx",
+              (unsigned long long)boot_code_va, (unsigned long long)boot_state_va,
+              n_cands, (unsigned long long)first_got);
+
+    if (boot_code_va == 0 || boot_state_va == 0 || n_cands == 0) {
+        snprintf(err_out, err_sz, "wx arena prereq missing code=0x%llx state=0x%llx cands=%d",
+                 (unsigned long long)boot_code_va, (unsigned long long)boot_state_va, n_cands);
         return -2;
     }
     if (!synapse_verify_rw_state_va(pid, &boot_state_va, &boot_state_slack)) {
@@ -888,86 +917,156 @@ static int afr_alloc_wx_pages(
                           ? incoming_code_va
                           : 0;
     uint64_t alloc_data = 0;
+    int win_idx = -1;
     if (alloc_code) {
         *code_va_out = alloc_code;
         afr_trace("wx: reuse pass=0 code=0x%llx", (unsigned long long)alloc_code);
     }
+
     for (int pass = (alloc_code ? 1 : 0); pass < 2; pass++) {
         uint32_t req_sz = (pass == 0) ? (uint32_t)AFR_STUB_CODE_SIZE : (uint32_t)AFR_STUB_DATA_SIZE;
-        afr_trace("wx: pass=%d build_boot req=%u", pass, req_sz);
-        AfrBootstrapState st_init;
-        memset(&st_init, 0, sizeof(st_init));
-        st_init.mmap_addr = mmap_addr;
-        st_init.orig_func = orig_func_va;
+        int start_ci = (pass == 1 && win_idx >= 0) ? win_idx : 0;
+        int end_ci   = (pass == 1 && win_idx >= 0) ? (win_idx + 1) : n_cands;
+        int pass_done = 0;
+        int any_state0_retry = 0;
 
-        uint8_t boot[192];
-        memset(boot, 0xCC, sizeof(boot));
-        size_t boot_len = synapse_build_bootstrapper(boot, boot_state_va, req_sz);
+        for (int ci = start_ci; ci < end_ci && !pass_done; ci++) {
+            uint64_t got_slot_va = cands[ci].got_addr;
+            uint64_t orig_func_va = cands[ci].orig_addr;
+            const char *cand_name = hot_names[cands[ci].prio];
+            long max_wait_ms = (pass == 0) ? 150L : ((win_idx >= 0) ? 1500L : 150L);
+            if (pass == 1 && wait_timeout_ms > 0 && win_idx >= 0 && wait_timeout_ms < max_wait_ms) {
+                max_wait_ms = (long)wait_timeout_ms;
+            }
 
-        if (boot_needs_rx && pass > 0) {
-            kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ | PROT_WRITE);
+            AfrBootstrapState st_init;
+            memset(&st_init, 0, sizeof(st_init));
+            st_init.mmap_addr = mmap_addr;
+            st_init.orig_func = orig_func_va;
+
+            uint8_t boot[192];
+            memset(boot, 0xCC, sizeof(boot));
+            size_t boot_len = synapse_build_bootstrapper(boot, boot_state_va, req_sz);
+
+            if (boot_needs_rx && (pass > 0 || ci > start_ci)) {
+                kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ | PROT_WRITE);
+            }
+            int wr_ok = (mdbg_copyin(pid, &st_init, (intptr_t)boot_state_va, sizeof(st_init)) == 0 &&
+                         mdbg_copyin(pid, boot, (intptr_t)boot_code_va, boot_len) == 0);
+            if (boot_needs_rx && (pass > 0 || ci > start_ci)) {
+                kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ | PROT_EXEC);
+            }
+            if (!wr_ok || mdbg_copyin(pid, &boot_code_va, (intptr_t)got_slot_va, 8) != 0) {
+                if (boot_needs_rx && synapse_is_pid_alive(pid)) {
+                    if (kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ) != 0)
+                        kernel_mprotect(pid, boot_pg, 0x4000, PROT_READ);
+                }
+                snprintf(err_out, err_sz, "wx bootstrapper GOT write failed (pass=%d, %s)", pass, cand_name);
+                return -1;
+            }
+
+            AfrBootstrapState st_cur;
+            memset(&st_cur, 0, sizeof(st_cur));
+            struct timespec t_start, t_now;
+            clock_gettime(CLOCK_MONOTONIC, &t_start);
+            for (;;) {
+                usleep(2000);
+                if (!synapse_is_pid_alive(pid)) break;
+                if (mdbg_copyout(pid, (intptr_t)boot_state_va, &st_cur, sizeof(st_cur)) == 0 && st_cur.state == 2) break;
+                clock_gettime(CLOCK_MONOTONIC, &t_now);
+                long elapsed_ms = (t_now.tv_sec - t_start.tv_sec) * 1000L + (t_now.tv_nsec - t_start.tv_nsec) / 1000000L;
+                if (elapsed_ms >= max_wait_ms) break;
+            }
+
+            int restore_ok = 1;
+            if (synapse_is_pid_alive(pid)) {
+                restore_ok = (mdbg_copyin(pid, &orig_func_va, (intptr_t)got_slot_va, 8) == 0);
+            }
+            if (!restore_ok) {
+                if (boot_needs_rx && synapse_is_pid_alive(pid)) {
+                    if (kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ) != 0)
+                        kernel_mprotect(pid, boot_pg, 0x4000, PROT_READ);
+                }
+                snprintf(err_out, err_sz, "wx GOT restore failed (pass=%d, %s)", pass, cand_name);
+                return -1;
+            }
+
+            /* Concurrency guard: after restoring GOT, re-check state; if state==1, wait until state==2 */
+            if (synapse_is_pid_alive(pid) && st_cur.state != 2) {
+                (void)mdbg_copyout(pid, (intptr_t)boot_state_va, &st_cur, sizeof(st_cur));
+                if (st_cur.state == 1) {
+                    struct timespec tw0, tw1;
+                    clock_gettime(CLOCK_MONOTONIC, &tw0);
+                    for (;;) {
+                        usleep(1000);
+                        if (!synapse_is_pid_alive(pid)) break;
+                        if (mdbg_copyout(pid, (intptr_t)boot_state_va, &st_cur, sizeof(st_cur)) == 0 && st_cur.state == 2) break;
+                        clock_gettime(CLOCK_MONOTONIC, &tw1);
+                        long wms = (tw1.tv_sec - tw0.tv_sec) * 1000L + (tw1.tv_nsec - tw0.tv_nsec) / 1000000L;
+                        if (wms >= 1500L) break;
+                    }
+                }
+            }
+
+            uint64_t t_pass_ms = 0;
+            synapse_note_seen_pid(pid, &t_pass_ms);
+
+            if (synapse_is_pid_alive(pid) && st_cur.state == 2 &&
+                synapse_is_arena_in_vmmap(pid, st_cur.arena_base, (uint64_t)req_sz)) {
+                if ((st_cur.arena_base & 0x3FFFULL) != 0) {
+                    snprintf(err_out, err_sz, "allocated page not 16KB aligned: 0x%llx", (unsigned long long)st_cur.arena_base);
+                    return -1;
+                }
+                if (pass == 0) {
+                    alloc_code = st_cur.arena_base;
+                    *code_va_out = alloc_code;
+                    win_idx = ci;
+                    afr_trace("wx: pass=0 hit name=%s got=0x%llx arena=0x%llx t_ms=%llu",
+                              cand_name, (unsigned long long)got_slot_va,
+                              (unsigned long long)alloc_code, (unsigned long long)t_pass_ms);
+                } else {
+                    alloc_data = st_cur.arena_base;
+                    afr_trace("wx: pass=1 wait_done name=%s state=2 arena=0x%llx restore_ok=1 t_ms=%llu",
+                              cand_name, (unsigned long long)alloc_data, (unsigned long long)t_pass_ms);
+                }
+                pass_done = 1;
+                break;
+            }
+
+            if (!synapse_is_pid_alive(pid)) {
+                snprintf(err_out, err_sz, "target process exited during pass=%d", pass);
+                return -1;
+            }
+            if (st_cur.state == 0) {
+                any_state0_retry = 1;
+                afr_trace("wx: skip pass=%d name=%s got=0x%llx t_ms=%llu",
+                          pass, cand_name, (unsigned long long)got_slot_va, (unsigned long long)t_pass_ms);
+            } else {
+                afr_trace("wx: pass=%d wait_done name=%s state=%u arena=0x%llx restore_ok=%d t_ms=%llu",
+                          pass, cand_name, (unsigned)st_cur.state, (unsigned long long)st_cur.arena_base,
+                          restore_ok, (unsigned long long)t_pass_ms);
+                if (boot_needs_rx && synapse_is_pid_alive(pid)) {
+                    if (kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ) != 0)
+                        kernel_mprotect(pid, boot_pg, 0x4000, PROT_READ);
+                }
+                snprintf(err_out, err_sz, "wx bootstrapper timeout (pass=%d, %s, state=%u)",
+                         pass, cand_name, (unsigned)st_cur.state);
+                return -1;
+            }
         }
-        int wr_ok = (mdbg_copyin(pid, &st_init, (intptr_t)boot_state_va, sizeof(st_init)) == 0 &&
-                     mdbg_copyin(pid, boot, (intptr_t)boot_code_va, boot_len) == 0);
-        if (boot_needs_rx && pass > 0) {
-            kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ | PROT_EXEC);
-        }
-        afr_trace("wx: pass=%d patch_got=0x%llx wr_ok=%d", pass, (unsigned long long)got_slot_va, wr_ok);
-        if (!wr_ok || mdbg_copyin(pid, &boot_code_va, (intptr_t)got_slot_va, 8) != 0) {
+
+        if (!pass_done) {
             if (boot_needs_rx && synapse_is_pid_alive(pid)) {
                 if (kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ) != 0)
                     kernel_mprotect(pid, boot_pg, 0x4000, PROT_READ);
             }
-            snprintf(err_out, err_sz, "wx bootstrapper GOT write failed (pass=%d)", pass);
-            return -1;
-        }
-
-        AfrBootstrapState st_cur;
-        memset(&st_cur, 0, sizeof(st_cur));
-        struct timespec t_start, t_now;
-        clock_gettime(CLOCK_MONOTONIC, &t_start);
-        long max_wait_ms = (wait_timeout_ms > 0) ? (long)wait_timeout_ms : 4000L;
-        afr_trace("wx: pass=%d wait_loop max_ms=%ld", pass, max_wait_ms);
-        for (;;) {
-            usleep(2000);
-            if (!synapse_is_pid_alive(pid)) break;
-            if (mdbg_copyout(pid, (intptr_t)boot_state_va, &st_cur, sizeof(st_cur)) == 0 && st_cur.state == 2) break;
-            clock_gettime(CLOCK_MONOTONIC, &t_now);
-            long elapsed_ms = (t_now.tv_sec - t_start.tv_sec) * 1000L + (t_now.tv_nsec - t_start.tv_nsec) / 1000000L;
-            if (elapsed_ms >= max_wait_ms) break;
-        }
-        int restore_ok = 1;
-        if (synapse_is_pid_alive(pid)) {
-            restore_ok = (mdbg_copyin(pid, &orig_func_va, (intptr_t)got_slot_va, 8) == 0);
-        }
-        uint64_t t_pass_ms = 0;
-        synapse_note_seen_pid(pid, &t_pass_ms);
-        afr_trace("wx: pass=%d wait_done state=%u arena=0x%llx restore_ok=%d t_ms=%llu",
-                  pass, st_cur.state, (unsigned long long)st_cur.arena_base, restore_ok,
-                  (unsigned long long)t_pass_ms);
-
-        if (!synapse_is_pid_alive(pid) || st_cur.state != 2 ||
-            !synapse_is_arena_in_vmmap(pid, st_cur.arena_base, (uint64_t)req_sz)) {
-            if (boot_needs_rx && synapse_is_pid_alive(pid)) {
-                if (kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ) != 0)
-                    kernel_mprotect(pid, boot_pg, 0x4000, PROT_READ);
-            }
-            if (synapse_is_pid_alive(pid) && st_cur.state == 0 && restore_ok) {
-                snprintf(err_out, err_sz, "wx bootstrapper idle (state=0, pass=%d) — retryable", pass);
+            if (any_state0_retry) {
+                snprintf(err_out, err_sz, "wx bootstrapper idle across %d cands (pass=%d) — retryable",
+                         end_ci - start_ci, pass);
                 return -2;
             }
-            snprintf(err_out, err_sz, "wx bootstrapper timeout (pass=%d, state=%u)", pass, st_cur.state);
+            snprintf(err_out, err_sz, "wx bootstrapper failed (pass=%d)", pass);
             return -1;
-        }
-        if ((st_cur.arena_base & 0x3FFFULL) != 0) {
-            snprintf(err_out, err_sz, "allocated page not 16KB aligned: 0x%llx", (unsigned long long)st_cur.arena_base);
-            return -1;
-        }
-        if (pass == 0) {
-            alloc_code = st_cur.arena_base;
-            *code_va_out = alloc_code;
-        } else {
-            alloc_data = st_cur.arena_base;
         }
     }
 
