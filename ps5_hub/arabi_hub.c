@@ -45,7 +45,7 @@
 #define ARABI_HUB_VERSION "v8.1-afr"
 #endif
 #ifndef ARABI_HUB_BUILD
-#define ARABI_HUB_BUILD 116
+#define ARABI_HUB_BUILD 117
 #endif
 
 static char g_tunnel_host[128] = "141.147.135.41";
@@ -163,9 +163,14 @@ static char g_afr_sandbox_status[32] = "unknown"; /* "ok" | "chroot_blocked" | "
 static char g_afr_sandbox_msg[192] = "";
 
 #define AFR_TRACE_LOG    "/data/arabi_afr_trace.log"
+#define AFR_TRACE_PREV   "/data/arabi_afr_trace.prev"
 #define AFR_ATTEMPT_LOCK "/data/arabi_afr_attempt.lock"
 
 static void afr_trace_reset(void) {
+    struct stat tst;
+    if (stat(AFR_TRACE_LOG, &tst) == 0 && tst.st_size > 0) {
+        (void)rename(AFR_TRACE_LOG, AFR_TRACE_PREV);
+    }
     int fd = open(AFR_TRACE_LOG, O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (fd >= 0) close(fd);
 }
@@ -186,10 +191,10 @@ static void afr_trace(const char *fmt, ...) {
     }
 }
 
-static void afr_read_trace_tail(char *out, size_t out_sz) {
+static void afr_read_trace_file_tail(const char *path, char *out, size_t out_sz) {
     if (!out || out_sz == 0) return;
     out[0] = '\0';
-    int tfd = open(AFR_TRACE_LOG, O_RDONLY);
+    int tfd = open(path, O_RDONLY);
     if (tfd < 0) return;
     struct stat tst;
     off_t max_rd = (off_t)(out_sz - 1);
@@ -199,6 +204,14 @@ static void afr_read_trace_tail(char *out, size_t out_sz) {
     ssize_t trd = read(tfd, out, (size_t)max_rd);
     if (trd > 0) out[trd] = '\0';
     close(tfd);
+}
+
+static void afr_read_trace_tail(char *out, size_t out_sz) {
+    afr_read_trace_file_tail(AFR_TRACE_LOG, out, out_sz);
+}
+
+static void afr_read_prev_trace_tail(char *out, size_t out_sz) {
+    afr_read_trace_file_tail(AFR_TRACE_PREV, out, out_sz);
 }
 
 static void afr_read_last_trace_line(char *out, size_t out_sz) {
@@ -1130,11 +1143,8 @@ static int afr_alloc_wx_pages(
                 restore_ok = (mdbg_copyin(pid, &orig_func_va, (intptr_t)got_slot_va, 8) == 0);
             }
             if (!restore_ok) {
-                if (boot_needs_rx && synapse_is_pid_alive(pid)) {
-                    usleep(2000);
-                    if (kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ) != 0)
-                        kernel_mprotect(pid, boot_pg, 0x4000, PROT_READ);
-                }
+                /* Keep boot_pg RX because GOT slot may still point to boot_code_va! */
+                afr_trace("wx: pass=%d got_restore_failed name=%s keep_rx=1", pass, cand_name);
                 snprintf(err_out, err_sz, "wx GOT restore failed (pass=%d, %s)", pass, cand_name);
                 return -1;
             }
@@ -1216,10 +1226,13 @@ static int afr_alloc_wx_pages(
                           (unsigned long long)st_cur.call_count,
                           (unsigned long long)t_pass_ms);
             } else {
-                afr_trace("wx: pass=%d wait_done name=%s state=%u arena=0x%llx restore_ok=%d t_ms=%llu",
+                int keep_rx = (st_cur.state == 1);
+                afr_trace("wx: pass=%d wait_done name=%s state=%u arena=0x%llx restore_ok=%d keep_rx=%d t_ms=%llu",
                           pass, cand_name, (unsigned)st_cur.state, (unsigned long long)st_cur.arena_base,
-                          restore_ok, (unsigned long long)t_pass_ms);
-                if (boot_needs_rx && synapse_is_pid_alive(pid)) {
+                          restore_ok, keep_rx, (unsigned long long)t_pass_ms);
+                /* CRITICAL SAFETY (#117): Never strip PROT_EXEC while a game thread may still
+                 * be executing inside boot_code_va (state == 1) — doing so causes SIGSEGV/freeze. */
+                if (!keep_rx && boot_needs_rx && synapse_is_pid_alive(pid)) {
                     usleep(2000);
                     if (kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ) != 0)
                         kernel_mprotect(pid, boot_pg, 0x4000, PROT_READ);
@@ -2083,6 +2096,9 @@ static void *afr_watcher_thread(void *arg) {
     int stage = 0; /* 0=idle, 1=watching late PRXs (every 250ms for 10s), 3=all_done */
     struct timespec hook_ts = {0, 0};
     long last_scan_ms = 0;
+    int attempt_lock_armed = 0;
+    struct timespec attempt_lock_ts = {0, 0};
+    enum { MAX_AFR_RETRY_COUNT = 20 };
 
     if (access(AFR_ATTEMPT_LOCK, F_OK) == 0) {
         char last_tr[96] = "";
@@ -2107,6 +2123,10 @@ static void *afr_watcher_thread(void *arg) {
                     long run_s = (long)(exit_ts.tv_sec - hook_ts.tv_sec);
                     afr_wd_record_exit(last_hooked_tid_local, run_s);
                 }
+                if (attempt_lock_armed) {
+                    unlink(AFR_ATTEMPT_LOCK);
+                    attempt_lock_armed = 0;
+                }
                 afr_reset_state();
                 last_hooked_pid = -1;
                 last_hooked_tid_local[0] = '\0';
@@ -2119,42 +2139,53 @@ static void *afr_watcher_thread(void *arg) {
                 stage = 0;
                 last_scan_ms = 0;
                 memset(cached_orig_funcs, 0, sizeof(cached_orig_funcs));
-            } else if (stage == 1) {
-                struct timespec now;
-                clock_gettime(CLOCK_MONOTONIC, &now);
-                long elapsed_ms = (now.tv_sec - hook_ts.tv_sec) * 1000L + (now.tv_nsec - hook_ts.tv_nsec) / 1000000L;
-                if (elapsed_ms - last_scan_ms >= 250L) {
-                    last_scan_ms = elapsed_ms;
-                    if (cached_stub_code && cached_stub_size > 0) {
-                        int cur_total = 0;
-                        pthread_mutex_lock(&g_afr_lock);
-                        cur_total = g_afr_hooks_installed;
-                        pthread_mutex_unlock(&g_afr_lock);
-                        int stage_low = afr_is_eboot_low(last_hooked_pid);
-                        int added = afr_scan_and_patch_got(
-                            last_hooked_pid,
-                            cached_stub_code, cached_stub_size,
-                            cached_stub_data, cached_data_size,
-                            cached_orig_funcs, stage_low, 0, cur_total);
-                        if (added > 0) {
-                            pthread_mutex_lock(&g_afr_lock);
-                            g_afr_hooks_installed += added;
-                            cur_total = g_afr_hooks_installed;
-                            pthread_mutex_unlock(&g_afr_lock);
-                            char tmsg[256];
-                            snprintf(tmsg, sizeof(tmsg), "Arabi AFR v2.0: %s (+%d -> %d hooks)", g_afr_hooked_tid, added, cur_total);
-                            afr_toast(tmsg);
-                        }
-                    }
-                    if (elapsed_ms >= 10000L) {
-                        stage = 3;
+            } else {
+                if (attempt_lock_armed) {
+                    struct timespec lk_now;
+                    clock_gettime(CLOCK_MONOTONIC, &lk_now);
+                    if ((long)(lk_now.tv_sec - attempt_lock_ts.tv_sec) >= 15L) {
+                        unlink(AFR_ATTEMPT_LOCK);
+                        attempt_lock_armed = 0;
+                        afr_trace("wd: stability window passed (15s), attempt lock cleared");
                     }
                 }
-                usleep(25000);
-                continue;
-            } else {
-                usleep(100000);
-                continue;
+                if (stage == 1) {
+                    struct timespec now;
+                    clock_gettime(CLOCK_MONOTONIC, &now);
+                    long elapsed_ms = (now.tv_sec - hook_ts.tv_sec) * 1000L + (now.tv_nsec - hook_ts.tv_nsec) / 1000000L;
+                    if (elapsed_ms - last_scan_ms >= 250L) {
+                        last_scan_ms = elapsed_ms;
+                        if (cached_stub_code && cached_stub_size > 0) {
+                            int cur_total = 0;
+                            pthread_mutex_lock(&g_afr_lock);
+                            cur_total = g_afr_hooks_installed;
+                            pthread_mutex_unlock(&g_afr_lock);
+                            int stage_low = afr_is_eboot_low(last_hooked_pid);
+                            int added = afr_scan_and_patch_got(
+                                last_hooked_pid,
+                                cached_stub_code, cached_stub_size,
+                                cached_stub_data, cached_data_size,
+                                cached_orig_funcs, stage_low, 0, cur_total);
+                            if (added > 0) {
+                                pthread_mutex_lock(&g_afr_lock);
+                                g_afr_hooks_installed += added;
+                                cur_total = g_afr_hooks_installed;
+                                pthread_mutex_unlock(&g_afr_lock);
+                                char tmsg[256];
+                                snprintf(tmsg, sizeof(tmsg), "Arabi AFR v2.0: %s (+%d -> %d hooks)", g_afr_hooked_tid, added, cur_total);
+                                afr_toast(tmsg);
+                            }
+                        }
+                        if (elapsed_ms >= 10000L) {
+                            stage = 3;
+                        }
+                    }
+                    usleep(25000);
+                    continue;
+                } else {
+                    usleep(100000);
+                    continue;
+                }
             }
         }
 
@@ -2241,8 +2272,9 @@ static void *afr_watcher_thread(void *arg) {
                             close(lfd);
                         }
                         int n = afr_install_hooks(pid, use_tid, init_low, cached_orig_funcs, err, sizeof(err));
-                        unlink(AFR_ATTEMPT_LOCK);
                         if (n > 0) {
+                            unlink(AFR_ATTEMPT_LOCK);
+                            attempt_lock_armed = 0;
                             last_hooked_pid = pid;
                             snprintf(last_hooked_tid_local, sizeof(last_hooked_tid_local), "%s", use_tid);
                             pthread_mutex_lock(&g_afr_lock);
@@ -2254,6 +2286,8 @@ static void *afr_watcher_thread(void *arg) {
                             clock_gettime(CLOCK_MONOTONIC, &hook_ts);
                             stage = 1;
                         } else if (n == 0) {
+                            unlink(AFR_ATTEMPT_LOCK);
+                            attempt_lock_armed = 0;
                             pthread_mutex_lock(&g_afr_lock);
                             cached_stub_code = g_afr_stub_page;
                             cached_stub_size = g_afr_stub_size;
@@ -2262,20 +2296,48 @@ static void *afr_watcher_thread(void *arg) {
                             snprintf(g_afr_last_error, sizeof(g_afr_last_error), "waiting for eboot.bin GOT slots (0 hooks)");
                             pthread_mutex_unlock(&g_afr_lock);
                         } else if (n == -2) {
+                            /* Clean retryable (state == 0, no stuck thread): unlink lock, pace >=100ms, enforce cap. */
+                            unlink(AFR_ATTEMPT_LOCK);
+                            attempt_lock_armed = 0;
                             retry_count++;
                             if (retry_count == 1 || strcmp(err, last_retry_reason) != 0) {
                                 snprintf(last_retry_reason, sizeof(last_retry_reason), "%s", err);
                                 uint64_t t_retry_ms = 0;
                                 synapse_note_seen_pid(pid, &t_retry_ms);
-                                afr_trace("retry: count=%d reason=%s t_ms=%llu",
-                                          retry_count, err, (unsigned long long)t_retry_ms);
+                                afr_trace("retry: count=%d/%d reason=%s t_ms=%llu",
+                                          retry_count, (int)MAX_AFR_RETRY_COUNT, err, (unsigned long long)t_retry_ms);
                             }
                             pthread_mutex_lock(&g_afr_lock);
                             snprintf(g_afr_last_error, sizeof(g_afr_last_error), "%s", err);
                             pthread_mutex_unlock(&g_afr_lock);
-                            usleep(10000);
+                            if (retry_count >= MAX_AFR_RETRY_COUNT) {
+                                retry_exhausted = 1;
+                                last_hooked_pid = pid;
+                                snprintf(last_hooked_tid_local, sizeof(last_hooked_tid_local), "%s", use_tid);
+                                hook_ts.tv_sec = 0;
+                                hook_ts.tv_nsec = 0;
+                                stage = 3;
+                                afr_trace("retry: exhausted cap=%d for pid=%d tid=%s",
+                                          (int)MAX_AFR_RETRY_COUNT, (int)pid, use_tid);
+                                continue;
+                            }
+                            usleep(100000);
                             continue;
                         } else {
+                            /* CRITICAL SAFETY (#117): On fatal/unsafe failure (n == -1, e.g. state == 1 timeout),
+                             * IMMEDIATELY stop retrying this PID so we never overwrite boot_code/boot_state while
+                             * a thread may still be inside it. Keep AFR_ATTEMPT_LOCK armed for the 15s stability
+                             * window and track this PID so watchdog catches an immediate crash without false
+                             * quarantine if the game continues running cleanly. */
+                            retry_exhausted = 1;
+                            last_hooked_pid = pid;
+                            snprintf(last_hooked_tid_local, sizeof(last_hooked_tid_local), "%s", use_tid);
+                            clock_gettime(CLOCK_MONOTONIC, &hook_ts);
+                            attempt_lock_armed = 1;
+                            attempt_lock_ts = hook_ts;
+                            stage = 3;
+                            afr_trace("hook: fatal_abort pid=%d tid=%s err=%s (retry_exhausted=1, lock_armed=1)",
+                                      (int)pid, use_tid, err);
                             pthread_mutex_lock(&g_afr_lock);
                             snprintf(g_afr_last_error, sizeof(g_afr_last_error), "%s", err);
                             pthread_mutex_unlock(&g_afr_lock);
@@ -5465,6 +5527,10 @@ static void *bridge_thread_fn(void *arg) {
                     char trace_tail[1025];
                     afr_read_trace_tail(trace_tail, sizeof(trace_tail));
                     sb_append_json_escaped(&sb, trace_tail);
+                    char prev_tail[1025];
+                    afr_read_prev_trace_tail(prev_tail, sizeof(prev_tail));
+                    sb_append(&sb, ",\"prev_trace_tail\":");
+                    sb_append_json_escaped(&sb, prev_tail);
                     sb_append(&sb, "}}");
                     char hdr[128];
                     snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"bin_len\":%zu}\n", sb.len);
@@ -5654,6 +5720,10 @@ static void *bridge_thread_fn(void *arg) {
                     afr_read_trace_tail(trace_tail, sizeof(trace_tail));
                     sb_append(&sb, ",\"trace_tail\":");
                     sb_append_json_escaped(&sb, trace_tail);
+                    char prev_tail[1025];
+                    afr_read_prev_trace_tail(prev_tail, sizeof(prev_tail));
+                    sb_append(&sb, ",\"prev_trace_tail\":");
+                    sb_append_json_escaped(&sb, prev_tail);
                     sb_append(&sb, "}}");
                     char hdr[128];
                     snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"bin_len\":%zu}\n", sb.len);
@@ -5693,6 +5763,10 @@ static void *bridge_thread_fn(void *arg) {
                     char trace_tail[1025];
                     afr_read_trace_tail(trace_tail, sizeof(trace_tail));
                     sb_append_json_escaped(&sb, trace_tail);
+                    char prev_tail[1025];
+                    afr_read_prev_trace_tail(prev_tail, sizeof(prev_tail));
+                    sb_append(&sb, ",\"prev_trace_tail\":");
+                    sb_append_json_escaped(&sb, prev_tail);
                     sb_append(&sb, "}}");
                     char hdr[128];
                     snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"bin_len\":%zu}\n", sb.len);

@@ -217,8 +217,10 @@ def check_probe_health(
             "warning": f"AFR_PROBE unavailable: {exc}",
         }
 
-    quarantined = bool(probe.get("quarantined", False))
-    wd_diag = str(probe.get("wd_diag", "") or "")
+    afr = probe.get("afr_status") if isinstance(probe.get("afr_status"), dict) else probe
+    quarantined = bool(afr.get("quarantined", probe.get("quarantined", False)))
+    wd_diag = str(afr.get("wd_diag") or probe.get("wd_diag") or "")
+    last_error = str(afr.get("last_error") or probe.get("last_error") or "")
     hub_build = int(probe.get("hub_build") or getattr(bridge, "hub_build", 0) or 0)
     errors: List[str] = []
 
@@ -232,6 +234,7 @@ def check_probe_health(
         "checked": True,
         "quarantined": quarantined,
         "wd_diag": wd_diag,
+        "last_error": last_error,
         "hub_build": hub_build,
         "min_hub_build": req_build,
         "errors": errors,
@@ -409,9 +412,13 @@ def verify_post_run(
         ]
 
     probe = bridge.afr_probe(title_id)
-    probe_files = probe.get("files") or []
-    quarantined = bool(probe.get("quarantined", False))
-    wd_diag = str(probe.get("wd_diag", "") or "")
+    afr = probe.get("afr_status") if isinstance(probe.get("afr_status"), dict) else probe
+    probe_files = afr.get("files") if isinstance(afr.get("files"), list) else (probe.get("files") or [])
+    quarantined = bool(afr.get("quarantined", probe.get("quarantined", False)))
+    wd_diag = str(afr.get("wd_diag") or probe.get("wd_diag") or "")
+    last_error = str(afr.get("last_error") or probe.get("last_error") or "")
+    trace_tail = str(afr.get("trace_tail") or probe.get("trace_tail") or "")
+    prev_trace_tail = str(afr.get("prev_trace_tail") or probe.get("prev_trace_tail") or "")
 
     results: List[Dict[str, Any]] = []
     all_ok = not quarantined and len(expected_files) > 0
@@ -451,8 +458,10 @@ def verify_post_run(
         "hub_build": probe.get("hub_build", 0),
         "quarantined": quarantined,
         "wd_diag": wd_diag,
+        "last_error": last_error,
         "checked_count": len(results),
         "opened_count": sum(1 for r in results if r["open_hits"] > 0),
         "files": results,
-        "trace_tail": probe.get("trace_tail", ""),
+        "trace_tail": trace_tail,
+        "prev_trace_tail": prev_trace_tail,
     }

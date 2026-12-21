@@ -21,6 +21,45 @@ if _STUDIO_DIR not in sys.path:
 
 from arabi_shaper import BIDI_CTRL_RE as CTRL_RE, TOKEN_RE
 
+# Persian/Urdu Kaf & Yeh normalization -> standard Arabic Kaf/Yeh
+PERSIAN_TO_ARABIC_MAP = str.maketrans({
+    "\u06A9": "\u0643",  # ک -> ك
+    "\u06CC": "\u064A",  # ی -> ي
+    "\u0649": "\u0649",  # keep alif maqsura as-is
+    "\uFB8E": "\uFED9",  # ﮎ -> ﻙ
+    "\uFB8F": "\uFEDA",  # ﮏ -> ﻚ
+    "\uFB90": "\uFEDB",  # ﮐ -> ﻛ
+    "\uFB91": "\uFEDC",  # ﮑ -> ﻜ
+    "\uFBFC": "\uFEF1",  # ﯼ -> ﻱ
+    "\uFBFD": "\uFEF2",  # ﯽ -> ﻲ
+    "\uFBFE": "\uFEF3",  # ﯾ -> ﻳ
+    "\uFBFF": "\uFEF4",  # ﯿ -> ﻴ
+})
+
+# Unexpected foreign-script leaks (Hebrew, Cyrillic, Thai, Devanagari, CJK, Hangul, Greek)
+FOREIGN_SCRIPT_RE = re.compile(
+    r"[\u0370-\u03FF"      # Greek
+    r"\u0400-\u04FF"       # Cyrillic
+    r"\u0590-\u05FF"       # Hebrew
+    r"\u0900-\u097F"       # Devanagari
+    r"\u0E00-\u0E7F"       # Thai
+    r"\u3040-\u30FF"       # Hiragana / Katakana
+    r"\u4E00-\u9FFF"       # CJK Unified Ideographs
+    r"\uAC00-\uD7AF]"      # Hangul
+)
+
+
+def normalize_persian_arabic_chars(text: str) -> str:
+    """Normalize Persian Kaf/Yeh variants (and their presentation forms) to standard Arabic."""
+    return str(text).translate(PERSIAN_TO_ARABIC_MAP)
+
+
+def find_foreign_script_leaks(orig_text: str, translated_text: str) -> List[str]:
+    """Return sorted unique foreign-script characters present in translation but absent in source."""
+    orig_foreign = set(FOREIGN_SCRIPT_RE.findall(str(orig_text or "")))
+    leaks = sorted({ch for ch in FOREIGN_SCRIPT_RE.findall(str(translated_text or "")) if ch not in orig_foreign})
+    return leaks
+
 
 ENGINE_PROFILES: Dict[str, Dict[str, bool]] = {
     "unity_tmp": {"strip_bidi": True, "convert_nl_to_br": True},
@@ -52,7 +91,8 @@ def clean_text_for_engine(
     prof = resolve_engine_profile(engine_profile)
     do_strip = prof["strip_bidi"] if strip_bidi is None else strip_bidi
     do_br = prof["convert_nl_to_br"] if convert_nl_to_br is None else convert_nl_to_br
-    s = CTRL_RE.sub("", str(text)) if do_strip else str(text)
+    s = normalize_persian_arabic_chars(str(text))
+    s = CTRL_RE.sub("", s) if do_strip else s
     if do_br:
         s = s.replace("\\r\\n", "<br>").replace("\\n", "<br>").replace("\r\n", "<br>").replace("\n", "<br>")
     return s
@@ -125,6 +165,11 @@ def validate_pair(
         ar_tokens = Counter(t for t in TOKEN_RE.findall(ar_clean) if not _is_ignored_tag(t))
         if orig_tokens != ar_tokens:
             errors.append(f"TOKEN_MISMATCH [{k}]: expected {dict(orig_tokens)}, got {dict(ar_tokens)}")
+            continue
+        leaks = find_foreign_script_leaks(orig_val, ar_clean)
+        if leaks:
+            leak_desc = ",".join(f"U+{ord(c):04X}" for c in leaks[:8])
+            errors.append(f"FOREIGN_SCRIPT_LEAK [{k}]: {leak_desc}")
             continue
         cleaned[k] = ar_clean
 

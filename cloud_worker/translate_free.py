@@ -38,6 +38,7 @@ if str(STUDIO_DIR) not in sys.path:
     sys.path.insert(0, str(STUDIO_DIR))
 
 from arabi_shaper import TOKEN_RE as UNIFIED_TOKEN_RE  # noqa: E402
+from arabi_validator import find_foreign_script_leaks, normalize_persian_arabic_chars  # noqa: E402
 
 # Explicit line-break / escape tokens checked alongside unified TOKEN_RE
 NEWLINE_TOKEN_RE = re.compile(r"(\\r\\n|\\n|\\r|\r\n|\n)")
@@ -558,9 +559,14 @@ def translate_batch_with_qa(
         if not isinstance(cand, str) or not cand.strip():
             pending_qa[k] = (orig_val, "missing_or_empty")
             continue
+        cand = normalize_persian_arabic_chars(cand.strip())
         ok, exp_toks, got_toks = check_token_parity(orig_val, cand)
-        if ok:
-            accepted[k] = cand.strip()
+        leaks = find_foreign_script_leaks(orig_val, cand)
+        if ok and not leaks:
+            accepted[k] = cand
+        elif leaks:
+            leak_desc = ",".join(f"U+{ord(c):04X}" for c in leaks[:8])
+            pending_qa[k] = (orig_val, f"foreign_script_leak={leak_desc}")
         else:
             pending_qa[k] = (orig_val, f"expected_tokens={exp_toks}, got_tokens={got_toks}")
 
@@ -573,8 +579,8 @@ def translate_batch_with_qa(
             for k, (orig_v, hint) in pending_qa.items()
         }
         retry_prompt = (
-            "الأسطر التالية فشلت في فحص تطابق الوسوم/المتغيرات. "
-            "أعد ترجمتها بصياغة عربية طبيعية مع الإبقاء الحرفي على كل وسم ومتغير وفاصل سطر كما ورد في source. "
+            "الأسطر التالية فشلت في فحص تطابق الوسوم/المتغيرات أو احتوت أحرفاً من لغات أجنبية (عبري/سيريلي/تايلاندي/صيني...). "
+            "أعد ترجمتها بعربية فصحى نقية 100% مع الإبقاء الحرفي على كل وسم ومتغير وفاصل سطر كما ورد في source. "
             "أعد كائن JSON بسيط {key: translated_string} فقط:\n"
             + json.dumps(retry_payload, ensure_ascii=False)
         )
@@ -588,9 +594,14 @@ def translate_batch_with_qa(
             if not isinstance(cand, str) or not cand.strip():
                 still_bad[k] = (orig_val, f"retry_{retry_idx + 1}_empty")
                 continue
+            cand = normalize_persian_arabic_chars(cand.strip())
             ok, exp_toks, got_toks = check_token_parity(orig_val, cand)
-            if ok:
-                accepted[k] = cand.strip()
+            leaks = find_foreign_script_leaks(orig_val, cand)
+            if ok and not leaks:
+                accepted[k] = cand
+            elif leaks:
+                leak_desc = ",".join(f"U+{ord(c):04X}" for c in leaks[:8])
+                still_bad[k] = (orig_val, f"foreign_script_leak={leak_desc}")
             else:
                 still_bad[k] = (orig_val, f"expected_tokens={exp_toks}, got_tokens={got_toks}")
         pending_qa = still_bad
