@@ -46,7 +46,7 @@
 #define ARABI_HUB_VERSION "v8.1-afr"
 #endif
 #ifndef ARABI_HUB_BUILD
-#define ARABI_HUB_BUILD 119
+#define ARABI_HUB_BUILD 120
 #endif
 
 static char g_tunnel_host[128] = "141.147.135.41";
@@ -57,6 +57,7 @@ static pthread_mutex_t g_sock_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_active_sock = -1;
 static char g_active_title[64] = "";
 static char g_active_app0[MAX_PATH_LEN] = "";
+static pthread_mutex_t g_active_app0_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_status_msg[256] = "جاهز — جاري الاتصال التلقائي بـ 141.147.135.41:47855...";
 
 static void wake_active_socket(void) {
@@ -381,6 +382,10 @@ static int synapse_is_proc_eboot_ready(pid_t pid, char *reason_out, size_t reaso
 static int synapse_query_arena_vmmap(pid_t pid, uint64_t base, uint64_t min_size, int *out_prot);
 static int synapse_is_arena_in_vmmap(pid_t pid, uint64_t base, uint64_t min_size);
 static int synapse_verify_rw_state_va(pid_t pid, uint64_t *state_va_io, uint64_t *state_slack_io);
+static int synapse_find_eboot_layout_ex(
+    pid_t game_pid, const char *app0_hint, const char *tid_hint,
+    uint64_t *mapbase_out, Elf64_Ehdr *ehdr_out, Elf64_Phdr *phdrs_out,
+    uint64_t *first_vaddr_out, int *from_file_out, char *err_out, size_t err_sz);
 static int synapse_find_eboot_layout(
     pid_t game_pid, uint64_t *mapbase_out, Elf64_Ehdr *ehdr_out, Elf64_Phdr *phdrs_out,
     uint64_t *first_vaddr_out, int *from_file_out, char *err_out, size_t err_sz);
@@ -978,6 +983,8 @@ static int afr_is_module_data_vma(
 
 static int afr_alloc_wx_pages(
     pid_t pid,
+    const char *tid_hint,
+    const char *app0_hint,
     uint64_t *code_va_out,
     uint64_t *data_va_out,
     int wait_timeout_ms,
@@ -1003,7 +1010,7 @@ static int afr_alloc_wx_pages(
     const char *state_src = "none";
 
     afr_trace("wx: find_eboot_layout pid=%d", (int)pid);
-    if (synapse_find_eboot_layout(pid, &mapbase, &ehdr, phdrs, &first_vaddr, &from_file, layout_err, sizeof(layout_err)) == 0) {
+    if (synapse_find_eboot_layout_ex(pid, app0_hint, tid_hint, &mapbase, &ehdr, phdrs, &first_vaddr, &from_file, layout_err, sizeof(layout_err)) == 0) {
         afr_trace("wx: scan_eboot_slacks from_file=%d", from_file);
         if (from_file) {
             synapse_scan_eboot_slacks(pid, mapbase, &ehdr, phdrs, first_vaddr, from_file,
@@ -1014,32 +1021,21 @@ static int afr_alloc_wx_pages(
         }
     }
     free(phdrs);
-    if (boot_code_va == 0 || boot_state_va == 0) {
-        afr_trace("wx: scan_elf_slacks_tier2");
-        int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
-        size_t vmsz = 0;
-        if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) == 0 && vmsz > 0) {
-            void *vmbuf = malloc(vmsz);
-            if (vmbuf) {
-                if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
-                    for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz && (boot_code_va == 0 || boot_state_va == 0);) {
-                        struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
-                        if (kve->kve_structsize <= 0) break;
-                        vp += kve->kve_structsize;
-                        if ((kve->kve_start & 0x3FFFULL) != 0) continue;
-                        if (!(kve->kve_protection & KVME_PROT_READ)) continue;
-                        if (afr_is_system_module_path(kve->kve_path)) continue;
-                        uint64_t prev_c = boot_code_va, prev_s = boot_state_va;
-                        synapse_scan_elf_slacks(pid, kve->kve_start,
-                                                &boot_code_va, &boot_needs_rx, &boot_code_slack,
-                                                &boot_state_va, &boot_state_slack);
-                        if (prev_c == 0 && boot_code_va != 0) code_src = "elf_memsz";
-                        if (prev_s == 0 && boot_state_va != 0) state_src = "elf_memsz";
-                    }
-                }
-                free(vmbuf);
-            }
-        }
+
+    /* Fast retry (#120): if eboot headers aren't readable from file yet (or yielded no
+     * mathematical p_memsz slack), return -2 immediately in <1ms BEFORE expensive dlsym
+     * and full KERN_PROC_VMMAP GOT scanning during early boot. */
+    if (!from_file || boot_code_va == 0 || boot_state_va == 0) {
+        uint64_t t_fast_ms = 0;
+        synapse_note_seen_pid(pid, &t_fast_ms);
+        afr_trace("wx: fast_retry from_file=%d code=0x%llx(%s) state=0x%llx(%s) t_ms=%llu",
+                  from_file,
+                  (unsigned long long)boot_code_va, code_src,
+                  (unsigned long long)boot_state_va, state_src,
+                  (unsigned long long)t_fast_ms);
+        snprintf(err_out, err_sz, "wx fast_retry (from_file=%d, code=%s, state=%s)",
+                 from_file, code_src, state_src);
+        return -2;
     }
 
     afr_trace("wx: dlsym libkernel");
@@ -1180,10 +1176,10 @@ static int afr_alloc_wx_pages(
                  (unsigned long long)boot_state_va, state_src, n_cands);
         return -2;
     }
-    /* Safe startup pacing (#119): while < 500ms since PID first seen, wait cleanly (-2) if
-     * eboot headers weren't ready from file yet or candidate count is still low (< 10).
-     * After 500ms, proceed with any cands >= 1 as long as mathematical p_memsz slack exists. */
-    if ((from_file == 0 || n_cands < 10) && t_gate_ms < 500ULL) {
+    /* Safe startup pacing (#120): since from_file == 1 and mathematical p_memsz slack
+     * are already verified above, hook immediately when n_cands >= 10 (~150-350ms).
+     * Only wait briefly (t_gate_ms < 500ms) when n_cands < 10 so small games proceed cleanly at 500ms. */
+    if (n_cands < 10 && t_gate_ms < 500ULL) {
         snprintf(err_out, err_sz, "wx early-boot wait (from_file=%d, cands=%d, t_ms=%llu)",
                  from_file, n_cands, (unsigned long long)t_gate_ms);
         return -2;
@@ -2029,7 +2025,7 @@ static int afr_is_eboot_got_ready(pid_t pid, int low_addr_only) {
 }
 
 static int afr_install_hooks(
-    pid_t pid, const char *tid, int low_addr_only,
+    pid_t pid, const char *tid, const char *app0_hint, int low_addr_only,
     uint64_t orig_funcs_out[AFR_NUM_FUNCS], char *err_out, size_t err_sz
 ) {
     uint64_t t_start_ms = 0;
@@ -2085,7 +2081,7 @@ static int afr_install_hooks(
     pthread_mutex_unlock(&g_afr_lock);
 
     int wx_wait_ms = low_addr_only ? 3000 : 4000;
-    int wx_rc = afr_alloc_wx_pages(pid, &stub_code, &stub_data, wx_wait_ms, err_out, err_sz);
+    int wx_rc = afr_alloc_wx_pages(pid, tid, app0_hint, &stub_code, &stub_data, wx_wait_ms, err_out, err_sz);
     if (wx_rc != 0) {
         pthread_mutex_lock(&g_afr_lock);
         if (wx_rc == -2 && stub_code != 0) {
@@ -2359,6 +2355,11 @@ static void *afr_watcher_thread(void *arg) {
 
         char cur_tid[64] = "", cur_app0[MAX_PATH_LEN] = "", found_tid[16] = "";
         detect_running_game(cur_tid, sizeof(cur_tid), cur_app0, sizeof(cur_app0));
+        if (cur_app0[0]) {
+            pthread_mutex_lock(&g_active_app0_lock);
+            snprintf(g_active_app0, sizeof(g_active_app0), "%s", cur_app0);
+            pthread_mutex_unlock(&g_active_app0_lock);
+        }
         pid_t pid = afr_find_game_pid(cur_tid[0] ? cur_tid : NULL, found_tid, sizeof(found_tid));
         const char *use_tid = cur_tid[0] ? cur_tid : found_tid;
 
@@ -2421,7 +2422,7 @@ static void *afr_watcher_thread(void *arg) {
                             (void)write(lfd, use_tid, strlen(use_tid));
                             close(lfd);
                         }
-                        int n = afr_install_hooks(pid, use_tid, init_low, cached_orig_funcs, err, sizeof(err));
+                        int n = afr_install_hooks(pid, use_tid, cur_app0, init_low, cached_orig_funcs, err, sizeof(err));
                         if (n > 0) {
                             unlink(AFR_ATTEMPT_LOCK);
                             attempt_lock_armed = 0;
@@ -3768,8 +3769,10 @@ static int synapse_read_eboot_self_phdrs(
     return found ? 0 : -1;
 }
 
-static int synapse_find_eboot_layout(
+static int synapse_find_eboot_layout_ex(
     pid_t game_pid,
+    const char *app0_hint,
+    const char *tid_hint,
     uint64_t *mapbase_out,
     Elf64_Ehdr *ehdr_out,
     Elf64_Phdr *phdrs_out,
@@ -3881,14 +3884,49 @@ static int synapse_find_eboot_layout(
     uint64_t first_vaddr = 0;
     int from_file = 0;
 
-    char app0_eboot[MAX_PATH_LEN] = "";
-    if (g_active_app0[0]) {
-        snprintf(app0_eboot, sizeof(app0_eboot), "%s/eboot.bin", g_active_app0);
+    /* Priority eboot.bin search (#120):
+     *   1) <app0_hint>/eboot.bin (handles PS4 and randomized PS5 sandbox paths immediately)
+     *   2) <g_active_app0>/eboot.bin (thread-safe snapshot)
+     *   3) /mnt/sandbox/<tid_hint>_000/app0/eboot.bin
+     *   4) /app0/eboot.bin */
+    char global_app0[MAX_PATH_LEN] = "";
+    pthread_mutex_lock(&g_active_app0_lock);
+    snprintf(global_app0, sizeof(global_app0), "%s", g_active_app0);
+    pthread_mutex_unlock(&g_active_app0_lock);
+
+    char cand_paths[4][MAX_PATH_LEN];
+    int n_paths = 0;
+    if (app0_hint && app0_hint[0]) {
+        snprintf(cand_paths[n_paths++], MAX_PATH_LEN, "%s/eboot.bin", app0_hint);
     }
-    if ((app0_eboot[0] && synapse_read_eboot_self_phdrs(app0_eboot, &eh, phdrs, &first_vaddr) == 0) ||
-        synapse_read_eboot_self_phdrs("/app0/eboot.bin", &eh, phdrs, &first_vaddr) == 0) {
-        from_file = 1;
-    } else if (vm_seg_cnt > 0) {
+    if (global_app0[0] && (!app0_hint || strcmp(global_app0, app0_hint) != 0)) {
+        snprintf(cand_paths[n_paths++], MAX_PATH_LEN, "%s/eboot.bin", global_app0);
+    }
+    if (tid_hint && tid_hint[0] && strcmp(tid_hint, "IDLE") != 0) {
+        snprintf(cand_paths[n_paths++], MAX_PATH_LEN, "/mnt/sandbox/%s_000/app0/eboot.bin", tid_hint);
+    }
+    snprintf(cand_paths[n_paths++], MAX_PATH_LEN, "/app0/eboot.bin");
+
+    char try_diag[512] = "";
+    size_t td_len = 0;
+    for (int ci = 0; ci < n_paths; ci++) {
+        errno = 0;
+        if (synapse_read_eboot_self_phdrs(cand_paths[ci], &eh, phdrs, &first_vaddr) == 0) {
+            from_file = 1;
+            afr_trace("wx: eboot_hdr ok path=%s", cand_paths[ci]);
+            break;
+        }
+        int e = errno;
+        if (td_len + 80 < sizeof(try_diag)) {
+            int wn = snprintf(try_diag + td_len, sizeof(try_diag) - td_len,
+                              "%s%s(e=%d)", td_len > 0 ? " " : "", cand_paths[ci], e);
+            if (wn > 0) td_len += (size_t)wn;
+        }
+    }
+    if (!from_file) {
+        afr_trace("wx: eboot_hdr miss %s", try_diag[0] ? try_diag : "none");
+    }
+    if (!from_file && vm_seg_cnt > 0) {
         /* Synthesize Elf64_Ehdr + PT_LOAD[] directly from KERN_PROC_VMMAP */
         eh.e_ident[EI_MAG0] = ELFMAG0;
         eh.e_ident[EI_MAG1] = ELFMAG1;
@@ -3933,6 +3971,22 @@ static int synapse_find_eboot_layout(
     if (first_vaddr_out) *first_vaddr_out = first_vaddr;
     if (from_file_out) *from_file_out = from_file;
     return 0;
+}
+
+static int synapse_find_eboot_layout(
+    pid_t game_pid,
+    uint64_t *mapbase_out,
+    Elf64_Ehdr *ehdr_out,
+    Elf64_Phdr *phdrs_out,
+    uint64_t *first_vaddr_out,
+    int *from_file_out,
+    char *err_out,
+    size_t err_sz
+) {
+    return synapse_find_eboot_layout_ex(
+        game_pid, NULL, NULL,
+        mapbase_out, ehdr_out, phdrs_out, first_vaddr_out, from_file_out, err_out, err_sz
+    );
 }
 
 static __attribute__((unused)) void synapse_tail_pad_scan(
@@ -6368,7 +6422,7 @@ static void *bridge_thread_fn(void *arg) {
                 } else {
                     char err[128] = "";
                     afr_trace_reset();
-                    int n = afr_install_hooks(gpid, found_tid, 0, NULL, err, sizeof(err));
+                    int n = afr_install_hooks(gpid, found_tid, NULL, 0, NULL, err, sizeof(err));
                     char resp[384];
                     if (n >= 0) {
                         pthread_mutex_lock(&g_afr_lock);
