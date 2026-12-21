@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/mount.h>
 #include <sys/proc.h>
@@ -45,7 +46,7 @@
 #define ARABI_HUB_VERSION "v8.1-afr"
 #endif
 #ifndef ARABI_HUB_BUILD
-#define ARABI_HUB_BUILD 117
+#define ARABI_HUB_BUILD 118
 #endif
 
 static char g_tunnel_host[128] = "141.147.135.41";
@@ -149,7 +150,115 @@ static int resolve_target_root(const char *target, char *root_out, size_t root_s
 #define AFR_MAX_WD_ENTRIES  32
 
 static volatile int g_afr_running = 1;
+static volatile int g_afr_exited = 0;
 static volatile int g_afr_auto_disabled = 0;
+
+#define ARABI_HUB_PID_FILE  "/data/arabi_hub.pid"
+#define ARABI_HUB_LOCK_FILE "/data/arabi_hub.lock"
+static int g_hub_lock_fd = -1;
+static int g_http_srv_fd = -1;
+
+static void hub_remove_pid_if_owner(void) {
+    int fd = open(ARABI_HUB_PID_FILE, O_RDONLY);
+    if (fd < 0) return;
+    char buf[32] = "";
+    ssize_t rd = read(fd, buf, sizeof(buf) - 1);
+    close(fd);
+    if (rd <= 0) return;
+    buf[rd] = '\0';
+    long stored = strtol(buf, NULL, 10);
+    if (stored == (long)getpid()) {
+        unlink(ARABI_HUB_PID_FILE);
+    }
+}
+
+static void hub_write_pid_file(void) {
+    const char *tmp_path = "/data/arabi_hub.pid.tmp";
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+    if (fd < 0) return;
+    char buf[32];
+    int n = snprintf(buf, sizeof(buf), "%ld\n", (long)getpid());
+    if (n > 0) (void)write(fd, buf, (size_t)n);
+    close(fd);
+    (void)rename(tmp_path, ARABI_HUB_PID_FILE);
+}
+
+static void hub_release_lock(void) {
+    if (g_hub_lock_fd >= 0) {
+        (void)flock(g_hub_lock_fd, LOCK_UN);
+        close(g_hub_lock_fd);
+        g_hub_lock_fd = -1;
+    }
+}
+
+static int hub_try_acquire_lock(void) {
+    if (g_hub_lock_fd >= 0) return 1;
+    int fd = open(ARABI_HUB_LOCK_FILE, O_RDWR | O_CREAT, 0644);
+    if (fd < 0) return 0;
+    if (flock(fd, LOCK_EX | LOCK_NB) == 0) {
+        g_hub_lock_fd = fd;
+        return 1;
+    }
+    close(fd);
+    return 0;
+}
+
+static void hub_wait_and_kill_pid(pid_t old_pid) {
+    if (old_pid <= 1 || old_pid == getpid()) return;
+    if (kill(old_pid, 0) != 0) return;
+    (void)kill(old_pid, SIGTERM);
+    for (int i = 0; i < 10; i++) {
+        usleep(50000);
+        if (kill(old_pid, 0) != 0) return;
+    }
+    (void)kill(old_pid, SIGKILL);
+    for (int i = 0; i < 6; i++) {
+        usleep(50000);
+        if (kill(old_pid, 0) != 0) return;
+    }
+}
+
+static void hub_terminate_previous_instances(void) {
+    /* 1) Terminate PID recorded in /data/arabi_hub.pid */
+    int fd = open(ARABI_HUB_PID_FILE, O_RDONLY);
+    if (fd >= 0) {
+        char buf[32] = "";
+        ssize_t rd = read(fd, buf, sizeof(buf) - 1);
+        close(fd);
+        if (rd > 0) {
+            buf[rd] = '\0';
+            pid_t old_pid = (pid_t)strtol(buf, NULL, 10);
+            if (old_pid > 1 && old_pid != getpid()) {
+                hub_wait_and_kill_pid(old_pid);
+            }
+        }
+    }
+
+    /* 2) Catch legacy instances (no PID file) strictly by exact ki_comm == "arabi_hub" */
+    int mib[3] = {CTL_KERN, KERN_PROC, KERN_PROC_PROC};
+    size_t sz = 0;
+    if (sysctl(mib, 3, NULL, &sz, NULL, 0) == 0 && sz > 0) {
+        void *pbuf = malloc(sz + 4096);
+        if (pbuf) {
+            size_t got = sz + 4096;
+            if (sysctl(mib, 3, pbuf, &got, NULL, 0) == 0 && got > 0) {
+                char *p = (char *)pbuf;
+                char *end = p + got;
+                pid_t self = getpid();
+                while (p < end) {
+                    struct kinfo_proc *ki = (struct kinfo_proc *)p;
+                    if (ki->ki_structsize <= 0) break;
+                    if (ki->ki_pid > 1 && ki->ki_pid != self &&
+                        strcmp(ki->ki_comm, "arabi_hub") == 0) {
+                        hub_wait_and_kill_pid(ki->ki_pid);
+                    }
+                    p += ki->ki_structsize;
+                }
+            }
+            free(pbuf);
+        }
+    }
+}
 static pthread_mutex_t g_afr_lock = PTHREAD_MUTEX_INITIALIZER;
 static pid_t g_afr_hooked_pid = -1;
 static char g_afr_hooked_tid[16] = "";
@@ -2372,7 +2481,23 @@ static void *afr_watcher_thread(void *arg) {
         }
         usleep(5000);
     }
+    g_afr_exited = 1;
     return NULL;
+}
+
+static void hub_start_afr_watcher(void) {
+    g_afr_exited = 0;
+    g_afr_running = 1;
+    pthread_t ath;
+    pthread_attr_t athr_attr;
+    pthread_attr_init(&athr_attr);
+    pthread_attr_setstacksize(&athr_attr, 512 * 1024);
+    if (pthread_create(&ath, &athr_attr, afr_watcher_thread, NULL) == 0) {
+        pthread_detach(ath);
+    } else {
+        g_afr_exited = 1;
+    }
+    pthread_attr_destroy(&athr_attr);
 }
 
 static void set_nonblock(int fd) {
@@ -4828,8 +4953,8 @@ static void *bridge_thread_fn(void *arg) {
 
         char hello[256];
         snprintf(hello, sizeof(hello),
-                 "{\"title_id\":\"%s\",\"ip\":\"ps5\",\"version\":\"%s\",\"build\":%d}\n",
-                 g_active_title, ARABI_HUB_VERSION, ARABI_HUB_BUILD);
+                 "{\"title_id\":\"%s\",\"ip\":\"ps5\",\"version\":\"%s\",\"build\":%d,\"hub_pid\":%d}\n",
+                 g_active_title, ARABI_HUB_VERSION, ARABI_HUB_BUILD, (int)getpid());
         if (send_all(sock, hello, strlen(hello)) != 0) {
             pthread_mutex_lock(&g_sock_lock);
             g_active_sock = -1;
@@ -5392,9 +5517,19 @@ static void *bridge_thread_fn(void *arg) {
                     int sent_ok = 0;
                     if (stat(new_elf, &st) == 0 && st.st_size > 0 && st.st_size <= (off_t)(1024 * 1024)) {
                         written_size = (long long)st.st_size;
-                        /* Stop background kernel/mdbg loops before handing off to elfldr (9021) */
+                        /* Stop afr_watcher_thread cleanly and wait for g_afr_exited (up to 2000ms) */
                         g_afr_running = 0;
-                        usleep(100000);
+                        for (int wi = 0; wi < 100 && !g_afr_exited; wi++) {
+                            usleep(20000);
+                        }
+                        /* Release HTTP 8080, PID file, and singleton lock BEFORE handing off to elfldr (9021) */
+                        if (g_http_srv_fd >= 0) {
+                            close(g_http_srv_fd);
+                            g_http_srv_fd = -1;
+                        }
+                        hub_remove_pid_if_owner();
+                        hub_release_lock();
+
                         int ldr = socket(AF_INET, SOCK_STREAM, 0);
                         if (ldr >= 0) {
                             struct sockaddr_in lsa;
@@ -5421,15 +5556,22 @@ static void *bridge_thread_fn(void *arg) {
                         }
                     }
                     if (!sent_ok) {
+                        /* Recover singleton lock, PID file, and AFR watcher if elfldr handoff failed */
+                        (void)hub_try_acquire_lock();
+                        hub_write_pid_file();
+                        hub_start_afr_watcher();
                         const char *err = "{\"ok\":false,\"error\":\"elf_loader_9021_failed\"}\n";
                         send_all(sock, err, strlen(err));
                     } else {
-                        char resp[160];
-                        snprintf(resp, sizeof(resp), "{\"ok\":true,\"written_size\":%lld,\"reloading\":true}\n", written_size);
+                        char resp[192];
+                        snprintf(resp, sizeof(resp),
+                                 "{\"ok\":true,\"written_size\":%lld,\"reloading\":true,\"old_pid\":%d}\n",
+                                 written_size, (int)getpid());
                         send_all(sock, resp, strlen(resp));
                         pthread_mutex_lock(&g_sock_lock);
                         g_active_sock = -1;
                         pthread_mutex_unlock(&g_sock_lock);
+                        shutdown(sock, SHUT_RDWR);
                         close(sock);
                         g_bridge_running = 0;
                         _exit(0);
@@ -5510,13 +5652,13 @@ static void *bridge_thread_fn(void *arg) {
                                          : 0;
                     pthread_mutex_lock(&g_afr_lock);
                     snprintf(tmp, sizeof(tmp),
-                             "{\"ok\":true,\"pid\":0,\"title_id\":\"IDLE\",\"hub_version\":\"%s\",\"hub_build\":%d,"
+                             "{\"ok\":true,\"pid\":0,\"title_id\":\"IDLE\",\"hub_version\":\"%s\",\"hub_build\":%d,\"hub_pid\":%d,"
                              "\"total_matches\":0,\"matches\":[],"
                              "\"afr_status\":{\"hooked_pid\":%d,\"hooked_tid\":\"%s\","
                              "\"hooks_installed\":%d,\"stub_page\":\"0x%llx\",\"stub_data\":\"0x%llx\","
                              "\"sandbox_status\":\"%s\",\"sandbox_msg\":\"%s\","
                              "\"quarantined\":%s,\"wd_diag\":\"%s\",\"last_error\":\"%s\",\"files\":[],\"trace_tail\":",
-                             ARABI_HUB_VERSION, ARABI_HUB_BUILD,
+                             ARABI_HUB_VERSION, ARABI_HUB_BUILD, (int)getpid(),
                              (int)g_afr_hooked_pid, g_afr_hooked_tid,
                              g_afr_hooks_installed, (unsigned long long)g_afr_stub_page,
                              (unsigned long long)g_afr_stub_data,
@@ -5651,13 +5793,13 @@ static void *bridge_thread_fn(void *arg) {
                     StrBuf sb = {0};
                     char tmp[1024];
                     snprintf(tmp, sizeof(tmp),
-                             "{\"ok\":true,\"pid\":%d,\"title_id\":\"%s\",\"hub_version\":\"%s\",\"hub_build\":%d,"
+                             "{\"ok\":true,\"pid\":%d,\"title_id\":\"%s\",\"hub_version\":\"%s\",\"hub_build\":%d,\"hub_pid\":%d,"
                              "\"libkernel\":\"%s\",\"libc\":\"%s\","
                              "\"orig_open_addr\":\"0x%llx\",\"orig_sceKernelOpen_addr\":\"0x%llx\","
                              "\"orig_fopen_addr\":\"0x%llx\",\"orig_sceFiosFHOpenSync_addr\":\"0x%llx\","
                              "\"segs_scanned\":%d,\"total_matches\":%d,"
                              "\"open_matches\":%d,\"sceKernelOpen_matches\":%d,\"fopen_matches\":%d,\"sceFiosFHOpenSync_matches\":%d,\"matches\":[",
-                             (int)game_pid, game_tid, ARABI_HUB_VERSION, ARABI_HUB_BUILD, lk_name, libc_name,
+                             (int)game_pid, game_tid, ARABI_HUB_VERSION, ARABI_HUB_BUILD, (int)getpid(), lk_name, libc_name,
                              (unsigned long long)orig_open, (unsigned long long)orig_sce_open,
                              (unsigned long long)orig_fopen, (unsigned long long)orig_fios_open,
                              ro_rw_segs_scanned, total_matches,
@@ -5746,13 +5888,13 @@ static void *bridge_thread_fn(void *arg) {
                                          : 0;
                     pthread_mutex_lock(&g_afr_lock);
                     snprintf(tmp, sizeof(tmp),
-                             "{\"ok\":true,\"pid\":0,\"title_id\":\"IDLE\",\"hub_version\":\"%s\",\"hub_build\":%d,"
+                             "{\"ok\":true,\"pid\":0,\"title_id\":\"IDLE\",\"hub_version\":\"%s\",\"hub_build\":%d,\"hub_pid\":%d,"
                              "\"total_matches\":0,\"matches\":[],"
                              "\"afr_status\":{\"hooked_pid\":%d,\"hooked_tid\":\"%s\","
                              "\"hooks_installed\":%d,\"stub_page\":\"0x%llx\",\"stub_data\":\"0x%llx\","
                              "\"sandbox_status\":\"%s\",\"sandbox_msg\":\"%s\","
                              "\"quarantined\":%s,\"wd_diag\":\"%s\",\"last_error\":\"%s\",\"files\":[],\"trace_tail\":",
-                             ARABI_HUB_VERSION, ARABI_HUB_BUILD,
+                             ARABI_HUB_VERSION, ARABI_HUB_BUILD, (int)getpid(),
                              (int)g_afr_hooked_pid, g_afr_hooked_tid,
                              g_afr_hooks_installed, (unsigned long long)g_afr_stub_page,
                              (unsigned long long)g_afr_stub_data,
@@ -8087,6 +8229,8 @@ static void handle_shutdown_sig(int sig) {
     (void)sig;
     g_bridge_running = 0;
     g_afr_running = 0;
+    hub_remove_pid_if_owner();
+    hub_release_lock();
     _exit(0);
 }
 
@@ -8094,16 +8238,27 @@ int main(void) {
     signal(SIGPIPE, SIG_IGN);
     signal(SIGTERM, handle_shutdown_sig);
     signal(SIGINT, handle_shutdown_sig);
+
+    /* Strict Singleton Gate (#118): eliminate previous arabi_hub instances first,
+     * then acquire exclusive non-blocking flock (retry up to 2500ms). Never allow a
+     * second bridge-only or second AFR watcher instance to run concurrently. */
+    hub_terminate_previous_instances();
+    int got_lock = 0;
+    for (int li = 0; li < 25; li++) {
+        if (hub_try_acquire_lock()) {
+            got_lock = 1;
+            break;
+        }
+        usleep(100000);
+    }
+    if (!got_lock) {
+        fprintf(stderr, "[arabi_hub] another instance holds %s — exiting cleanly\n", ARABI_HUB_LOCK_FILE);
+        _exit(0);
+    }
+    hub_write_pid_file();
     synapse_clear_disabled(NULL);
 
-    pthread_t ath;
-    pthread_attr_t athr_attr;
-    pthread_attr_init(&athr_attr);
-    pthread_attr_setstacksize(&athr_attr, 512 * 1024);
-    if (pthread_create(&ath, &athr_attr, afr_watcher_thread, NULL) == 0) {
-        pthread_detach(ath);
-    }
-    pthread_attr_destroy(&athr_attr);
+    hub_start_afr_watcher();
 
     if (g_bridge_running) {
         pthread_t th;
@@ -8112,8 +8267,10 @@ int main(void) {
         }
     }
 
-    int srv = socket(AF_INET, SOCK_STREAM, 0);
-    if (srv >= 0) {
+    int srv = -1;
+    for (int bi = 0; bi < 6; bi++) {
+        srv = socket(AF_INET, SOCK_STREAM, 0);
+        if (srv < 0) break;
         int opt = 1;
         setsockopt(srv, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
 
@@ -8123,12 +8280,19 @@ int main(void) {
         sa.sin_addr.s_addr = INADDR_ANY;
         sa.sin_port = htons(HTTP_PORT);
 
-        if (bind(srv, (struct sockaddr *)&sa, sizeof(sa)) != 0 || listen(srv, 16) != 0) {
-            fprintf(stderr, "[arabi_hub] warn: HTTP port %d bind/listen failed (%s), continuing bridge-only\n",
-                    HTTP_PORT, strerror(errno));
-            close(srv);
-            srv = -1;
+        if (bind(srv, (struct sockaddr *)&sa, sizeof(sa)) == 0 && listen(srv, 16) == 0) {
+            g_http_srv_fd = srv;
+            break;
         }
+        int berr = errno;
+        close(srv);
+        srv = -1;
+        if (berr != EADDRINUSE) break;
+        usleep(100000);
+    }
+    if (srv < 0) {
+        fprintf(stderr, "[arabi_hub] warn: HTTP port %d bind/listen failed after retries, continuing as sole singleton bridge\n",
+                HTTP_PORT);
     }
 
     if (srv >= 0) {
@@ -8141,6 +8305,8 @@ int main(void) {
                 } else {
                     handle_http_client(cfd);
                 }
+            } else if (g_http_srv_fd < 0) {
+                sleep(1);
             }
         }
     } else {
@@ -8148,5 +8314,7 @@ int main(void) {
             sleep(1);
         }
     }
+    hub_remove_pid_if_owner();
+    hub_release_lock();
     return 0;
 }

@@ -52,11 +52,13 @@ class PS5ReverseBridge:
         self.port = port
         self._lock = threading.Lock()
         self._sock: Optional[socket.socket] = None
+        self._sock_gen = 0
         self.connected = False
         self.title_id = ""
         self.ps5_ip = ""
         self.hub_version = ""
         self.hub_build = 0
+        self.hub_pid = 0
         self.tree: Dict[str, int] = {}  # "/rel/path" -> size (bytes), -1 for dir
         self.dirs: Dict[str, List[str]] = {"/": []}
         self.pkg_files: Dict[str, int] = {}  # "/app.pkg", "/patch.pkg" -> size (bytes)
@@ -97,31 +99,112 @@ class PS5ReverseBridge:
                 except OSError:
                     pass
 
-    def _close_active_socket(self):
+    @staticmethod
+    def _shutdown_and_close(sock: Optional[socket.socket]) -> None:
+        if sock is None:
+            return
+        try:
+            sock.shutdown(socket.SHUT_RDWR)
+        except Exception:
+            pass
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+    def _close_active_socket(self, expected_gen: Optional[int] = None):
         with self._lock:
+            if expected_gen is not None and expected_gen != self._sock_gen:
+                return
             self.connected = False
-            if self._sock:
-                try:
-                    self._sock.close()
-                except Exception:
-                    pass
-                self._sock = None
+            old_sock = self._sock
+            self._sock = None
+        self._shutdown_and_close(old_sock)
+
+    def _handle_new_connection(self, conn: socket.socket, addr, hello: dict) -> bool:
+        """
+        Validate incoming HELLO BEFORE touching the active connection.
+        Rejects stale connections carrying an older `hub_build` when connected,
+        and cleanly shuts down superseded sockets while bumping `_sock_gen`.
+        Returns True if accepted as the active connection, False if rejected.
+        """
+        new_title = hello.get("title_id", "UNKNOWN")
+        new_build = int(hello.get("build") or 0)
+        new_pid = int(hello.get("hub_pid") or 0)
+        new_ver = str(hello.get("version") or "")
+        is_idle = (not new_title) or (new_title == "IDLE")
+        old_sock = None
+        title_changed = False
+
+        with self._lock:
+            if (
+                self.connected
+                and self._sock is not None
+                and new_build > 0
+                and self.hub_build > 0
+                and new_build < self.hub_build
+            ):
+                print(
+                    f"[BRIDGE] WARNING: Rejected stale hub connection "
+                    f"build=#{new_build} pid={new_pid} (keeping active build=#{self.hub_build} pid={self.hub_pid})",
+                    flush=True,
+                )
+                reject = True
+            else:
+                reject = False
+                if self._sock is not None:
+                    print(
+                        f"[BRIDGE] WARNING: Replacing active socket "
+                        f"build=#{self.hub_build} pid={self.hub_pid} -> build=#{new_build} pid={new_pid}",
+                        flush=True,
+                    )
+                    old_sock = self._sock
+                if self.title_id and self.title_id != new_title:
+                    title_changed = True
+                self._sock = conn
+                self._sock_gen += 1
+                self.connected = True
+                self.title_id = new_title
+                self.ps5_ip = hello.get("ip", addr[0])
+                self.hub_version = new_ver
+                self.hub_build = new_build
+                self.hub_pid = new_pid
+                self.last_seen = time.time()
+                if is_idle:
+                    self.tree = {}
+                    self.dirs = {"/": []}
+
+        if reject:
+            self._shutdown_and_close(conn)
+            return False
+
+        if old_sock is not None:
+            self._shutdown_and_close(old_sock)
+        if title_changed or is_idle:
+            self.cleanup_mounts()
+        return True
 
     def _heartbeat_loop(self):
         while True:
             time.sleep(10)
             if not self.connected or self._streaming_active:
                 continue
+            with self._lock:
+                gen = self._sock_gen
             try:
                 resp, _ = self._rpc({"cmd": "PING"})
                 if not resp.get("ok"):
                     raise ConnectionError("PS5 PING failed")
-                if "version" in resp:
-                    self.hub_version = str(resp.get("version") or "")
-                if "build" in resp:
-                    self.hub_build = int(resp.get("build") or 0)
+                with self._lock:
+                    if gen == self._sock_gen:
+                        if "version" in resp:
+                            self.hub_version = str(resp.get("version") or "")
+                        if "build" in resp:
+                            self.hub_build = int(resp.get("build") or 0)
+                        if "hub_pid" in resp:
+                            self.hub_pid = int(resp.get("hub_pid") or 0)
             except Exception:
-                self._close_active_socket()
+                self._close_active_socket(expected_gen=gen)
 
     def _accept_loop(self):
         srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
@@ -135,33 +218,16 @@ class PS5ReverseBridge:
                 conn, addr = srv.accept()
                 self._enable_keepalive(conn)
                 conn.settimeout(10.0)
+                # Always read HELLO first BEFORE touching the active connection!
                 line = self._read_line(conn)
                 hello = json.loads(line)
                 conn.settimeout(30.0)
                 new_title = hello.get("title_id", "UNKNOWN")
                 is_idle = (not new_title) or (new_title == "IDLE")
-                title_changed = False
-                with self._lock:
-                    if self._sock:
-                        try:
-                            self._sock.close()
-                        except Exception:
-                            pass
-                    if self.title_id and self.title_id != new_title:
-                        title_changed = True
-                    self._sock = conn
-                    assigned = True
-                    self.connected = True
-                    self.title_id = new_title
-                    self.ps5_ip = hello.get("ip", addr[0])
-                    self.hub_version = str(hello.get("version") or "")
-                    self.hub_build = int(hello.get("build") or 0)
-                    self.last_seen = time.time()
-                    if is_idle:
-                        self.tree = {}
-                        self.dirs = {"/": []}
-                if title_changed or is_idle:
-                    self.cleanup_mounts()
+                accepted = self._handle_new_connection(conn, addr, hello)
+                if not accepted:
+                    continue
+                assigned = True
                 if not is_idle:
                     self.refresh_tree()
                     try:
@@ -172,10 +238,7 @@ class PS5ReverseBridge:
                     self.ensure_pkg_mounted()
             except Exception:
                 if conn is not None and not assigned:
-                    try:
-                        conn.close()
-                    except Exception:
-                        pass
+                    self._shutdown_and_close(conn)
                 time.sleep(0.5)
 
     @staticmethod
@@ -193,33 +256,34 @@ class PS5ReverseBridge:
         with self._lock:
             if not self._sock or not self.connected:
                 raise ConnectionError("PS5 غير متصل بالجسر حالياً")
+            sock = self._sock
+            gen = self._sock_gen
             old_to = None
             try:
                 if timeout and timeout > 0:
-                    old_to = self._sock.gettimeout()
-                    self._sock.settimeout(timeout)
+                    old_to = sock.gettimeout()
+                    sock.settimeout(timeout)
                 header = (json.dumps(cmd, ensure_ascii=False) + "\n").encode("utf-8")
-                self._sock.sendall(header)
+                sock.sendall(header)
                 if payload:
-                    self._sock.sendall(payload)
-                resp_line = self._read_line(self._sock)
+                    sock.sendall(payload)
+                resp_line = self._read_line(sock)
                 resp = json.loads(resp_line)
                 bin_len = int(resp.get("bin_len", 0))
-                bin_data = recv_exact(self._sock, bin_len) if bin_len > 0 else b""
-                self.last_seen = time.time()
+                bin_data = recv_exact(sock, bin_len) if bin_len > 0 else b""
+                if gen == self._sock_gen:
+                    self.last_seen = time.time()
                 return resp, bin_data
             except Exception as e:
-                self.connected = False
-                try:
-                    self._sock.close()
-                except Exception:
-                    pass
-                self._sock = None
+                if gen == self._sock_gen:
+                    self.connected = False
+                    self._sock = None
+                self._shutdown_and_close(sock)
                 raise ConnectionError(f"انقطع الاتصال مع السوني: {e}")
             finally:
-                if old_to is not None and self._sock is not None:
+                if old_to is not None and gen == self._sock_gen and self._sock is sock:
                     try:
-                        self._sock.settimeout(old_to)
+                        sock.settimeout(old_to)
                     except Exception:
                         pass
 
@@ -1035,6 +1099,7 @@ class PS5ReverseBridge:
             "ps5_ip": self.ps5_ip,
             "hub_version": self.hub_version,
             "hub_build": self.hub_build,
+            "hub_pid": self.hub_pid,
             "files_indexed": sum(1 for v in self.tree.values() if v >= 0),
             "bytes_pulled": self.bytes_pulled,
             "bytes_pushed": self.bytes_pushed,
