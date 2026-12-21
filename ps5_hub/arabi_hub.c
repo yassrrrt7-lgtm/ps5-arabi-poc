@@ -45,7 +45,7 @@
 #define ARABI_HUB_VERSION "v8.1-afr"
 #endif
 #ifndef ARABI_HUB_BUILD
-#define ARABI_HUB_BUILD 114
+#define ARABI_HUB_BUILD 115
 #endif
 
 static char g_tunnel_host[128] = "141.147.135.41";
@@ -801,18 +801,18 @@ static int afr_alloc_wx_pages(
     }
     uint64_t mmap_addr = (uint64_t)pm;
 
-    const char *hot_names[10] = {
+    enum { NUM_HOT_NAMES = 8 };
+    const char *hot_names[NUM_HOT_NAMES] = {
         "sceKernelGetProcessTimeCounter", "sceKernelGetProcessTime", "sceKernelClockGettime",
-        "clock_gettime", "gettimeofday", "sceKernelUsleep", "usleep", "nanosleep",
-        "sceKernelOpen", "open"
+        "clock_gettime", "gettimeofday", "sceKernelUsleep", "usleep", "nanosleep"
     };
-    uint64_t hot_addrs[10] = {0};
+    uint64_t hot_addrs[NUM_HOT_NAMES] = {0};
     uint32_t hc = 0;
     const char *libc_cands[3] = {"libc.prx", "libSceLibcInternal.sprx", "libc.sprx"};
     for (int ci = 0; ci < 3; ci++) {
         if (kernel_dynlib_handle(pid, libc_cands[ci], &hc) == 0 && hc != 0) break;
     }
-    for (int hi = 0; hi < 10; hi++) {
+    for (int hi = 0; hi < NUM_HOT_NAMES; hi++) {
         intptr_t p = kernel_dynlib_dlsym(pid, hk, hot_names[hi]);
         if (p <= 0 && hc != 0) p = kernel_dynlib_dlsym(pid, hc, hot_names[hi]);
         if (p > 0) hot_addrs[hi] = (uint64_t)p;
@@ -837,43 +837,60 @@ static int afr_alloc_wx_pages(
     synapse_note_seen_pid(pid, &t_scan_ms);
     afr_trace("wx: scan_vmmap_got t_ms=%llu", (unsigned long long)t_scan_ms);
     int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
+    void *vmbuf = NULL;
     size_t vmsz = 0;
-    if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) == 0 && vmsz > 0) {
-        void *vmbuf = malloc(vmsz);
-        if (vmbuf) {
-            if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
-                AfrModRange *mods = (AfrModRange *)calloc(256, sizeof(AfrModRange));
-                int n_mods = mods ? afr_collect_mod_rx_ranges(vmbuf, vmsz, 0, 0, mods, 256) : 0;
-                for (char *vp = (char *)vmbuf; mods && vp < (char *)vmbuf + vmsz && n_cands < MAX_HOT_CANDS;) {
-                    struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
-                    if (kve->kve_structsize <= 0) break;
-                    vp += kve->kve_structsize;
-                    uint64_t seg_sz = 0;
-                    if (!afr_is_module_data_vma(kve, mods, n_mods, 0, 0, 0, 0, 0, 1, &seg_sz)) continue;
-                    for (uint64_t off = 0; off < seg_sz && n_cands < MAX_HOT_CANDS; off += CHUNK_BUF_SIZE) {
-                        size_t to_rd = CHUNK_BUF_SIZE;
-                        if (off + to_rd > seg_sz) to_rd = (size_t)(seg_sz - off);
-                        if (mdbg_copyout(pid, (intptr_t)(kve->kve_start + off), io_buf, to_rd) != 0) break;
-                        for (size_t b = 0; b + 8 <= to_rd && n_cands < MAX_HOT_CANDS; b += 8) {
-                            uint64_t val = 0;
-                            memcpy(&val, io_buf + b, 8);
-                            if (val < 0x10000ULL) continue;
-                            for (int hi = 0; hi < 10; hi++) {
-                                if (hot_addrs[hi] && val == hot_addrs[hi]) {
-                                    cands[n_cands].got_addr = kve->kve_start + off + b;
-                                    cands[n_cands].orig_addr = val;
-                                    cands[n_cands].prio = hi;
-                                    n_cands++;
-                                    break;
-                                }
-                            }
+    for (int vm_try = 0; vm_try < 3; vm_try++) {
+        size_t need = 0;
+        if (sysctl(mib_vm, 4, NULL, &need, NULL, 0) != 0 || need == 0) break;
+        if (need > (size_t)128 * 1024 * 1024) break;
+        size_t cap = need + (need / 4) + 16384U;
+        void *buf = malloc(cap);
+        if (!buf) break;
+        size_t got = cap;
+        if (sysctl(mib_vm, 4, buf, &got, NULL, 0) == 0) {
+            if (got > 0) {
+                vmbuf = buf;
+                vmsz = got;
+            } else {
+                free(buf);
+            }
+            break;
+        }
+        int err = errno;
+        free(buf);
+        if (err != ENOMEM) break;
+    }
+    if (vmbuf) {
+        AfrModRange *mods = (AfrModRange *)calloc(256, sizeof(AfrModRange));
+        int n_mods = mods ? afr_collect_mod_rx_ranges(vmbuf, vmsz, 0, 0, mods, 256) : 0;
+        for (char *vp = (char *)vmbuf; mods && vp < (char *)vmbuf + vmsz && n_cands < MAX_HOT_CANDS;) {
+            struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+            if (kve->kve_structsize <= 0 || (size_t)kve->kve_structsize > (size_t)(((char *)vmbuf + vmsz) - vp)) break;
+            vp += kve->kve_structsize;
+            uint64_t seg_sz = 0;
+            if (!afr_is_module_data_vma(kve, mods, n_mods, 0, 0, 0, 0, 0, 1, &seg_sz)) continue;
+            for (uint64_t off = 0; off < seg_sz && n_cands < MAX_HOT_CANDS; off += CHUNK_BUF_SIZE) {
+                size_t to_rd = CHUNK_BUF_SIZE;
+                if (off + to_rd > seg_sz) to_rd = (size_t)(seg_sz - off);
+                if (mdbg_copyout(pid, (intptr_t)(kve->kve_start + off), io_buf, to_rd) != 0) break;
+                for (size_t b = 0; b + 8 <= to_rd && n_cands < MAX_HOT_CANDS; b += 8) {
+                    uint64_t val = 0;
+                    memcpy(&val, io_buf + b, 8);
+                    if (val < 0x10000ULL) continue;
+                    for (int hi = 0; hi < NUM_HOT_NAMES; hi++) {
+                        if (hot_addrs[hi] && val == hot_addrs[hi]) {
+                            cands[n_cands].got_addr = kve->kve_start + off + b;
+                            cands[n_cands].orig_addr = val;
+                            cands[n_cands].prio = hi;
+                            n_cands++;
+                            break;
                         }
                     }
                 }
-                free(mods);
             }
-            free(vmbuf);
         }
+        free(mods);
+        free(vmbuf);
     }
     free(io_buf);
 
@@ -1814,17 +1831,34 @@ static int afr_install_hooks(
 
     /* Lock stub_code to strict RX (PROT_READ | PROT_EXEC, never RWX) */
     afr_trace("hook: rx_lock stub_code");
+    int mp_rc = -1;
+    int vm_ok = 0;
     int cprot = 0;
-    if ((kernel_set_vmem_protection(pid, (intptr_t)stub_code, (size_t)AFR_STUB_CODE_SIZE, PROT_READ | PROT_EXEC) != 0 &&
-         kernel_mprotect(pid, (intptr_t)stub_code, (size_t)AFR_STUB_CODE_SIZE, PROT_READ | PROT_EXEC) != 0) ||
-        !synapse_query_arena_vmmap(pid, stub_code, AFR_STUB_CODE_SIZE, &cprot) ||
-        (cprot & 5) != 5 || (cprot & 2) != 0) {
+    int rx_ok = 0;
+    for (int rx_try = 0; rx_try < 3; rx_try++) {
+        cprot = 0;
+        mp_rc = kernel_set_vmem_protection(pid, (intptr_t)stub_code, (size_t)AFR_STUB_CODE_SIZE, PROT_READ | PROT_EXEC);
+        if (mp_rc != 0) {
+            mp_rc = kernel_mprotect(pid, (intptr_t)stub_code, (size_t)AFR_STUB_CODE_SIZE, PROT_READ | PROT_EXEC);
+        }
+        vm_ok = synapse_query_arena_vmmap(pid, stub_code, AFR_STUB_CODE_SIZE, &cprot);
+        if (mp_rc == 0 && vm_ok && (cprot & 5) == 5 && (cprot & 2) == 0) {
+            rx_ok = 1;
+            break;
+        }
+        if (rx_try < 2 && synapse_is_pid_alive(pid)) {
+            usleep(5000);
+        } else {
+            break;
+        }
+    }
+    if (!rx_ok) {
         pthread_mutex_lock(&g_afr_lock);
         g_afr_stub_page = 0; g_afr_stub_size = 0;
         g_afr_stub_data = 0; g_afr_stub_data_size = 0;
         pthread_mutex_unlock(&g_afr_lock);
-        snprintf(err_out, err_sz, "stub_code W^X RX lock failed (prot=0x%x)", cprot);
-        afr_trace("hook: rx_lock failed prot=0x%x", cprot);
+        snprintf(err_out, err_sz, "stub_code W^X RX lock failed (mp=%d vm=%d prot=0x%x)", mp_rc, vm_ok, cprot);
+        afr_trace("hook: rx_lock failed mp=%d vm=%d prot=0x%x", mp_rc, vm_ok, cprot);
         return -1;
     }
 
@@ -2510,24 +2544,32 @@ static int synapse_query_arena_vmmap(pid_t pid, uint64_t base, uint64_t min_size
     if (!synapse_is_valid_user_arena(base)) return 0;
     if (min_size < SYNAPSE_PAGE_SIZE) min_size = SYNAPSE_PAGE_SIZE;
     int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
-    size_t vmsz = 0;
-    if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) != 0 || vmsz == 0) return 0;
-    void *vmbuf = malloc(vmsz);
-    if (!vmbuf) return 0;
     int found = 0;
-    if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
-        for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + vmsz;) {
-            struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
-            if (kve->kve_structsize <= 0) break;
-            vp += kve->kve_structsize;
-            if (base >= kve->kve_start && (base + min_size) <= kve->kve_end) {
-                if (out_prot) *out_prot = kve->kve_protection;
-                found = 1;
-                break;
+    for (int vm_try = 0; vm_try < 3; vm_try++) {
+        size_t vmsz = 0;
+        if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) != 0 || vmsz == 0) break;
+        if (vmsz > (size_t)128 * 1024 * 1024) break;
+        size_t cap = vmsz + (vmsz / 4) + 16384U;
+        void *vmbuf = malloc(cap);
+        if (!vmbuf) break;
+        if (sysctl(mib_vm, 4, vmbuf, &cap, NULL, 0) == 0) {
+            for (char *vp = (char *)vmbuf; vp < (char *)vmbuf + cap;) {
+                struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+                if (kve->kve_structsize <= 0 || (size_t)kve->kve_structsize > (size_t)(((char *)vmbuf + cap) - vp)) break;
+                vp += kve->kve_structsize;
+                if (base >= kve->kve_start && (base + min_size) <= kve->kve_end) {
+                    if (out_prot) *out_prot = kve->kve_protection;
+                    found = 1;
+                    break;
+                }
             }
+            free(vmbuf);
+            break;
         }
+        int err = errno;
+        free(vmbuf);
+        if (err != ENOMEM) break;
     }
-    free(vmbuf);
     return found;
 }
 
