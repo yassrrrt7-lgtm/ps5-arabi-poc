@@ -33,20 +33,24 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import requests
+import sys
 
 ENGINE_DIR = Path(__file__).resolve().parent
 ARABIC_FONT_TTF = ENGINE_DIR / "assets" / "ArabicGameFont.ttf"
 
-TOKEN_RE = re.compile(
-    r"(~[^~\r\n]{1,40}~"
-    r"|\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}"
-    r"|<[^>]+>"
-    r"|%(?:\d+\$)?[+-]?(?:\d+)?(?:\.\d+)?[diuoxXfFeEgGaAcspn%]"
-    r"|\[[A-Za-z0-9_:\-]+\])"
+_STUDIO_DIR = str(ENGINE_DIR.parent / "studio")
+if _STUDIO_DIR not in sys.path:
+    sys.path.insert(0, _STUDIO_DIR)
+
+from arabi_shaper import (  # noqa: E402
+    ARABIC_RE,
+    CRITICAL_PRINTF_RE,
+    INVISIBLE_TAG_RE as TAG_STRIP_RE,
+    TOKEN_RE,
+    shape_arabic_text as _unified_shape_arabic_text,
+    shape_line as _unified_shape_line,
 )
-CRITICAL_PRINTF_RE = re.compile(r"%(?:\d+\$)?[+-]?(?:\d+)?(?:\.\d+)?[diuoxXfFeEgGaAcspn]")
-ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
-TAG_STRIP_RE = re.compile(r"~[^~\r\n]+~|<[^>]+>")
+
 LOCRES_MAGIC = bytes([0x0E, 0x14, 0x74, 0x75, 0x67, 0x4A, 0x03, 0xFC, 0x4A, 0x15, 0x90, 0x9D, 0xC3, 0x37, 0x7F, 0x1B])
 RE_MSG_XOR_KEY = bytes([0xCF, 0xCE, 0xFB, 0xF8, 0xEC, 0x0A, 0x33, 0x66, 0x93, 0xA9, 0x1D, 0x93, 0x50, 0x39, 0x5F, 0x09])
 
@@ -225,7 +229,18 @@ def load_custom_plugin(gdir: Path):
 
 def load_render_cfg(gdir: Path) -> dict:
     p = gdir / "render_config.json"
-    default = {"reshape": True, "bidi": True, "use_lro": True, "wrap_width": 32, "aes_key": "", "skip_keys": []}
+    default = {
+        "reshape": True,
+        "bidi": True,
+        "base_dir": "R",
+        "use_lro": False,
+        "strip_bidi": True,
+        "wrap_width": 32,
+        "cspace_mode": "off",
+        "engine_profile": "unity_tmp",
+        "aes_key": "",
+        "skip_keys": [],
+    }
     if p.exists():
         try:
             default.update(json.loads(p.read_text(encoding="utf-8")))
@@ -250,60 +265,27 @@ def is_human_translatable(s: str) -> bool:
 
 
 def shape_arabic_line(line: str, cfg: dict) -> str:
-    if not line or not ARABIC_RE.search(line):
-        return line
-    import arabic_reshaper
-    from bidi.algorithm import get_display
-
-    reshaper = arabic_reshaper.ArabicReshaper({"delete_harakat": False, "support_ligatures": True})
-    tokens = []
-
-    def repl(m):
-        idx = len(tokens)
-        tokens.append(m.group(0))
-        return "\u200F" + chr(0xE000 + idx) + "\u200F"
-
-    protected = TOKEN_RE.sub(repl, line)
-    out = reshaper.reshape(protected) if cfg.get("reshape", True) else protected
-    if cfg.get("bidi", True):
-        out = get_display(out, base_dir="R")
-    for idx, tok in enumerate(tokens):
-        out = out.replace("\u200F" + chr(0xE000 + idx) + "\u200F", tok).replace(chr(0xE000 + idx), tok)
-    if cfg.get("use_lro", True) and cfg.get("bidi", True):
-        out = "\u202D" + out + "\u202C"
-    return out
+    return _unified_shape_line(
+        line,
+        engine_profile=str(cfg.get("engine_profile", "generic") or "generic"),
+        cfg=cfg,
+    )
 
 
-def shape_arabic_text(text: str, cfg: dict, nl_token: str = "\n") -> str:
-    if not text or not ARABIC_RE.search(text):
-        return text
-    text = html.unescape(text)
-    wrap_w = int(cfg.get("wrap_width", 32) or 0)
-    parts = re.split(r"(~[nN]~|\r\n|\n)", text)
-    out_parts = []
-    for part in parts:
-        if part in ("~n~", "~N~", "\r\n", "\n") or not part:
-            out_parts.append(nl_token if part in ("~n~", "~N~", "\r\n", "\n") else part)
-            continue
-        if wrap_w > 0 and len(TAG_STRIP_RE.sub("", part)) > wrap_w:
-            toks = []
-
-            def tp(m):
-                idx = len(toks)
-                toks.append(m.group(0))
-                return f"__T{idx}__"
-
-            tmp = TOKEN_RE.sub(tp, part)
-            wrapped = textwrap.wrap(tmp, width=wrap_w, break_long_words=False, break_on_hyphens=False)
-            shaped_lines = []
-            for wl in wrapped:
-                for idx, tok in enumerate(toks):
-                    wl = wl.replace(f"__T{idx}__", tok)
-                shaped_lines.append(shape_arabic_line(wl, cfg))
-            out_parts.append(nl_token.join(shaped_lines))
-        else:
-            out_parts.append(shape_arabic_line(part, cfg))
-    return "".join(out_parts)
+def shape_arabic_text(
+    text: str,
+    cfg: dict,
+    nl_token: str = "\n",
+    rich_text_enabled: bool | None = None,
+) -> str:
+    return _unified_shape_arabic_text(
+        text,
+        engine_profile=str(cfg.get("engine_profile", "generic") or "generic"),
+        cfg=cfg,
+        nl_token=nl_token,
+        rich_text_enabled=rich_text_enabled,
+        unescape_html=True,
+    )
 
 
 def qa_repair_and_validate(ar: str, orig_en: str) -> tuple[str, bool, bool]:
@@ -558,7 +540,20 @@ def rebuild_unity_universal(raw_file: Path, out_file: Path, merged: dict, cfg: d
             elif f"TMP:{obj.path_id}" in merged and ARABIC_RE.search(merged[f"TMP:{obj.path_id}"]):
                 key = f"TMP:{obj.path_id}"
                 val = custom_fn(merged[key], master_en.get(key, ""), key, cfg) if custom_fn else merged[key]
-                tree["m_text"] = shape_arabic_text(val, cfg, nl_token="\n")
+                rt_enabled = bool(tree.get("m_enableRichText", 0))
+                if "m_characterSpacing" in tree:
+                    try:
+                        if float(tree["m_characterSpacing"]) != 0.0:
+                            tree["m_characterSpacing"] = 0.0
+                    except (TypeError, ValueError):
+                        pass
+                tmp_cfg = dict(cfg, engine_profile="unity_tmp")
+                tree["m_text"] = shape_arabic_text(
+                    val,
+                    tmp_cfg,
+                    nl_token="\n",
+                    rich_text_enabled=rt_enabled,
+                )
                 changed, patched_cnt = True, patched_cnt + 1
             elif f"UIT:{obj.path_id}" in merged and ARABIC_RE.search(merged[f"UIT:{obj.path_id}"]):
                 key = f"UIT:{obj.path_id}"

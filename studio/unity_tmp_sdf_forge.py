@@ -488,34 +488,113 @@ def _inject_texture2d(
     }
 
 
+def _resolve_external_path(obj: Any, file_id: int) -> str:
+    """Resolve `m_FileID` (1-indexed) to its external serialized filename/CAB basename."""
+    if file_id <= 0:
+        return ""
+    af = getattr(obj, "assets_file", None)
+    exts = getattr(af, "externals", None) if af is not None else None
+    if not exts or file_id - 1 >= len(exts):
+        return ""
+    raw_path = str(getattr(exts[file_id - 1], "path", "") or "")
+    return os.path.basename(raw_path).lower()
+
+
+def _is_tmp_sdf_material(saved_props: Dict[str, Any]) -> bool:
+    """True only if Material declares all standard TMP SDF atlas float properties."""
+    floats = saved_props.get("m_Floats") or []
+    keys = {k for k, _ in floats if isinstance(k, str)}
+    return {"_TextureWidth", "_TextureHeight", "_GradientScale"}.issubset(keys)
+
+
+def _lookup_external_atlas_info(
+    mat_obj: Any,
+    file_id: int,
+    pid: int,
+    updated_textures: Dict[int, Dict[str, Any]],
+    tex_padding_map: Dict[int, int],
+    external_atlas_map: Optional[Dict[str, Any]] = None,
+) -> Tuple[Optional[Dict[str, Any]], int]:
+    """
+    Resolve target atlas dimensions & padding for both local (`m_FileID == 0`) and
+    external (`m_FileID != 0`) `_MainTex` PPtr references on a TMP SDF Material.
+    """
+    if file_id == 0 and pid in updated_textures:
+        return updated_textures[pid], int(tex_padding_map.get(pid, 5))
+
+    if file_id != 0 and external_atlas_map:
+        ext_name = _resolve_external_path(mat_obj, file_id)
+        by_ext = external_atlas_map.get("by_external") or {}
+        by_pid = external_atlas_map.get("by_path_id") or {}
+
+        # 1) Exact (external_basename, path_id) match
+        ext_key = f"{ext_name}:{pid}" if ext_name else ""
+        if ext_key and ext_key in by_ext:
+            entry = by_ext[ext_key]
+            return {"width": int(entry["width"]), "height": int(entry["height"])}, int(entry.get("padding", 5))
+
+        # 2) Explicit external path_id registry match
+        pid_key = str(pid)
+        if pid_key in by_pid:
+            entry = by_pid[pid_key]
+            return {"width": int(entry["width"]), "height": int(entry["height"])}, int(entry.get("padding", 5))
+
+        # 3) Explicit global default override (only when caller explicitly sets match_all_tmp)
+        if external_atlas_map.get("match_all_tmp") and "default" in external_atlas_map:
+            entry = external_atlas_map["default"]
+            return {"width": int(entry["width"]), "height": int(entry["height"])}, int(entry.get("padding", 5))
+
+    # 4) Cross-file match inside the same loaded bundle/env (only if caller passed `pid` in updated_textures)
+    if file_id != 0 and pid in updated_textures:
+        return updated_textures[pid], int(tex_padding_map.get(pid, 5))
+
+    return None, 5
+
+
 def _sync_material_properties(
     mat_obj: Any,
     updated_textures: Dict[int, Dict[str, Any]],
     tex_padding_map: Dict[int, int],
+    external_atlas_map: Optional[Dict[str, Any]] = None,
 ) -> bool:
-    """Sync _TextureWidth, _TextureHeight, and _GradientScale on TMP Materials."""
+    """
+    Sync `_TextureWidth`, `_TextureHeight`, and `_GradientScale` on TMP SDF Materials,
+    supporting both local (`m_FileID == 0`) and external (`m_FileID != 0`) atlas refs.
+    Guards strictly via `_is_tmp_sdf_material` so non-TMP materials are never modified.
+    """
     try:
         tree = mat_obj.read_typetree()
     except Exception:
         return False
 
     saved = tree.get("m_SavedProperties") or {}
+    if not _is_tmp_sdf_material(saved):
+        return False
+
     tex_envs = saved.get("m_TexEnvs") or []
     target_info = None
-    target_pid = None
+    padding = 5
     for name, val in tex_envs:
         if name == "_MainTex" and isinstance(val, dict):
             mtex = val.get("m_Texture") or {}
+            file_id = int(mtex.get("m_FileID", 0))
             pid = int(mtex.get("m_PathID", 0))
-            if int(mtex.get("m_FileID", 0)) == 0 and pid in updated_textures:
-                target_info = updated_textures[pid]
-                target_pid = pid
+            if pid == 0:
+                continue
+            target_info, padding = _lookup_external_atlas_info(
+                mat_obj,
+                file_id,
+                pid,
+                updated_textures,
+                tex_padding_map,
+                external_atlas_map=external_atlas_map,
+            )
+            if target_info is not None:
                 break
 
-    if not target_info or target_pid is None:
+    if not target_info:
         return False
 
-    padding = tex_padding_map.get(target_pid, 5)
     floats = saved.get("m_Floats") or []
     new_floats = []
     replacements = {
@@ -523,15 +602,49 @@ def _sync_material_properties(
         "_TextureHeight": float(target_info["height"]),
         "_GradientScale": float(padding + 1),
     }
+    changed = False
     for k, v in floats:
         if k in replacements:
-            new_floats.append([k, replacements[k]])
+            new_v = replacements[k]
+            if float(v) != new_v:
+                changed = True
+            new_floats.append([k, new_v])
         else:
             new_floats.append([k, v])
+    if not changed:
+        return False
     saved["m_Floats"] = new_floats
     tree["m_SavedProperties"] = saved
     mat_obj.save_typetree(tree)
     return True
+
+
+def _build_external_atlas_meta(
+    updated_textures: Dict[int, Dict[str, Any]],
+    tex_padding_map: Dict[int, int],
+    source_asset_name: str = "",
+) -> Dict[str, Any]:
+    """Export portable external atlas metadata so separate Material bundles can sync."""
+    by_external: Dict[str, Dict[str, Any]] = {}
+    by_path_id: Dict[str, Dict[str, Any]] = {}
+    src_base = os.path.basename(source_asset_name).lower() if source_asset_name else ""
+    for pid, info in updated_textures.items():
+        entry = {
+            "path_id": int(pid),
+            "name": str(info.get("name", "")),
+            "width": int(info["width"]),
+            "height": int(info["height"]),
+            "padding": int(tex_padding_map.get(pid, 5)),
+            "source_asset": src_base,
+        }
+        by_path_id[str(pid)] = entry
+        if src_base:
+            by_external[f"{src_base}:{pid}"] = entry
+    return {
+        "by_external": by_external,
+        "by_path_id": by_path_id,
+        "match_all_tmp": False,
+    }
 
 
 def discover_font_bundles(
@@ -661,6 +774,8 @@ def patch_unity_tmp_fonts(
     padding_override: Optional[int] = None,
     packer: str = "lz4",
     swizzle_mode: str = "auto",
+    external_atlas_map: Optional[Dict[str, Any]] = None,
+    emit_atlas_meta_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Locate all TMP_FontAsset + Texture2D objects in `asset_path`, generate SDF atlas
@@ -819,12 +934,27 @@ def patch_unity_tmp_fonts(
                 "textures": tex_results,
             })
 
-        # Sync TMP Materials in the same bundle
+        # Sync TMP Materials in the same bundle (both m_FileID == 0 and external m_FileID != 0)
         synced_materials = 0
         for obj in env.objects:
             if obj.type.name == "Material":
-                if _sync_material_properties(obj, updated_textures, tex_padding_map):
+                if _sync_material_properties(
+                    obj,
+                    updated_textures,
+                    tex_padding_map,
+                    external_atlas_map=external_atlas_map,
+                ):
                     synced_materials += 1
+
+        if emit_atlas_meta_path:
+            meta_payload = _build_external_atlas_meta(
+                updated_textures,
+                tex_padding_map,
+                source_asset_name=os.path.basename(asset_path),
+            )
+            meta_p = Path(emit_atlas_meta_path)
+            meta_p.parent.mkdir(parents=True, exist_ok=True)
+            meta_p.write_text(json.dumps(meta_payload, ensure_ascii=False, indent=2), encoding="utf-8")
 
         # Commit any modified `.resS` subfile buffers back into BundleFile
         if is_bundle and res_buffers:
@@ -874,6 +1004,49 @@ def patch_unity_tmp_fonts(
     }
 
 
+def sync_external_materials_only(
+    asset_path: str,
+    out_path: str,
+    external_atlas_map: Dict[str, Any],
+    packer: str = "lz4",
+) -> Dict[str, Any]:
+    """
+    Sync `_TextureWidth`, `_TextureHeight`, and `_GradientScale` on TMP SDF Materials
+    in a separate bundle referencing upgraded external font atlases (`m_FileID != 0`).
+    """
+    import UnityPy
+
+    if not os.path.isfile(asset_path):
+        return {"ok": False, "file": asset_path, "reason": f"Input file not found: {asset_path}"}
+
+    env = UnityPy.load(asset_path)
+    synced = 0
+    for obj in env.objects:
+        if obj.type.name == "Material":
+            if _sync_material_properties(obj, {}, {}, external_atlas_map=external_atlas_map):
+                synced += 1
+
+    root_file = env.file
+    is_bundle = type(root_file).__name__ == "BundleFile"
+    if is_bundle:
+        packer_arg = None if packer in ("none", "raw", "") else packer
+        saved_bytes = root_file.save(packer=packer_arg)
+    else:
+        saved_bytes = root_file.save()
+
+    out_p = Path(out_path)
+    out_p.parent.mkdir(parents=True, exist_ok=True)
+    out_p.write_bytes(saved_bytes)
+
+    return {
+        "ok": True,
+        "input_file": asset_path,
+        "output_file": out_path,
+        "output_size": os.path.getsize(out_path),
+        "synced_materials": synced,
+    }
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(
         description="Universal Unity TMP_FontAsset SDF Forge (msdf-atlas-gen + UnityPy + PS Swizzle)"
@@ -902,7 +1075,26 @@ def main() -> int:
         default="auto",
         help="PlayStation GNM texture swizzle mode (default: auto)",
     )
+    ap.add_argument(
+        "--external-atlas-json",
+        default=None,
+        help="Optional JSON atlas metadata to sync external (m_FileID != 0) TMP Material refs",
+    )
+    ap.add_argument(
+        "--emit-atlas-meta",
+        default=None,
+        help="Optional output JSON path to write upgraded atlas dimensions for cross-bundle sync",
+    )
+    ap.add_argument(
+        "--sync-materials-only",
+        action="store_true",
+        help="Only sync TMP SDF Materials using --external-atlas-json without baking fonts",
+    )
     args = ap.parse_args()
+
+    ext_atlas_map = None
+    if args.external_atlas_json:
+        ext_atlas_map = json.loads(Path(args.external_atlas_json).read_text(encoding="utf-8"))
 
     if args.discover:
         if not args.catalog and not args.tree:
@@ -912,6 +1104,15 @@ def main() -> int:
         if not args.asset:
             ap.error("asset path is required with --inspect")
         res = inspect_unity_fonts(args.asset)
+    elif args.sync_materials_only:
+        if not args.asset or not args.out or not ext_atlas_map:
+            ap.error("--sync-materials-only requires asset, --out, and --external-atlas-json")
+        res = sync_external_materials_only(
+            asset_path=args.asset,
+            out_path=args.out,
+            external_atlas_map=ext_atlas_map,
+            packer=args.packer,
+        )
     else:
         if not args.asset or not args.out:
             ap.error("asset path and --out are required unless --inspect or --discover is specified")
@@ -923,6 +1124,8 @@ def main() -> int:
             padding_override=args.padding,
             packer=args.packer,
             swizzle_mode=args.swizzle,
+            external_atlas_map=ext_atlas_map,
+            emit_atlas_meta_path=args.emit_atlas_meta,
         )
 
     print(json.dumps(res, ensure_ascii=False, indent=2))

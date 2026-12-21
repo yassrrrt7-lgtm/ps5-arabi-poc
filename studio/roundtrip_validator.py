@@ -361,14 +361,211 @@ def validate_unity_roundtrip(
     }
 
 
+def _collect_ress_sizes(env: Any) -> Dict[str, int]:
+    """Return map of basename(`.resS`) -> byte length inside a BundleFile."""
+    sizes: Dict[str, int] = {}
+    root_file = getattr(env, "file", None)
+    if type(root_file).__name__ == "BundleFile" and hasattr(root_file, "files") and isinstance(root_file.files, dict):
+        for fname, fobj in root_file.files.items():
+            if fname.endswith(".resS") and hasattr(fobj, "bytes"):
+                sizes[os.path.basename(fname)] = len(bytes(fobj.bytes))
+    return sizes
+
+
+def _collect_texture_stream_meta(env: Any) -> Dict[int, Dict[str, Any]]:
+    """Collect Texture2D `.resS` stream metadata keyed by path_id."""
+    meta: Dict[int, Dict[str, Any]] = {}
+    for obj in env.objects:
+        if obj.type.name != "Texture2D":
+            continue
+        try:
+            tex = obj.read()
+            stream = getattr(tex, "m_StreamData", None)
+            if stream is None:
+                continue
+            off = int(getattr(stream, "offset", 0) or 0)
+            sz = int(getattr(stream, "size", 0) or 0)
+            sp = str(getattr(stream, "path", "") or "")
+            meta[int(obj.path_id)] = {
+                "name": str(getattr(tex, "m_Name", "") or ""),
+                "width": int(getattr(tex, "m_Width", 0) or 0),
+                "height": int(getattr(tex, "m_Height", 0) or 0),
+                "offset": off,
+                "size": sz,
+                "path": sp,
+                "res_key": os.path.basename(sp) if sp else "",
+            }
+        except Exception:
+            meta[int(obj.path_id)] = {"read_error": True}
+    return meta
+
+
+def validate_unity_ress_integrity(
+    env: Any,
+    orig_env: Optional[Any] = None,
+    align_bytes: int = 256,
+) -> Dict[str, Any]:
+    """
+    Verify `.resS` stream integrity in a Unity bundle:
+      - STRICT bounds check (`offset + size <= len(resS)`) for ALL textures referencing an
+        embedded `.resS` subfile.
+      - STRICT `align_bytes` (default 256-byte) alignment check ONLY for Texture2D objects
+        that were modified/upgraded compared to `orig_env` (avoids false positives on
+        untouched original textures in other games).
+    """
+    res_sizes = _collect_ress_sizes(env)
+    tex_meta = _collect_texture_stream_meta(env)
+    orig_tex_meta = _collect_texture_stream_meta(orig_env) if orig_env is not None else {}
+
+    checked = 0
+    errors: List[str] = []
+    modified_checked: List[Dict[str, Any]] = []
+
+    for pid, info in sorted(tex_meta.items()):
+        if info.get("read_error"):
+            errors.append(f"Texture2D path_id={pid} failed to parse metadata")
+            continue
+        sz = info["size"]
+        if sz <= 0:
+            continue
+        off = info["offset"]
+        res_key = info["res_key"]
+        if off < 0:
+            errors.append(f"Texture2D '{info['name']}' (path_id={pid}) has negative .resS offset={off}")
+            continue
+        if res_key not in res_sizes:
+            # External .resS not inside this bundle; cannot bound-check locally.
+            continue
+        checked += 1
+        res_len = res_sizes[res_key]
+        if off + sz > res_len:
+            errors.append(
+                f"Texture2D '{info['name']}' (path_id={pid}) exceeds .resS bounds: "
+                f"offset={off} + size={sz} = {off + sz} > {res_len} ({res_key})"
+            )
+
+        if orig_env is not None:
+            orig_info = orig_tex_meta.get(pid)
+            is_modified = (
+                orig_info is None
+                or orig_info.get("offset") != off
+                or orig_info.get("size") != sz
+                or orig_info.get("width") != info["width"]
+                or orig_info.get("height") != info["height"]
+                or orig_info.get("res_key") != res_key
+            )
+            if is_modified:
+                aligned = (off % align_bytes) == 0
+                modified_checked.append({
+                    "path_id": pid,
+                    "name": info["name"],
+                    "offset": off,
+                    "size": sz,
+                    "aligned_256": aligned,
+                })
+                if not aligned:
+                    errors.append(
+                        f"Modified Texture2D '{info['name']}' (path_id={pid}) has unaligned .resS offset={off} "
+                        f"(expected multiple of {align_bytes})"
+                    )
+
+    return {
+        "ok": len(errors) == 0,
+        "ress_files": res_sizes,
+        "ress_checked_textures": checked,
+        "modified_ress_textures": modified_checked,
+        "ress_errors": errors,
+    }
+
+
+def validate_unity_patched(
+    orig_path: str,
+    patched_path: str,
+    align_bytes: int = 256,
+) -> Dict[str, Any]:
+    """
+    Validate a patched Unity .bundle/.assets file against its untouched original:
+      1. Both files load cleanly in UnityPy.
+      2. Header integrity (`type`, `signature`, `version_engine`, `subfile_count`).
+      3. Exact `(asset_name, path_id, type_name)` object-set parity (no dropped/corrupt objects).
+      4. Strict `.resS` bounds check for all textures + 256-byte alignment for modified textures.
+    """
+    if not os.path.isfile(orig_path):
+        return {"ok": False, "mode": "unity_patched", "file": orig_path, "reason": f"Original not found: {orig_path}"}
+    if not os.path.isfile(patched_path):
+        return {"ok": False, "mode": "unity_patched", "file": patched_path, "reason": f"Patched file not found: {patched_path}"}
+
+    try:
+        import UnityPy
+    except ImportError as exc:
+        return {"ok": False, "mode": "unity_patched", "reason": f"UnityPy is not installed: {exc}"}
+
+    try:
+        orig_env = UnityPy.load(orig_path)
+        patched_env = UnityPy.load(patched_path)
+    except Exception as exc:
+        return {"ok": False, "mode": "unity_patched", "reason": f"Failed to open Unity file: {exc}"}
+
+    orig_header = _extract_unity_header(orig_env)
+    patched_header = _extract_unity_header(patched_env)
+
+    reasons: List[str] = []
+    if orig_header.get("type") != patched_header.get("type"):
+        reasons.append(f"Root file type changed: {orig_header.get('type')} -> {patched_header.get('type')}")
+    if orig_header.get("signature") != patched_header.get("signature"):
+        reasons.append(f"Signature changed: {orig_header.get('signature')} -> {patched_header.get('signature')}")
+    if orig_header.get("version_engine") != patched_header.get("version_engine"):
+        reasons.append(f"Engine version changed: {orig_header.get('version_engine')} -> {patched_header.get('version_engine')}")
+    if orig_header.get("subfile_count") != patched_header.get("subfile_count"):
+        reasons.append(f"Subfile count changed: {orig_header.get('subfile_count')} -> {patched_header.get('subfile_count')}")
+
+    try:
+        orig_objects = _collect_unity_objects(orig_env)
+        patched_objects = _collect_unity_objects(patched_env)
+    except Exception as exc:
+        return {"ok": False, "mode": "unity_patched", "reason": f"Failed to inspect Unity objects: {exc}"}
+
+    orig_keys = set(orig_objects.keys())
+    patched_keys = set(patched_objects.keys())
+    missing = sorted(orig_keys - patched_keys)
+    extra = sorted(patched_keys - orig_keys)
+    if missing:
+        reasons.append(f"{len(missing)} objects missing in patched file")
+    if extra:
+        reasons.append(f"{len(extra)} unexpected extra objects in patched file")
+
+    modified_count = sum(
+        1 for k in (orig_keys & patched_keys) if orig_objects[k] != patched_objects[k]
+    )
+
+    ress_res = validate_unity_ress_integrity(patched_env, orig_env=orig_env, align_bytes=align_bytes)
+    if not ress_res["ok"]:
+        reasons.extend(ress_res["ress_errors"])
+
+    return {
+        "ok": len(reasons) == 0,
+        "mode": "unity_patched",
+        "orig_file": orig_path,
+        "patched_file": patched_path,
+        "orig_object_count": len(orig_objects),
+        "patched_object_count": len(patched_objects),
+        "modified_object_count": modified_count,
+        "ress": ress_res,
+        "reason": None if not reasons else "; ".join(reasons),
+    }
+
+
 def validate_roundtrip(
     file_path: str,
     mode: str = "auto",
     packer: str = "lz4",
     rebuilt_path: Optional[str] = None,
+    patched_path: Optional[str] = None,
 ) -> Dict[str, Any]:
     resolved_mode = detect_mode(file_path, mode)
     if resolved_mode == "unity":
+        if patched_path:
+            return validate_unity_patched(file_path, patched_path)
         return validate_unity_roundtrip(file_path, packer=packer)
     return validate_raw_roundtrip(file_path, rebuilt_path=rebuilt_path)
 
@@ -394,14 +591,31 @@ def main() -> int:
         default=None,
         help="Optional rebuilt file path for raw/generic SHA-256 comparison",
     )
+    parser.add_argument(
+        "--patched",
+        default=None,
+        help="Optional patched Unity .bundle/.assets path to verify against original (header, objects, .resS bounds & 256B alignment)",
+    )
+    parser.add_argument(
+        "--check-ress-only",
+        action="store_true",
+        help="Verify Unity bundle loads cleanly and all .resS texture bounds are valid (read-only)",
+    )
     args = parser.parse_args()
 
-    result = validate_roundtrip(
-        args.file,
-        mode=args.mode,
-        packer=args.packer,
-        rebuilt_path=args.rebuilt,
-    )
+    if args.check_ress_only:
+        import UnityPy
+        env = UnityPy.load(args.file)
+        ress = validate_unity_ress_integrity(env, orig_env=None)
+        result = {"ok": ress["ok"], "mode": "unity_ress_bounds", "file": args.file, "ress": ress}
+    else:
+        result = validate_roundtrip(
+            args.file,
+            mode=args.mode,
+            packer=args.packer,
+            rebuilt_path=args.rebuilt,
+            patched_path=args.patched,
+        )
     print(json.dumps(result, ensure_ascii=False, indent=2))
     return 0 if result.get("ok") else 1
 

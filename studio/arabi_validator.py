@@ -12,16 +12,14 @@ import os
 import re
 import sys
 from collections import Counter
+from pathlib import Path
 from typing import Dict, List, Tuple
 
-CTRL_RE = re.compile(r"[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]")
-TOKEN_RE = re.compile(
-    r"(\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}"
-    r"|<[^>]+>"
-    r"|%(?:\d+\$)?[+-]?(?:\d+)?(?:\.\d+)?[diuoxXfFeEgGaAcspn%]"
-    r"|\$\d+"
-    r"|\[[A-Za-z0-9_:\-]+\])"
-)
+_STUDIO_DIR = str(Path(__file__).resolve().parent)
+if _STUDIO_DIR not in sys.path:
+    sys.path.insert(0, _STUDIO_DIR)
+
+from arabi_shaper import BIDI_CTRL_RE as CTRL_RE, TOKEN_RE
 
 
 ENGINE_PROFILES: Dict[str, Dict[str, bool]] = {
@@ -92,9 +90,18 @@ def validate_pair(
     convert_nl_to_br: bool | None = None,
     engine_profile: str = "generic",
     strip_bidi: bool | None = None,
+    allow_cspace_tag: bool = False,
 ) -> Tuple[bool, Dict[str, str], List[str]]:
     errors: List[str] = []
     cleaned: Dict[str, str] = {}
+
+    def _is_ignored_tag(tok: str) -> bool:
+        low = tok.lower()
+        if low in ("<br>", "<br/>", "<br />"):
+            return True
+        if allow_cspace_tag and (low == "</cspace>" or (low.startswith("<cspace=") and low.endswith(">"))):
+            return True
+        return False
 
     for k, orig_val in orig_map.items():
         if k not in ar_map or not str(ar_map[k]).strip():
@@ -113,9 +120,9 @@ def validate_pair(
             convert_nl_to_br=convert_nl_to_br,
         )
 
-        # Ignore <br> count differences when comparing variables/tags, or compare non-<br> tokens strictly
-        orig_tokens = Counter(t for t in TOKEN_RE.findall(orig_norm) if t.lower() != "<br>")
-        ar_tokens = Counter(t for t in TOKEN_RE.findall(ar_clean) if t.lower() != "<br>")
+        # Ignore <br> (and optional <cspace=...>) when comparing variables/tags strictly
+        orig_tokens = Counter(t for t in TOKEN_RE.findall(orig_norm) if not _is_ignored_tag(t))
+        ar_tokens = Counter(t for t in TOKEN_RE.findall(ar_clean) if not _is_ignored_tag(t))
         if orig_tokens != ar_tokens:
             errors.append(f"TOKEN_MISMATCH [{k}]: expected {dict(orig_tokens)}, got {dict(ar_tokens)}")
             continue
@@ -141,6 +148,11 @@ def main() -> int:
         help="Engine profile (e.g. unity_tmp, unreal, godot, scaleform, generic). Default: generic",
     )
     ap.add_argument("--no-br", action="store_true", help="Do not convert \\n to <br>")
+    ap.add_argument(
+        "--allow-cspace-tag",
+        action="store_true",
+        help="Allow <cspace=...> / </cspace> tags injected explicitly for TMP headers",
+    )
     args = ap.parse_args()
 
     orig_map = load_kv(args.original)
@@ -151,6 +163,7 @@ def main() -> int:
         ar_map,
         convert_nl_to_br=nl_override,
         engine_profile=args.engine_profile,
+        allow_cspace_tag=args.allow_cspace_tag,
     )
 
     if not ok:

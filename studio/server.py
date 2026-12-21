@@ -1499,15 +1499,72 @@ def _send_tg_sync(text: str):
 @app.post("/api/ps5/push")
 async def api_ps5_push(body: dict):
     try:
+        import pre_push_gate
+
+        title_id = body["title_id"]
+        local_file = body["local_file"]
+        rel_dest = body["rel_dest"]
         target = (body.get("target") or "backport").strip() or "backport"
-        res = await asyncio.to_thread(bridge.push_backport, body["title_id"], body["local_file"], body["rel_dest"], target)
+
+        gate = await asyncio.to_thread(
+            pre_push_gate.run_pre_push_gate,
+            title_id,
+            local_file,
+            rel_dest,
+            bridge=bridge,
+            orig_raw_path=body.get("orig_raw_path"),
+            orig_text_path=body.get("orig_text_path"),
+            translated_text_path=body.get("translated_text_path"),
+            engine_profile=(body.get("engine_profile") or "unity_tmp"),
+            require_text_validation=bool(body.get("require_text_validation", False)),
+            allow_cspace_tag=bool(body.get("allow_cspace_tag", False)),
+        )
+        if not gate.get("ok"):
+            err_msg = "؛ ".join(gate.get("errors") or ["فشلت بوابة الفحص قبل الدفع"])
+            cid = _upsert_chat_message("notify", f"⛔ تم منع الدفع إلى {title_id}: {err_msg}", status="error")
+            await broadcast({"type": "notify", "chat_id": cid, "text": f"⛔ تم منع الدفع إلى {title_id}: {err_msg}"})
+            raise HTTPException(status_code=422, detail=gate)
+
+        res = await asyncio.to_thread(bridge.push_backport, title_id, local_file, rel_dest, target)
+        await asyncio.to_thread(
+            pre_push_gate.record_pushed_file,
+            title_id,
+            rel_dest,
+            local_file,
+            sha256=res.get("sha256") or gate.get("local_sha256", ""),
+            bytes_sent=res.get("bytes", 0),
+            target=target,
+            is_raw_rollback=bool(gate.get("is_raw_rollback", False)),
+        )
+        res["pre_push_gate"] = {
+            "ok": True,
+            "is_raw_rollback": gate.get("is_raw_rollback", False),
+            "warnings": gate.get("warnings", []),
+        }
         mb = res["bytes"] / (1024 * 1024)
         spd = res.get("speed_mbps", 0.0)
-        txt = f"🚀 تم دفع الباتش إلى {body['title_id']}: {body['rel_dest']} ({mb:.2f} MB — {spd:.2f} MB/s)"
+        mode_tag = " [استرجاع خام]" if gate.get("is_raw_rollback") else ""
+        txt = f"🚀 تم دفع الباتش إلى {title_id}{mode_tag}: {rel_dest} ({mb:.2f} MB — {spd:.2f} MB/s)"
         cid = _upsert_chat_message("notify", txt, status="done")
         await broadcast({"type": "notify", "chat_id": cid, "text": txt})
         asyncio.create_task(asyncio.to_thread(_send_tg_sync, txt))
         return res
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/ps5/verify_push")
+async def api_ps5_verify_push(title_id: str = ""):
+    try:
+        import pre_push_gate
+
+        if not title_id.strip():
+            raise HTTPException(status_code=400, detail="title_id is required")
+        return await asyncio.to_thread(pre_push_gate.verify_post_run, title_id.strip(), bridge)
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
 

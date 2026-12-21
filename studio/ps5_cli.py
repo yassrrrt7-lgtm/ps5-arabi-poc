@@ -126,6 +126,14 @@ def ps5_pull_file(rel_path: str, local_out_path: str) -> dict:
     return data
 
 
+def verify_push(title_id: str):
+    r = requests.get(f"{STUDIO_URL}/api/ps5/verify_push", params={"title_id": title_id}, timeout=60)
+    data = r.json()
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    if r.status_code != 200 or not data.get("ok"):
+        sys.exit(1)
+
+
 def status():
     r = requests.get(f"{STUDIO_URL}/api/status", timeout=10)
     print(json.dumps(r.json(), ensure_ascii=False, indent=2))
@@ -172,6 +180,11 @@ def main():
         except Exception as e:
             print(f"ERROR: {e}", file=sys.stderr)
             sys.exit(1)
+    elif cmd == "ps5_verify_push":
+        if len(sys.argv) < 3:
+            print("Usage: ps5_cli.py ps5_verify_push <TITLE_ID>", file=sys.stderr)
+            sys.exit(1)
+        verify_push(sys.argv[2])
     elif cmd == "ps5_status":
         status()
     else:

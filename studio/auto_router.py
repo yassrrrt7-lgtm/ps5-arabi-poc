@@ -36,14 +36,16 @@ LOCRES_MAGIC = bytes([
 UE_PAK_MAGIC = b"\xe1\x12\x6f\x5a"  # 0x5A6F12E1 little-endian
 UNITY_SIGNATURES = (b"UnityFS", b"UnityWeb", b"UnityRaw", b"UnityArchive")
 
-ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
-TOKEN_RE = re.compile(
-    r"(~[^~\r\n]{1,40}~"
-    r"|\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}"
-    r"|<[^>]+>"
-    r"|%(?:\d+\$)?[+-]?(?:\d+)?(?:\.\d+)?[diuoxXfFeEgGaAcspn%]"
-    r"|\[[A-Za-z0-9_:\-]+\])"
+_STUDIO_DIR = str(Path(__file__).resolve().parent)
+if _STUDIO_DIR not in sys.path:
+    sys.path.insert(0, _STUDIO_DIR)
+
+from arabi_shaper import (  # noqa: E402
+    ARABIC_RE,
+    TOKEN_RE,
+    shape_arabic_text as _unified_shape_arabic_text,
 )
+
 TECH_ONLY_RE = re.compile(r"^(?:[0-9]+(?:\.[0-9]+)?|#[0-9a-fA-F]{3,8}|[0-9a-fA-F]{16,}|https?://\S+)$")
 _B64_CHARS_RE = re.compile(r"^[A-Za-z0-9+/]+={0,2}$")
 PROG_CLASS_RE = re.compile(
@@ -157,46 +159,27 @@ KNOWN_MAGIC_HINTS: list[tuple[bytes, str]] = [
 
 # ─────────────────────────── ARABIC SHAPING (OPTIONAL) ───────────────────────────
 
-def maybe_shape_arabic(text: str, shape_rtl: bool) -> str:
-    """Optionally reshape and apply BiDi visual ordering while protecting format tokens."""
+def maybe_shape_arabic(
+    text: str,
+    shape_rtl: bool,
+    *,
+    engine_profile: str = "unity_tmp",
+    wrap_width: int = 0,
+    use_lro: bool | None = None,
+    cspace_mode: str = "off",
+    rich_text_enabled: bool | None = None,
+) -> str:
+    """Delegate Arabic reshaping & BiDi ordering to unified `studio/arabi_shaper.py`."""
     if not shape_rtl or not text or not ARABIC_RE.search(text):
         return text
-
-    try:
-        import arabic_reshaper
-        from bidi.algorithm import get_display
-    except ImportError as exc:
-        raise RuntimeError(
-            "arabic-reshaper and python-bidi are required when --shape-rtl is enabled"
-        ) from exc
-
-    lines = text.splitlines()
-    had_trailing_nl = text.endswith("\n")
-    shaped_lines: list[str] = []
-
-    for line in lines:
-        if not line or not ARABIC_RE.search(line):
-            shaped_lines.append(line)
-            continue
-        tokens: list[str] = []
-
-        def _protect(match: re.Match[str]) -> str:
-            idx = len(tokens)
-            tokens.append(match.group(0))
-            return "\u200F" + chr(0xE000 + idx) + "\u200F"
-
-        protected = TOKEN_RE.sub(_protect, line)
-        reshaped = arabic_reshaper.reshape(protected)
-        visual = get_display(reshaped)
-        for idx, tok in enumerate(tokens):
-            visual = visual.replace("\u200F" + chr(0xE000 + idx) + "\u200F", tok)
-            visual = visual.replace(chr(0xE000 + idx), tok)
-        shaped_lines.append(visual)
-
-    result = "\n".join(shaped_lines)
-    if had_trailing_nl:
-        result += "\n"
-    return result
+    return _unified_shape_arabic_text(
+        text,
+        engine_profile=engine_profile,
+        wrap_width=wrap_width,
+        use_lro=use_lro,
+        cspace_mode=cspace_mode,
+        rich_text_enabled=rich_text_enabled,
+    )
 
 
 # ─────────────────────────── FILE & MAGIC DETECTION ───────────────────────────
@@ -890,8 +873,20 @@ def extract_unity_file(path: Path) -> dict[str, str]:
         if obj.type.name == "MonoBehaviour":
             try:
                 tree = obj.read_typetree()
-                if isinstance(tree, dict) and ("mSource" in tree or "mTerms" in tree):
+                if isinstance(tree, dict) and isinstance(tree.get("m_TableData"), list):
+                    for ent in tree["m_TableData"]:
+                        if not isinstance(ent, dict):
+                            continue
+                        eid = str(ent.get("m_Id", ""))
+                        val = ent.get("m_Localized", "")
+                        if eid and isinstance(val, str) and val.strip():
+                            extracted[f"ST::{obj.path_id}::{eid}"] = val
+                elif isinstance(tree, dict) and ("mSource" in tree or "mTerms" in tree):
                     _extract_i2_typetree(tree, obj.path_id, extracted)
+                elif isinstance(tree, dict) and isinstance(tree.get("m_text"), str) and is_translatable_string(tree["m_text"]):
+                    extracted[f"TMP::{obj.path_id}"] = tree["m_text"]
+                elif isinstance(tree, dict) and isinstance(tree.get("m_Text"), str) and is_translatable_string(tree["m_Text"]):
+                    extracted[f"UIT::{obj.path_id}"] = tree["m_Text"]
             except Exception:
                 try:
                     parsed = _parse_i2_binary(obj.get_raw_data())
@@ -937,24 +932,121 @@ def extract_unity_file(path: Path) -> dict[str, str]:
     return extracted
 
 
-def rebuild_unity_file(path: Path, translations: dict[str, str], shape_rtl: bool, out_path: Path) -> int:
+def rebuild_unity_file(
+    path: Path,
+    translations: dict[str, str],
+    shape_rtl: bool,
+    out_path: Path,
+    *,
+    engine_profile: str = "unity_tmp",
+    wrap_width: int = 0,
+    cspace_mode: str = "off",
+) -> int:
     import UnityPy
     env = UnityPy.load(str(path))
     patched = 0
     ta_by_pid: dict[int, dict[str, str]] = {}
     i2_by_pid: dict[int, dict[str, str]] = {}
+    st_by_pid: dict[int, dict[str, str]] = {}
+    tmp_by_pid: dict[int, str] = {}
+    uit_by_pid: dict[int, str] = {}
     for k, v in translations.items():
         parts = k.split("::", 4)
         if len(parts) == 5 and parts[0] == "TextAsset":
             pid = int(parts[1])
             ta_by_pid.setdefault(pid, {})[f"{parts[3]}::{parts[4]}"] = v
-        else:
-            i2_parts = k.split("::", 3)
-            if len(i2_parts) == 4 and i2_parts[0] == "I2":
-                pid = int(i2_parts[1])
-                i2_by_pid.setdefault(pid, {})[f"{i2_parts[2]}::{i2_parts[3]}"] = v
+            continue
+        st_parts = k.split("::", 2)
+        if len(st_parts) == 3 and st_parts[0] == "ST":
+            st_by_pid.setdefault(int(st_parts[1]), {})[st_parts[2]] = v
+            continue
+        if len(parts) >= 2 and parts[0] == "TMP":
+            tmp_by_pid[int(parts[1])] = v
+            continue
+        if len(parts) >= 2 and parts[0] == "UIT":
+            uit_by_pid[int(parts[1])] = v
+            continue
+        # Also accept hub_pipeline.py's "<path_id>:<m_Id>" StringTable key convention
+        if ":" in k and "::" not in k:
+            p0, p1 = k.split(":", 1)
+            if p0.isdigit() and p1:
+                st_by_pid.setdefault(int(p0), {})[p1] = v
+                continue
+        i2_parts = k.split("::", 3)
+        if len(i2_parts) == 4 and i2_parts[0] == "I2":
+            pid = int(i2_parts[1])
+            i2_by_pid.setdefault(pid, {})[f"{i2_parts[2]}::{i2_parts[3]}"] = v
 
     for obj in env.objects:
+        if obj.type.name == "MonoBehaviour" and obj.path_id in st_by_pid:
+            local_st = st_by_pid[obj.path_id]
+            try:
+                tree = obj.read_typetree()
+                if isinstance(tree, dict) and isinstance(tree.get("m_TableData"), list):
+                    c = 0
+                    for ent in tree["m_TableData"]:
+                        if not isinstance(ent, dict):
+                            continue
+                        eid = str(ent.get("m_Id", ""))
+                        if eid in local_st:
+                            ent["m_Localized"] = maybe_shape_arabic(
+                                local_st[eid],
+                                shape_rtl,
+                                engine_profile=engine_profile,
+                                wrap_width=wrap_width,
+                                cspace_mode=cspace_mode,
+                            )
+                            c += 1
+                    if c:
+                        obj.save_typetree(tree)
+                        patched += c
+                    continue
+            except Exception:
+                pass
+
+        if obj.type.name == "MonoBehaviour" and obj.path_id in tmp_by_pid:
+            try:
+                tree = obj.read_typetree()
+                if isinstance(tree, dict) and isinstance(tree.get("m_text"), str):
+                    ar_val = tmp_by_pid[obj.path_id]
+                    rt_enabled = bool(tree.get("m_enableRichText", 0))
+                    if ARABIC_RE.search(ar_val) and "m_characterSpacing" in tree:
+                        try:
+                            if float(tree["m_characterSpacing"]) != 0.0:
+                                tree["m_characterSpacing"] = 0.0
+                        except (TypeError, ValueError):
+                            pass
+                    tree["m_text"] = maybe_shape_arabic(
+                        ar_val,
+                        shape_rtl,
+                        engine_profile=engine_profile,
+                        wrap_width=wrap_width,
+                        cspace_mode=cspace_mode,
+                        rich_text_enabled=rt_enabled,
+                    )
+                    obj.save_typetree(tree)
+                    patched += 1
+                    continue
+            except Exception:
+                pass
+
+        if obj.type.name == "MonoBehaviour" and obj.path_id in uit_by_pid:
+            try:
+                tree = obj.read_typetree()
+                if isinstance(tree, dict) and isinstance(tree.get("m_Text"), str):
+                    tree["m_Text"] = maybe_shape_arabic(
+                        uit_by_pid[obj.path_id],
+                        shape_rtl,
+                        engine_profile=engine_profile,
+                        wrap_width=wrap_width,
+                        cspace_mode="off",
+                    )
+                    obj.save_typetree(tree)
+                    patched += 1
+                    continue
+            except Exception:
+                pass
+
         if obj.type.name == "MonoBehaviour" and obj.path_id in i2_by_pid:
             local_i2 = i2_by_pid[obj.path_id]
             try:
@@ -1209,7 +1301,15 @@ def cmd_rebuild(args: argparse.Namespace) -> int:
             rebuilt_files += 1
             total_patched += cnt
         elif kind == "unity":
-            cnt = rebuild_unity_file(base_dir / rel_path, local_map, args.shape_rtl, out_file)
+            cnt = rebuild_unity_file(
+                base_dir / rel_path,
+                local_map,
+                args.shape_rtl,
+                out_file,
+                engine_profile=args.engine_profile,
+                wrap_width=args.wrap_width,
+                cspace_mode=args.cspace_mode,
+            )
             rebuilt_files += 1
             total_patched += cnt
         elif kind in TEXT_EXTS.values():
@@ -1240,6 +1340,14 @@ def build_parser() -> argparse.ArgumentParser:
     rb.add_argument("--translations", required=True, help="Translated JSON (Kaggle results or flat dict)")
     rb.add_argument("--out-dir", required=True, help="Output directory for rebuilt files")
     rb.add_argument("--shape-rtl", action="store_true", help="Apply Arabic reshaping and BiDi visual reversal")
+    rb.add_argument("--engine-profile", default="unity_tmp", help="Shaper profile (default: unity_tmp)")
+    rb.add_argument("--wrap-width", type=int, default=0, help="Visible wrap width (0 = disabled)")
+    rb.add_argument(
+        "--cspace-mode",
+        choices=["off", "auto_richtext", "always"],
+        default="off",
+        help="Optional <cspace=0> mode for TMP titles (default: off)",
+    )
     rb.set_defaults(func=cmd_rebuild)
 
     return parser
