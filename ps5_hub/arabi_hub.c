@@ -46,7 +46,7 @@
 #define ARABI_HUB_VERSION "v8.1-afr"
 #endif
 #ifndef ARABI_HUB_BUILD
-#define ARABI_HUB_BUILD 120
+#define ARABI_HUB_BUILD 121
 #endif
 
 static char g_tunnel_host[128] = "141.147.135.41";
@@ -3926,43 +3926,45 @@ static int synapse_find_eboot_layout_ex(
     if (!from_file) {
         afr_trace("wx: eboot_hdr miss %s", try_diag[0] ? try_diag : "none");
     }
-    if (!from_file && vm_seg_cnt > 0) {
-        /* Synthesize Elf64_Ehdr + PT_LOAD[] directly from KERN_PROC_VMMAP */
-        eh.e_ident[EI_MAG0] = ELFMAG0;
-        eh.e_ident[EI_MAG1] = ELFMAG1;
-        eh.e_ident[EI_MAG2] = ELFMAG2;
-        eh.e_ident[EI_MAG3] = ELFMAG3;
-        eh.e_ident[EI_CLASS] = ELFCLASS64;
-        eh.e_ident[EI_DATA] = ELFDATA2LSB;
-        eh.e_ident[EI_VERSION] = EV_CURRENT;
-        eh.e_type = ET_DYN;
-        eh.e_machine = 62;
-        eh.e_version = 1;
-        eh.e_phoff = sizeof(Elf64_Ehdr);
-        eh.e_ehsize = sizeof(Elf64_Ehdr);
-        eh.e_phentsize = sizeof(Elf64_Phdr);
-        eh.e_phnum = (uint16_t)vm_seg_cnt;
+    if (!from_file) {
+        if (vm_seg_cnt > 0) {
+            /* Synthesize Elf64_Ehdr + PT_LOAD[] directly from KERN_PROC_VMMAP */
+            eh.e_ident[EI_MAG0] = ELFMAG0;
+            eh.e_ident[EI_MAG1] = ELFMAG1;
+            eh.e_ident[EI_MAG2] = ELFMAG2;
+            eh.e_ident[EI_MAG3] = ELFMAG3;
+            eh.e_ident[EI_CLASS] = ELFCLASS64;
+            eh.e_ident[EI_DATA] = ELFDATA2LSB;
+            eh.e_ident[EI_VERSION] = EV_CURRENT;
+            eh.e_type = ET_DYN;
+            eh.e_machine = 62;
+            eh.e_version = 1;
+            eh.e_phoff = sizeof(Elf64_Ehdr);
+            eh.e_ehsize = sizeof(Elf64_Ehdr);
+            eh.e_phentsize = sizeof(Elf64_Phdr);
+            eh.e_phnum = (uint16_t)vm_seg_cnt;
 
-        uint64_t foff = 0x4000ULL;
-        for (int i = 0; i < vm_seg_cnt; i++) {
-            uint64_t sz = (vm_segs[i].end > vm_segs[i].start) ? (vm_segs[i].end - vm_segs[i].start) : 0;
-            phdrs[i].p_type = PT_LOAD;
-            if (vm_segs[i].prot & KVME_PROT_READ) phdrs[i].p_flags |= PF_R;
-            if (vm_segs[i].prot & KVME_PROT_WRITE) phdrs[i].p_flags |= PF_W;
-            if (vm_segs[i].prot & KVME_PROT_EXEC) phdrs[i].p_flags |= PF_X;
-            phdrs[i].p_offset = foff;
-            phdrs[i].p_vaddr = vm_segs[i].start - mb;
-            phdrs[i].p_paddr = phdrs[i].p_vaddr;
-            phdrs[i].p_filesz = sz;
-            phdrs[i].p_memsz = sz;
-            phdrs[i].p_align = SYNAPSE_PAGE_SIZE;
-            foff += (sz + SYNAPSE_PAGE_SIZE - 1ULL) & ~(SYNAPSE_PAGE_SIZE - 1ULL);
+            uint64_t foff = 0x4000ULL;
+            for (int i = 0; i < vm_seg_cnt; i++) {
+                uint64_t sz = (vm_segs[i].end > vm_segs[i].start) ? (vm_segs[i].end - vm_segs[i].start) : 0;
+                phdrs[i].p_type = PT_LOAD;
+                if (vm_segs[i].prot & KVME_PROT_READ) phdrs[i].p_flags |= PF_R;
+                if (vm_segs[i].prot & KVME_PROT_WRITE) phdrs[i].p_flags |= PF_W;
+                if (vm_segs[i].prot & KVME_PROT_EXEC) phdrs[i].p_flags |= PF_X;
+                phdrs[i].p_offset = foff;
+                phdrs[i].p_vaddr = vm_segs[i].start - mb;
+                phdrs[i].p_paddr = phdrs[i].p_vaddr;
+                phdrs[i].p_filesz = sz;
+                phdrs[i].p_memsz = sz;
+                phdrs[i].p_align = SYNAPSE_PAGE_SIZE;
+                foff += (sz + SYNAPSE_PAGE_SIZE - 1ULL) & ~(SYNAPSE_PAGE_SIZE - 1ULL);
+            }
+            first_vaddr = 0;
+            from_file = 0;
+        } else {
+            snprintf(err_out, err_sz, "eboot.bin segments not found in vmmap at 0x%llx", (unsigned long long)mb);
+            return -1;
         }
-        first_vaddr = 0;
-        from_file = 0;
-    } else {
-        snprintf(err_out, err_sz, "eboot.bin segments not found in vmmap at 0x%llx", (unsigned long long)mb);
-        return -1;
     }
 
     *mapbase_out = mb;
