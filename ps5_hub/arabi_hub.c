@@ -47,7 +47,7 @@
 #define ARABI_HUB_VERSION "v8.1-afr"
 #endif
 #ifndef ARABI_HUB_BUILD
-#define ARABI_HUB_BUILD 122
+#define ARABI_HUB_BUILD 123
 #endif
 
 static char g_tunnel_host[128] = "141.147.135.41";
@@ -4902,13 +4902,18 @@ static void sha256_final(ArabiSha256Ctx *ctx, uint8_t hash[32]) {
 static int sha256_file(const char *path, char hex_out[65]) {
     int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
+    uint8_t *buf = (uint8_t *)malloc(65536);
+    if (!buf) {
+        close(fd);
+        return -1;
+    }
     ArabiSha256Ctx ctx;
     sha256_init(&ctx);
-    uint8_t buf[32768];
     ssize_t n;
-    while ((n = read(fd, buf, sizeof(buf))) > 0) {
+    while ((n = read(fd, buf, 65536)) > 0) {
         sha256_update(&ctx, buf, (size_t)n);
     }
+    free(buf);
     close(fd);
     if (n < 0) return -1;
     uint8_t digest[32];
@@ -4920,6 +4925,98 @@ static int sha256_file(const char *path, char hex_out[65]) {
     }
     hex_out[64] = '\0';
     return 0;
+}
+
+/* ---- Lazy Native TLS/HTTP2 Client (initialized ONLY on first HTTP_PULL/HTTP_PUT) ---- */
+extern int sceNetInit(void);
+extern int sceNetPoolCreate(const char *, int, int);
+extern int sceNetPoolDestroy(int);
+extern int sceSslInit(size_t);
+extern int sceSslTerm(int);
+extern int sceHttp2Init(int, int, size_t, int);
+extern int sceHttp2Term(int);
+extern int sceHttp2CreateTemplate(int, const char *, int, int);
+extern int sceHttp2DeleteTemplate(int);
+extern int sceHttp2CreateRequestWithURL(int, const char *, const char *, uint64_t);
+extern int sceHttp2DeleteRequest(int);
+extern int sceHttp2AddRequestHeader(int, const char *, const char *, uint32_t);
+extern int sceHttp2SetAutoRedirect(int, int);
+extern int sceHttp2SetConnectTimeOut(int, uint32_t);
+extern int sceHttp2SetSendTimeOut(int, uint32_t);
+extern int sceHttp2SetRecvTimeOut(int, uint32_t);
+extern int sceHttp2SendRequest(int, const void *, size_t);
+extern int sceHttp2GetStatusCode(int, int *);
+extern int sceHttp2ReadData(int, void *, size_t);
+
+static pthread_mutex_t g_http2_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_http2_net_pool = -1;
+static int g_http2_ssl_ctx  = -1;
+static int g_http2_ctx      = -1;
+static int g_http2_tmpl     = -1;
+
+static int arabi_http2_ensure_init(char *err_out, size_t err_sz) {
+    pthread_mutex_lock(&g_http2_lock);
+    if (g_http2_tmpl >= 0) {
+        pthread_mutex_unlock(&g_http2_lock);
+        return 0;
+    }
+    /* sceNetInit may return non-zero if already initialized by host/payload; continue to pool create. */
+    (void)sceNetInit();
+    if (g_http2_net_pool < 0) {
+        g_http2_net_pool = sceNetPoolCreate("arabi_http2", 64 * 1024, 0);
+        if (g_http2_net_pool < 0) {
+            if (err_out) snprintf(err_out, err_sz, "sceNetPoolCreate failed (0x%x)", (unsigned)g_http2_net_pool);
+            pthread_mutex_unlock(&g_http2_lock);
+            return -1;
+        }
+    }
+    if (g_http2_ssl_ctx < 0) {
+        g_http2_ssl_ctx = sceSslInit(512 * 1024);
+        if (g_http2_ssl_ctx < 0) {
+            if (err_out) snprintf(err_out, err_sz, "sceSslInit failed (0x%x)", (unsigned)g_http2_ssl_ctx);
+            pthread_mutex_unlock(&g_http2_lock);
+            return -1;
+        }
+    }
+    if (g_http2_ctx < 0) {
+        g_http2_ctx = sceHttp2Init(g_http2_net_pool, g_http2_ssl_ctx, 512 * 1024, 2);
+        if (g_http2_ctx < 0) {
+            if (err_out) snprintf(err_out, err_sz, "sceHttp2Init failed (0x%x)", (unsigned)g_http2_ctx);
+            pthread_mutex_unlock(&g_http2_lock);
+            return -1;
+        }
+    }
+    if (g_http2_tmpl < 0) {
+        g_http2_tmpl = sceHttp2CreateTemplate(g_http2_ctx, "PS5-Arabi-Hub/123", 3, 1);
+        if (g_http2_tmpl < 0) {
+            if (err_out) snprintf(err_out, err_sz, "sceHttp2CreateTemplate failed (0x%x)", (unsigned)g_http2_tmpl);
+            pthread_mutex_unlock(&g_http2_lock);
+            return -1;
+        }
+        (void)sceHttp2SetAutoRedirect(g_http2_tmpl, 1);
+        (void)sceHttp2SetConnectTimeOut(g_http2_tmpl, 15000000U);
+        (void)sceHttp2SetSendTimeOut(g_http2_tmpl, 60000000U);
+        (void)sceHttp2SetRecvTimeOut(g_http2_tmpl, 60000000U);
+    }
+    pthread_mutex_unlock(&g_http2_lock);
+    return 0;
+}
+
+static int is_valid_https_url(const char *url) {
+    return (url && (strncmp(url, "https://", 8) == 0 || strncmp(url, "http://", 7) == 0) &&
+            strlen(url) < MAX_PATH_LEN);
+}
+
+static int eq_hex_ci(const char *a, const char *b) {
+    if (!a || !b) return 0;
+    while (*a && *b) {
+        unsigned char ca = (unsigned char)*a++;
+        unsigned char cb = (unsigned char)*b++;
+        if (ca >= 'A' && ca <= 'F') ca = (unsigned char)(ca - 'A' + 'a');
+        if (cb >= 'A' && cb <= 'F') cb = (unsigned char)(cb - 'A' + 'a');
+        if (ca != cb) return 0;
+    }
+    return (*a == '\0' && *b == '\0');
 }
 
 static int tx_ensure_parent(const char *path, int is_afr) {
@@ -5328,7 +5425,7 @@ static void *bridge_thread_fn(void *arg) {
                 }
 
                 if (blen > 0 && recv_exact(sock, io_buf, (size_t)blen) != 0) {
-                    if (tmp_path[0]) unlink(tmp_path);
+                    /* Preserve .tmp on transient network disconnect so PUSH can resume cleanly (#123). */
                     break;
                 }
 
@@ -5626,6 +5723,303 @@ static void *bridge_thread_fn(void *arg) {
                     snprintf(resp, sizeof(resp), "{\"ok\":false,\"error\":\"invalid filename or write failed\"}\n");
                 }
                 send_all(sock, resp, strlen(resp));
+            } else if (strcmp(cmd, "HTTP_PULL") == 0) {
+                char *url = (char *)calloc(1, MAX_PATH_LEN);
+                char *token = (char *)calloc(1, 256);
+                char *tid = (char *)calloc(1, 64);
+                char *rel = (char *)calloc(1, MAX_PATH_LEN);
+                char *target_kind = (char *)calloc(1, 32);
+                char *exp_sha = (char *)calloc(1, 96);
+                char *root_dir = (char *)calloc(1, 128);
+                char *final_path = (char *)calloc(1, MAX_PATH_LEN);
+                char *tmp_path = (char *)calloc(1, MAX_PATH_LEN);
+                char *parent_dir = (char *)calloc(1, MAX_PATH_LEN);
+                char *err_msg = (char *)calloc(1, 256);
+                char *resp = (char *)calloc(1, 768);
+                unsigned char *hbuf = (unsigned char *)malloc(64 * 1024);
+                int req_id = -1;
+                int fd = -1;
+
+                if (!url || !token || !tid || !rel || !target_kind || !exp_sha ||
+                    !root_dir || !final_path || !tmp_path || !parent_dir ||
+                    !err_msg || !resp || !hbuf) {
+                    const char *oom = "{\"ok\":false,\"error\":\"oom http_pull\"}\n";
+                    send_all(sock, oom, strlen(oom));
+                } else {
+                    json_get_str(line, "url", url, MAX_PATH_LEN);
+                    json_get_str(line, "token", token, 256);
+                    json_get_str(line, "title_id", tid, 64);
+                    json_get_str(line, "path", rel, MAX_PATH_LEN);
+                    json_get_str(line, "target", target_kind, 32);
+                    json_get_str(line, "expected_sha256", exp_sha, 96);
+                    long long off = json_get_ll(line, "offset", 0);
+                    long long req_len = json_get_ll(line, "length", 16LL * 1024 * 1024);
+                    long long is_final = json_get_ll(line, "final", 0);
+                    long long exp_size = json_get_ll(line, "expected_size", 0);
+                    if (req_len <= 0 || req_len > 32LL * 1024 * 1024) req_len = 16LL * 1024 * 1024;
+
+                    const char *p_rel = rel;
+                    while (*p_rel == '/') p_rel++;
+                    int valid = is_valid_https_url(url) && is_safe_name(tid) && is_safe_rel_path(p_rel) &&
+                                off >= 0 && !is_blocked_protected_path(rel) &&
+                                resolve_target_root(target_kind, root_dir, 128);
+                    int ok = 0;
+                    int http_status = 0;
+                    long long got_total = 0;
+                    long long file_size = 0;
+                    char sha_hex[65] = "";
+
+                    if (!valid) {
+                        snprintf(err_msg, 256, "invalid HTTP_PULL args");
+                    } else if (arabi_http2_ensure_init(err_msg, 256) != 0) {
+                        /* err_msg populated */
+                    } else {
+                        snprintf(final_path, MAX_PATH_LEN, "%s/%s/%s", root_dir, tid, p_rel);
+                        snprintf(tmp_path, MAX_PATH_LEN, "%s.tmp", final_path);
+                        if (off == 0 || is_final) {
+                            snprintf(parent_dir, MAX_PATH_LEN, "%s", final_path);
+                            char *slash = strrchr(parent_dir, '/');
+                            if (slash) { *slash = '\0'; mkdir_p(parent_dir); }
+                            if (strcmp(target_kind, "afr") == 0) {
+                                char tid_dir[MAX_PATH_LEN];
+                                chmod(root_dir, 0755);
+                                snprintf(tid_dir, sizeof(tid_dir), "%s/%s", root_dir, tid);
+                                chmod(tid_dir, 0755);
+                                for (char *p = parent_dir + strlen(tid_dir); *p; p++) {
+                                    if (*p == '/') {
+                                        *p = '\0';
+                                        chmod(parent_dir, 0755);
+                                        *p = '/';
+                                    }
+                                }
+                                chmod(parent_dir, 0755);
+                            }
+                        }
+
+                        req_id = sceHttp2CreateRequestWithURL(g_http2_tmpl, "GET", url, 0);
+                        if (req_id < 0) {
+                            snprintf(err_msg, 256, "sceHttp2CreateRequestWithURL failed (0x%x)", (unsigned)req_id);
+                        } else {
+                            char range_hdr[128];
+                            long long end_byte = off + req_len - 1;
+                            if (exp_size > 0 && end_byte >= exp_size) end_byte = exp_size - 1;
+                            snprintf(range_hdr, sizeof(range_hdr), "bytes=%lld-%lld", off, end_byte);
+                            (void)sceHttp2AddRequestHeader(req_id, "Range", range_hdr, 0);
+                            if (token[0]) {
+                                (void)sceHttp2AddRequestHeader(req_id, "X-Arabi-Token", token, 0);
+                            }
+                            int s_rc = sceHttp2SendRequest(req_id, NULL, 0);
+                            if (s_rc < 0) {
+                                snprintf(err_msg, 256, "sceHttp2SendRequest failed (0x%x)", (unsigned)s_rc);
+                            } else {
+                                int sc_rc = sceHttp2GetStatusCode(req_id, &http_status);
+                                if (sc_rc < 0 || (http_status != 200 && http_status != 206)) {
+                                    snprintf(err_msg, 256, "HTTP status=%d (rc=0x%x)", http_status, (unsigned)sc_rc);
+                                } else {
+                                    int flags = O_WRONLY | O_CREAT | (off == 0 ? O_TRUNC : 0);
+                                    fd = open(tmp_path, flags, 0666);
+                                    if (fd < 0) {
+                                        snprintf(err_msg, 256, "open tmp failed errno=%d", errno);
+                                    } else {
+                                        int rd_ok = 1;
+                                        for (;;) {
+                                            int nr = sceHttp2ReadData(req_id, hbuf, 64 * 1024);
+                                            if (nr == 0) break;
+                                            if (nr < 0) {
+                                                snprintf(err_msg, 256, "sceHttp2ReadData failed (0x%x)", (unsigned)nr);
+                                                rd_ok = 0;
+                                                break;
+                                            }
+                                            if (pwrite_all(fd, hbuf, (size_t)nr, (off_t)(off + got_total)) != 0) {
+                                                snprintf(err_msg, 256, "pwrite tmp failed errno=%d", errno);
+                                                rd_ok = 0;
+                                                break;
+                                            }
+                                            got_total += nr;
+                                        }
+                                        close(fd);
+                                        fd = -1;
+                                        if (rd_ok) {
+                                            file_size = off + got_total;
+                                            if (is_final) {
+                                                struct stat st;
+                                                if (stat(tmp_path, &st) != 0) {
+                                                    snprintf(err_msg, 256, "stat tmp failed errno=%d", errno);
+                                                } else {
+                                                    file_size = (long long)st.st_size;
+                                                    if (exp_size > 0 && file_size != exp_size) {
+                                                        snprintf(err_msg, 256, "size mismatch got=%lld exp=%lld", file_size, exp_size);
+                                                    } else if (sha256_file(tmp_path, sha_hex) != 0) {
+                                                        snprintf(err_msg, 256, "sha256_file failed");
+                                                    } else if (exp_sha[0] && !eq_hex_ci(sha_hex, exp_sha)) {
+                                                        snprintf(err_msg, 256, "sha256 mismatch got=%s", sha_hex);
+                                                    } else if (rename(tmp_path, final_path) != 0) {
+                                                        snprintf(err_msg, 256, "rename failed errno=%d", errno);
+                                                    } else {
+                                                        if (strcmp(target_kind, "afr") == 0) {
+                                                            chmod(final_path, 0644);
+                                                            afr_wd_note_deploy(tid);
+                                                        }
+                                                        ok = 1;
+                                                    }
+                                                }
+                                            } else {
+                                                ok = 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if (ok) {
+                        if (sha_hex[0]) {
+                            snprintf(resp, 768,
+                                     "{\"ok\":true,\"status\":%d,\"received\":%lld,\"written_size\":%lld,\"sha256\":\"%s\"}\n",
+                                     http_status, got_total, file_size, sha_hex);
+                        } else {
+                            snprintf(resp, 768,
+                                     "{\"ok\":true,\"status\":%d,\"received\":%lld,\"written_size\":%lld}\n",
+                                     http_status, got_total, file_size);
+                        }
+                    } else {
+                        snprintf(resp, 768, "{\"ok\":false,\"status\":%d,\"error\":\"%s\"}\n",
+                                 http_status, err_msg[0] ? err_msg : "http_pull failed");
+                    }
+                    send_all(sock, resp, strlen(resp));
+                    last_rx = time(NULL);
+                }
+
+                if (fd >= 0) close(fd);
+                if (req_id >= 0) (void)sceHttp2DeleteRequest(req_id);
+                free(hbuf); free(resp); free(err_msg); free(parent_dir); free(tmp_path);
+                free(final_path); free(root_dir); free(exp_sha); free(target_kind);
+                free(rel); free(tid); free(token); free(url);
+            } else if (strcmp(cmd, "HTTP_PUT") == 0) {
+                char *url = (char *)calloc(1, MAX_PATH_LEN);
+                char *token = (char *)calloc(1, 256);
+                char *tid = (char *)calloc(1, 64);
+                char *rel = (char *)calloc(1, MAX_PATH_LEN);
+                char *target_kind = (char *)calloc(1, 32);
+                char *root_dir = (char *)calloc(1, 128);
+                char *full_path = (char *)calloc(1, MAX_PATH_LEN);
+                char *err_msg = (char *)calloc(1, 256);
+                char *resp = (char *)calloc(1, 512);
+                int req_id = -1;
+                int fd = -1;
+                unsigned char *pbuf = NULL;
+
+                if (!url || !token || !tid || !rel || !target_kind || !root_dir || !full_path || !err_msg || !resp) {
+                    const char *oom = "{\"ok\":false,\"error\":\"oom http_put\"}\n";
+                    send_all(sock, oom, strlen(oom));
+                } else {
+                    json_get_str(line, "url", url, MAX_PATH_LEN);
+                    json_get_str(line, "token", token, 256);
+                    json_get_str(line, "title_id", tid, 64);
+                    json_get_str(line, "path", rel, MAX_PATH_LEN);
+                    json_get_str(line, "target", target_kind, 32);
+                    long long off = json_get_ll(line, "offset", 0);
+                    long long req_len = json_get_ll(line, "length", 8LL * 1024 * 1024);
+                    long long is_final = json_get_ll(line, "final", 0);
+                    if (req_len <= 0 || req_len > 16LL * 1024 * 1024) req_len = 8LL * 1024 * 1024;
+
+                    const char *p_rel = rel;
+                    while (*p_rel == '/') p_rel++;
+                    int ok = 0;
+                    int http_status = 0;
+                    long long fsize = 0;
+                    size_t sent_len = 0;
+
+                    int path_ok = 0;
+                    if (!is_valid_https_url(url) || !p_rel[0] || strstr(p_rel, "..") != NULL || off < 0) {
+                        snprintf(err_msg, 256, "invalid HTTP_PUT args");
+                    } else if (!target_kind[0] || strcmp(target_kind, "app0") == 0) {
+                        if (g_active_app0[0]) {
+                            snprintf(full_path, MAX_PATH_LEN, "%s/%s", g_active_app0, p_rel);
+                            path_ok = 1;
+                        } else {
+                            snprintf(err_msg, 256, "no active app0 mounted");
+                        }
+                    } else if (is_safe_name(tid) && resolve_target_root(target_kind, root_dir, 128)) {
+                        snprintf(full_path, MAX_PATH_LEN, "%s/%s/%s", root_dir, tid, p_rel);
+                        path_ok = 1;
+                    } else {
+                        snprintf(err_msg, 256, "invalid target args");
+                    }
+
+                    if (path_ok && arabi_http2_ensure_init(err_msg, 256) == 0) {
+                        fd = open(full_path, O_RDONLY);
+                        struct stat st;
+                        if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+                            snprintf(err_msg, 256, "cannot open source file");
+                        } else {
+                            fsize = (long long)st.st_size;
+                            long long avail = (off < fsize) ? (fsize - off) : 0;
+                            long long to_send = (avail < req_len) ? avail : req_len;
+                            if (to_send > 0) {
+                                pbuf = (unsigned char *)malloc((size_t)to_send);
+                                if (!pbuf) {
+                                    snprintf(err_msg, 256, "oom put buffer (%lld)", to_send);
+                                } else {
+                                    size_t rd_done = 0;
+                                    while (rd_done < (size_t)to_send) {
+                                        ssize_t n = pread(fd, pbuf + rd_done, (size_t)to_send - rd_done, (off_t)(off + (long long)rd_done));
+                                        if (n <= 0) break;
+                                        rd_done += (size_t)n;
+                                    }
+                                    sent_len = rd_done;
+                                }
+                            }
+                            close(fd);
+                            fd = -1;
+                            if (sent_len == (size_t)to_send && !err_msg[0]) {
+                                req_id = sceHttp2CreateRequestWithURL(g_http2_tmpl, "POST", url, (uint64_t)sent_len);
+                                if (req_id < 0) {
+                                    snprintf(err_msg, 256, "sceHttp2CreateRequestWithURL failed (0x%x)", (unsigned)req_id);
+                                } else {
+                                    char num_hdr[64];
+                                    (void)sceHttp2AddRequestHeader(req_id, "Content-Type", "application/octet-stream", 0);
+                                    if (token[0]) (void)sceHttp2AddRequestHeader(req_id, "X-Arabi-Token", token, 0);
+                                    snprintf(num_hdr, sizeof(num_hdr), "%lld", off);
+                                    (void)sceHttp2AddRequestHeader(req_id, "X-Arabi-Offset", num_hdr, 0);
+                                    snprintf(num_hdr, sizeof(num_hdr), "%lld", fsize);
+                                    (void)sceHttp2AddRequestHeader(req_id, "X-Arabi-Total", num_hdr, 0);
+                                    snprintf(num_hdr, sizeof(num_hdr), "%d", is_final ? 1 : 0);
+                                    (void)sceHttp2AddRequestHeader(req_id, "X-Arabi-Final", num_hdr, 0);
+                                    int s_rc = sceHttp2SendRequest(req_id, pbuf, sent_len);
+                                    if (s_rc < 0) {
+                                        snprintf(err_msg, 256, "sceHttp2SendRequest failed (0x%x)", (unsigned)s_rc);
+                                    } else {
+                                        int sc_rc = sceHttp2GetStatusCode(req_id, &http_status);
+                                        if (sc_rc < 0 || (http_status != 200 && http_status != 201 && http_status != 204)) {
+                                            snprintf(err_msg, 256, "HTTP status=%d (rc=0x%x)", http_status, (unsigned)sc_rc);
+                                        } else {
+                                            ok = 1;
+                                        }
+                                    }
+                                }
+                            } else if (!err_msg[0]) {
+                                snprintf(err_msg, 256, "short pread");
+                            }
+                        }
+                    }
+
+                    if (ok) {
+                        snprintf(resp, 512, "{\"ok\":true,\"status\":%d,\"sent\":%zu,\"size\":%lld}\n",
+                                 http_status, sent_len, fsize);
+                    } else {
+                        snprintf(resp, 512, "{\"ok\":false,\"status\":%d,\"error\":\"%s\"}\n",
+                                 http_status, err_msg[0] ? err_msg : "http_put failed");
+                    }
+                    send_all(sock, resp, strlen(resp));
+                    last_rx = time(NULL);
+                }
+
+                if (fd >= 0) close(fd);
+                if (req_id >= 0) (void)sceHttp2DeleteRequest(req_id);
+                free(pbuf); free(resp); free(err_msg); free(full_path); free(root_dir);
+                free(target_kind); free(rel); free(tid); free(token); free(url);
             } else if (strcmp(cmd, "SELF_UPDATE") == 0) {
                 synapse_clear_disabled(NULL);
                 long long off = json_get_ll(line, "offset", 0);

@@ -16,7 +16,7 @@ EXTRA_CFLAGS ?=
 
 $(TARGET): $(SRCS) dashboard_html.h rdr2_menu_pic_blob.h
 	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) -fPIC -O2 -Wall -c $(SRCS) -o arabi_hub.o
-	$(LD) -o $@ arabi_hub.o $(PS5_SYSROOT)/lib/crt1.o -L$(PS5_SYSROOT)/lib -lc -lkernel_web -lSceLibcInternal -lSceNet $(LDFLAGS)
+	$(LD) -o $@ arabi_hub.o $(PS5_SYSROOT)/lib/crt1.o -L$(PS5_SYSROOT)/lib -lc -lkernel_web -lSceLibcInternal -lSceNet -lSceSsl -lSceHttp2 $(LDFLAGS)
 	rm -f arabi_hub.o
 
 clean:

@@ -376,6 +376,19 @@ class PS5ReverseBridge:
                 break
         return bytes(out)
 
+    def _get_remote_tmp_size(self, title_id: str, rel_dest: str, target: str) -> int:
+        if not title_id or not rel_dest:
+            return 0
+        tmp_rel = rel_dest.lstrip("/") + ".tmp"
+        try:
+            items = self.list_backport(title_id, target)
+            for it in items:
+                if not it.get("is_dir") and str(it.get("path") or "").lstrip("/") == tmp_rel:
+                    return max(0, int(it.get("size") or 0))
+        except Exception:
+            pass
+        return 0
+
     def push_backport(
         self,
         title_id: str,
@@ -383,28 +396,40 @@ class PS5ReverseBridge:
         rel_dest: str,
         target: str = "backport",
         tx_id: str = "",
+        resume: bool = True,
     ) -> dict:
         if not os.path.isfile(local_file):
             raise FileNotFoundError(f"الملف غير موجود: {local_file}")
         tgt = (target or "backport").strip() or "backport"
         total = os.path.getsize(local_file)
-        chunk_size = (1024 * 1024) if int(getattr(self, "hub_build", 0) or 0) >= 122 else (512 * 1024)
+        can_1mb = int(getattr(self, "hub_build", 0) or 0) >= 122
+        chunk_size = 256 * 1024
+        max_chunk = (1024 * 1024) if can_1mb else (512 * 1024)
         sent = 0
+        if resume and not tx_id and total > 256 * 1024:
+            existing = self._get_remote_tmp_size(title_id, rel_dest, tgt)
+            if 0 < existing < total:
+                sent = existing
         t0 = time.time()
+        start_sent = sent
         remote_sha256 = ""
         self.transfer_state = {
             "active": True,
             "mode": "push",
             "active_file": rel_dest.lstrip("/"),
-            "bytes_done": 0,
+            "bytes_done": sent,
             "bytes_total": total,
             "speed_mbps": 0.0,
         }
         try:
             with open(local_file, "rb") as f:
+                if sent > 0:
+                    f.seek(sent)
                 while True:
                     data = f.read(chunk_size)
-                    if not data:
+                    if not data and sent > 0:
+                        break
+                    if not data and total > 0:
                         break
                     is_last = (sent + len(data) >= total)
                     rpc_req = {
@@ -418,13 +443,23 @@ class PS5ReverseBridge:
                     }
                     if tx_id:
                         rpc_req["tx_id"] = tx_id
-                    resp, _ = self._rpc(rpc_req, payload=data)
+                    ct0 = time.time()
+                    resp, _ = self._rpc(rpc_req, payload=data, timeout=45.0)
+                    cdt = max(0.01, time.time() - ct0)
                     if not resp.get("ok"):
                         raise RuntimeError(resp.get("error", "فشل دفع الملف إلى السوني"))
                     sent += len(data)
                     self.bytes_pushed += len(data)
+                    inst_spd = (len(data) / (1024 * 1024)) / cdt if data else 0.0
+                    # Adaptive chunk scaling: 256 KB -> 512 KB -> 1 MB based on measured link speed
+                    if inst_spd >= 0.50 and max_chunk >= 1024 * 1024:
+                        chunk_size = 1024 * 1024
+                    elif inst_spd >= 0.25:
+                        chunk_size = 512 * 1024
+                    else:
+                        chunk_size = 256 * 1024
                     elapsed = max(0.01, time.time() - t0)
-                    speed = round((sent / (1024 * 1024)) / elapsed, 2)
+                    speed = round(((sent - start_sent) / (1024 * 1024)) / elapsed, 2)
                     self.transfer_state.update({
                         "bytes_done": sent,
                         "speed_mbps": speed,
@@ -435,14 +470,182 @@ class PS5ReverseBridge:
                             raise RuntimeError(f"عدم تطابق حجم الملف على السوني: متوقع {total} بايت والمكتوب {wsz} بايت")
                     if is_last and resp.get("sha256"):
                         remote_sha256 = str(resp["sha256"])
+                    if is_last:
+                        break
             elapsed = max(0.01, time.time() - t0)
-            speed_mbps = round((sent / (1024 * 1024)) / elapsed, 2)
-            out = {"ok": True, "title_id": title_id, "path": rel_dest, "target": tgt, "bytes": sent, "speed_mbps": speed_mbps}
+            speed_mbps = round(((sent - start_sent) / (1024 * 1024)) / elapsed, 2)
+            out = {
+                "ok": True,
+                "title_id": title_id,
+                "path": rel_dest,
+                "target": tgt,
+                "bytes": sent,
+                "resumed_from": start_sent,
+                "transport": "bore_push",
+                "speed_mbps": speed_mbps,
+            }
             if remote_sha256:
                 out["sha256"] = remote_sha256
             if tx_id:
                 out["tx_id"] = tx_id
             return out
+        finally:
+            self.transfer_state["active"] = False
+
+    def http_pull_file(
+        self,
+        title_id: str,
+        local_file: str,
+        rel_dest: str,
+        url: str,
+        token: str,
+        target: str = "backport",
+        expected_sha256: str = "",
+        chunk_bytes: int = 16 * 1024 * 1024,
+    ) -> dict:
+        """Fast Cloudflare HTTPS direct push: PS5 pulls 16 MB Range chunks into .tmp with SHA-256 verification."""
+        if not os.path.isfile(local_file):
+            raise FileNotFoundError(f"الملف غير موجود: {local_file}")
+        tgt = (target or "backport").strip() or "backport"
+        total = os.path.getsize(local_file)
+        if not expected_sha256:
+            import hashlib
+            h = hashlib.sha256()
+            with open(local_file, "rb") as f:
+                while blk := f.read(4 * 1024 * 1024):
+                    h.update(blk)
+            expected_sha256 = h.hexdigest()
+
+        off = 0
+        existing = self._get_remote_tmp_size(title_id, rel_dest, tgt)
+        if 0 < existing < total:
+            off = existing
+        start_off = off
+        t0 = time.time()
+        remote_sha256 = ""
+        self.transfer_state = {
+            "active": True,
+            "mode": "push",
+            "active_file": rel_dest.lstrip("/"),
+            "bytes_done": off,
+            "bytes_total": total,
+            "speed_mbps": 0.0,
+        }
+        try:
+            while off < total or (total == 0 and off == 0):
+                req_len = min(chunk_bytes, max(0, total - off))
+                is_final = (off + req_len >= total)
+                resp, _ = self._rpc({
+                    "cmd": "HTTP_PULL",
+                    "title_id": title_id,
+                    "path": rel_dest.lstrip("/"),
+                    "target": tgt,
+                    "url": url,
+                    "token": token,
+                    "offset": off,
+                    "length": req_len,
+                    "expected_size": total,
+                    "expected_sha256": expected_sha256 if is_final else "",
+                    "final": 1 if is_final else 0,
+                }, timeout=120.0)
+                if not resp.get("ok"):
+                    raise RuntimeError(resp.get("error", "فشل HTTP_PULL على السوني"))
+                got = int(resp.get("received", req_len))
+                if got <= 0 and total > off:
+                    raise RuntimeError("HTTP_PULL أعاد 0 بايت قبل اكتمال الملف")
+                off += got
+                self.bytes_pushed += got
+                elapsed = max(0.01, time.time() - t0)
+                spd = round(((off - start_off) / (1024 * 1024)) / elapsed, 2)
+                self.transfer_state.update({"bytes_done": off, "speed_mbps": spd})
+                if is_final:
+                    remote_sha256 = str(resp.get("sha256") or "")
+                    wsz = int(resp.get("written_size", off))
+                    if wsz != total:
+                        raise RuntimeError(f"عدم تطابق الحجم بعد HTTP_PULL: {wsz} != {total}")
+                    break
+            elapsed = max(0.01, time.time() - t0)
+            spd = round(((off - start_off) / (1024 * 1024)) / elapsed, 2)
+            return {
+                "ok": True,
+                "title_id": title_id,
+                "path": rel_dest,
+                "target": tgt,
+                "bytes": off,
+                "resumed_from": start_off,
+                "sha256": remote_sha256 or expected_sha256,
+                "transport": "http2_pull",
+                "speed_mbps": spd,
+            }
+        finally:
+            self.transfer_state["active"] = False
+
+    def http_put_file(
+        self,
+        rel_path: str,
+        local_out_path: str,
+        url: str,
+        token: str,
+        progress_cb=None,
+        chunk_bytes: int = 8 * 1024 * 1024,
+    ) -> dict:
+        """Fast Cloudflare HTTPS direct pull: PS5 uploads 8 MB chunks from app0 to studio server."""
+        clean_rel = rel_path.lstrip("/")
+        out_path = os.path.abspath(local_out_path)
+        os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+        off = 0
+        total = None
+        t0 = time.time()
+        self.transfer_state = {
+            "active": True,
+            "mode": "pull",
+            "active_file": clean_rel,
+            "bytes_done": 0,
+            "bytes_total": 0,
+            "speed_mbps": 0.0,
+        }
+        try:
+            while True:
+                is_final_guess = False if total is None else (off + chunk_bytes >= total)
+                resp, _ = self._rpc({
+                    "cmd": "HTTP_PUT",
+                    "target": "app0",
+                    "path": clean_rel,
+                    "url": url,
+                    "token": token,
+                    "offset": off,
+                    "length": chunk_bytes,
+                    "final": 1 if is_final_guess else 0,
+                }, timeout=120.0)
+                if not resp.get("ok"):
+                    raise RuntimeError(resp.get("error", "فشل HTTP_PUT من السوني"))
+                total = int(resp.get("size", 0))
+                sent = int(resp.get("sent", 0))
+                off += sent
+                self.bytes_pulled += sent
+                elapsed = max(0.01, time.time() - t0)
+                spd = round((off / (1024 * 1024)) / elapsed, 2)
+                self.transfer_state.update({"bytes_done": off, "bytes_total": total, "speed_mbps": spd})
+                if progress_cb and total > 0:
+                    progress_cb(off, total)
+                if off >= total:
+                    # If first chunk already covered entire file (total <= chunk_bytes), finalize atomically.
+                    if not is_final_guess:
+                        tmp_p = out_path + ".tmp"
+                        if os.path.isfile(tmp_p):
+                            os.replace(tmp_p, out_path)
+                    break
+                if sent <= 0:
+                    raise RuntimeError("HTTP_PUT توقّف عند 0 بايت")
+            return {
+                "ok": True,
+                "path": clean_rel,
+                "local_path": out_path,
+                "bytes": off,
+                "resumed_from": 0,
+                "pulled": off,
+                "transport": "http2_put",
+            }
         finally:
             self.transfer_state["active"] = False
 

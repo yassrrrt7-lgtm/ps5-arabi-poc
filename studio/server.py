@@ -12,6 +12,7 @@ from contextlib import asynccontextmanager
 import json
 import os
 import re
+import secrets
 import shutil
 import signal
 import sqlite3
@@ -23,7 +24,7 @@ from pathlib import Path
 from typing import Dict, List, Optional, Tuple
 
 from datetime import datetime, timezone
-from fastapi import FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, HTMLResponse
 from PIL import Image
 
@@ -1525,7 +1526,29 @@ async def api_ps5_push(body: dict):
             await broadcast({"type": "notify", "chat_id": cid, "text": f"⛔ تم منع الدفع إلى {title_id}: {err_msg}"})
             raise HTTPException(status_code=422, detail=gate)
 
-        res = await asyncio.to_thread(bridge.push_backport, title_id, local_file, rel_dest, target)
+        cf_base = _get_cloudflared_base_url()
+        res = None
+        if cf_base and int(getattr(bridge, "hub_build", 0) or 0) >= 123 and os.path.getsize(local_file) > 1024 * 1024:
+            tok = _register_hub_xfer_token("dl", local_file)
+            try:
+                dl_url = f"{cf_base}/api/hub_xfer/dl/{tok}"
+                res = await asyncio.to_thread(
+                    bridge.http_pull_file,
+                    title_id,
+                    local_file,
+                    rel_dest,
+                    dl_url,
+                    tok,
+                    target,
+                    gate.get("local_sha256", ""),
+                )
+            except Exception as http_err:
+                print(f"[HTTP_PULL] Falling back to bore PUSH: {http_err}")
+                res = None
+            finally:
+                _revoke_hub_xfer_token(tok)
+        if res is None:
+            res = await asyncio.to_thread(bridge.push_backport, title_id, local_file, rel_dest, target)
         await asyncio.to_thread(
             pre_push_gate.record_pushed_file,
             title_id,
@@ -1659,7 +1682,27 @@ async def api_ps5_pull_file(body: dict):
         )
 
     try:
-        res = await asyncio.to_thread(bridge.ps5_pull_file, rel_path, local_out, _on_progress)
+        cf_base = _get_cloudflared_base_url()
+        res = None
+        if cf_base and int(getattr(bridge, "hub_build", 0) or 0) >= 123:
+            tok = _register_hub_xfer_token("ul", local_out)
+            try:
+                ul_url = f"{cf_base}/api/hub_xfer/ul/{tok}"
+                res = await asyncio.to_thread(
+                    bridge.http_put_file,
+                    rel_path,
+                    local_out,
+                    ul_url,
+                    tok,
+                    _on_progress,
+                )
+            except Exception as http_err:
+                print(f"[HTTP_PUT] Falling back to bore STREAM_PULL: {http_err}")
+                res = None
+            finally:
+                _revoke_hub_xfer_token(tok)
+        if res is None:
+            res = await asyncio.to_thread(bridge.ps5_pull_file, rel_path, local_out, _on_progress)
         elapsed = max(0.01, time.time() - t0)
         mb_s = (res["pulled"] / (1024 * 1024)) / elapsed if res["pulled"] > 0 else 0.0
         done_txt = f"✅ تم سحب الملف: {rel_path} ({res['bytes']:,} بايت — {mb_s:.1f} MB/s)"
@@ -1872,6 +1915,92 @@ async def download_exchange_file(filename: str):
     if not p.is_file():
         raise HTTPException(status_code=404, detail="الملف غير موجود")
     return FileResponse(p, filename=p.name)
+
+
+_HUB_XFER_TOKENS: Dict[str, dict] = {}
+_HUB_XFER_TTL_S = 1800.0
+
+
+def _purge_expired_xfer_tokens() -> None:
+    now = time.time()
+    dead = [k for k, v in _HUB_XFER_TOKENS.items() if now >= v.get("exp", 0)]
+    for k in dead:
+        _HUB_XFER_TOKENS.pop(k, None)
+
+
+def _register_hub_xfer_token(mode: str, file_path: str, ttl_s: float = _HUB_XFER_TTL_S) -> str:
+    _purge_expired_xfer_tokens()
+    tok = secrets.token_urlsafe(24)
+    _HUB_XFER_TOKENS[tok] = {
+        "mode": mode,
+        "path": os.path.abspath(file_path),
+        "exp": time.time() + ttl_s,
+    }
+    return tok
+
+
+def _revoke_hub_xfer_token(tok: str) -> None:
+    _HUB_XFER_TOKENS.pop(tok, None)
+
+
+def _get_cloudflared_base_url() -> str:
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:20241/quicktunnel", timeout=2.0) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        host = str(data.get("hostname") or "").strip().rstrip("/")
+        if host and "." in host and " " not in host:
+            return f"https://{host}"
+    except Exception:
+        pass
+    return ""
+
+
+@app.get("/api/hub_xfer/dl/{token}")
+async def hub_xfer_download(token: str, request: Request):
+    _purge_expired_xfer_tokens()
+    info = _HUB_XFER_TOKENS.get(token)
+    if not info or info.get("mode") != "dl":
+        raise HTTPException(status_code=403, detail="invalid or expired token")
+    hdr_tok = request.headers.get("x-arabi-token", "")
+    if hdr_tok and hdr_tok != token:
+        raise HTTPException(status_code=403, detail="token mismatch")
+    p = Path(info["path"])
+    if not p.is_file():
+        raise HTTPException(status_code=404, detail="file not found")
+    return FileResponse(p, filename=p.name, media_type="application/octet-stream")
+
+
+@app.post("/api/hub_xfer/ul/{token}")
+async def hub_xfer_upload(token: str, request: Request):
+    _purge_expired_xfer_tokens()
+    info = _HUB_XFER_TOKENS.get(token)
+    if not info or info.get("mode") != "ul":
+        raise HTTPException(status_code=403, detail="invalid or expired token")
+    hdr_tok = request.headers.get("x-arabi-token", "")
+    if hdr_tok and hdr_tok != token:
+        raise HTTPException(status_code=403, detail="token mismatch")
+    try:
+        off = int(request.headers.get("x-arabi-offset", "0"))
+        is_final = request.headers.get("x-arabi-final", "0") == "1"
+    except ValueError:
+        raise HTTPException(status_code=400, detail="invalid offset header")
+    if off < 0:
+        raise HTTPException(status_code=400, detail="negative offset")
+    target = Path(info["path"])
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = Path(str(target) + ".tmp")
+    body = await request.body()
+    if len(body) > 32 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="chunk too large")
+    mode = "r+b" if (off > 0 and tmp_path.exists()) else "wb"
+    with open(tmp_path, mode) as f:
+        if off > 0:
+            f.seek(off)
+        f.write(body)
+        f.flush()
+    if is_final:
+        os.replace(tmp_path, target)
+    return {"ok": True, "received": len(body), "offset": off, "final": is_final}
 
 
 UPLOAD_CHUNKS_ROOT = Path("/tmp/ps5_upload_chunks")
