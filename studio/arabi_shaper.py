@@ -36,11 +36,15 @@ except ImportError:
 
 ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
 BIDI_CTRL_RE = re.compile(r"[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]")
+# Optional Arabic diacritics (tashkeel), superscript alef, and tatweel.
+# Never touches hamzas (أإآؤئء), lam-alef, or non-Arabic scripts.
+ARABIC_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
 
 # Unified token protector across all engines:
 #   - ~...~ (RAGE / Rockstar style inline tags)
 #   - {var}, {0}, {var:plural:a|b} (nested single-brace placeholders)
 #   - <...> (Rich Text / HTML / XML / TMP tags including <color=...>, </color>, <sprite=...>, <br>)
+#   - %VAR% (named percent-wrapped tokens like %Player%, %Number2%, %COUNT%)
 #   - printf specifiers (%s, %d, %1$d, %.2f, %%)
 #   - $1..$9 positional vars (excludes currency prices like $49.95, $5.00, $10)
 #   - [BTN] / [ICON] bracket tags
@@ -48,6 +52,7 @@ TOKEN_RE = re.compile(
     r"(~[^~\r\n]{1,40}~"
     r"|\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}"
     r"|<[^>]+>"
+    r"|%[A-Za-z_][A-Za-z0-9_]*%"
     r"|%(?:\d+\$)?[+-]?(?:\d+)?(?:\.\d+)?[diuoxXfFeEgGaAcspn%]"
     r"|\$[1-9](?!\d|\.\d)"
     r"|\[[A-Za-z0-9_:\-]+\])"
@@ -77,6 +82,7 @@ DEFAULT_PROFILE_CONFIG: Dict[str, Any] = {
     "convert_nl_to_br": False,
     "wrap_width": 0,
     "support_ligatures": True,
+    "strip_diacritics": True,
     "fix_paired_tags": True,
     "cspace_mode": "off",  # "off" | "auto_richtext" | "always"
 }
@@ -458,6 +464,8 @@ def shape_line(
         return _sentinel(idx)
 
     protected = TOKEN_RE.sub(_repl, line)
+    if eff.get("strip_diacritics", True):
+        protected = ARABIC_DIACRITICS_RE.sub("", protected)
     out = reshaper.reshape(protected) if eff.get("reshape", True) else protected
     if eff.get("bidi", True):
         out = get_display(out, base_dir=str(eff.get("base_dir", "R") or "R"))
