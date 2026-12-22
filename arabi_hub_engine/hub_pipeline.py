@@ -307,9 +307,10 @@ def qa_repair_and_validate(ar: str, orig_en: str) -> tuple[str, bool, bool]:
 
 # ─────────────────────────── ENGINE 1: UNITY UNIVERSAL ───────────────────────────
 
-def decode_unity_addressables_catalog(raw_catalog: Path):
+def decode_unity_addressables_catalog(raw_catalog: Path, source_locale: str = "en"):
     cat = json.loads(raw_catalog.read_text(encoding="utf-8"))
     iids = cat.get("m_InternalIds") or []
+    rtypes = cat.get("m_resourceTypes") or []
     ed_b64 = cat.get("m_EntryDataString") or ""
     bd_b64 = cat.get("m_BucketDataString") or ""
     if not iids or not ed_b64 or not bd_b64:
@@ -349,23 +350,27 @@ def decode_unity_addressables_catalog(raw_catalog: Path):
                         return b
         return ""
 
-    loc_kws = ("localiz", "lang", "english", "string", "subtit", "dialog", "i2loc", "tradu", "loc_", "texts/", "vocab", "caption")
+    loc_kws = ("localiz", "lang", "english", "string", "subtit", "dialog", "i2loc", "tradu", "loc_", "texts/", "vocab", "caption", "srt", "vtt", "voiceover", "vo_")
     font_kws = ("/font/", "/04_font/", ".ttf", ".otf", "sdf.asset")
     media_exts = (".png", ".jpg", ".jpeg", ".tga", ".psd", ".dds", ".rendertexture", ".wav", ".ogg", ".mp3", ".mp4", ".mat", ".fbx", ".obj", ".prefab", ".shadergraph", ".shader", ".controller", ".anim", ".unity", ".lighting", ".physicmaterial")
-    data_exts = (".asset", ".csv", ".json", ".xml", ".txt", ".bytes", ".po", ".tsv")
+    data_exts = (".asset", ".csv", ".json", ".xml", ".txt", ".bytes", ".po", ".tsv", ".srt", ".vtt")
 
     loc_hits, data_hits, font_hits = [], [], []
     seen_l, seen_d, seen_f = set(), set(), set()
 
     for e in entries:
         iid_i, _prov, dep_i = e[0], e[1], e[2]
+        rt_i = e[6] if len(e) > 6 else -1
         if not (0 <= iid_i < len(iids)):
             continue
         asset = iids[iid_i]
         low = asset.lower()
+        cls_low = str(rtypes[rt_i].get("m_ClassName", "")).lower() if 0 <= rt_i < len(rtypes) else ""
         if low.endswith(".bundle") or "texture" in low or "/audio/" in low or "/sfx/" in low or "/musics/" in low:
             continue
         if any(s in low for s in SKIP_TEXTASSET_NAMES):
+            continue
+        if not _is_source_locale_match(None, asset, source_locale):
             continue
         if any(k in low for k in font_kws) and not low.endswith(".mat"):
             bpath = resolve_bundle(dep_i)
@@ -375,7 +380,7 @@ def decode_unity_addressables_catalog(raw_catalog: Path):
             continue
         if low.endswith(media_exts):
             continue
-        if any(k in low for k in loc_kws):
+        if any(k in low for k in loc_kws) or any(k in cls_low for k in ("stringtable", "subtitle", "srt", "vtt", "caption", "voiceover", "dialog")):
             bpath = resolve_bundle(dep_i)
             if bpath and bpath not in seen_l:
                 seen_l.add(bpath)
@@ -424,18 +429,167 @@ def _patch_i2_terms(tree: dict, pid: int, merged: dict, cfg: dict, custom_fn, ma
     return cnt
 
 
+_SUBTITLE_TIME_RE = re.compile(
+    r"(?:\d{1,2}:)?\d{2}:\d{2}[,.]\d{3}\s*-->\s*(?:\d{1,2}:)?\d{2}:\d{2}[,.]\d{3}"
+)
+_MB_LOCALE_FIELDS = ("m_locale", "locale", "m_language", "language", "m_lang", "lang")
+_KNOWN_LOCALES_RE = re.compile(
+    r"/(en|en-us|en-gb|de|fr|es|es-es|es-419|it|pt|pt-br|pt-pt|ru|pl|nl|sv|da|no|fi|cs|hu|tr|ar|he|ja|jp|ko|kr|zh|zh-cn|zh-tw|zh-hans|zh-hant)(?:/|$)",
+    re.IGNORECASE,
+)
+_CUE_START_RE = re.compile(r"(start|begin|from|in_?time|time_?start)", re.IGNORECASE)
+_CUE_END_RE = re.compile(r"(end|stop|to|out_?time|time_?end|dur|duration)", re.IGNORECASE)
+_CUE_TEXT_RE = re.compile(r"(text|line|caption|subtitle|dialog|msg|message|content|body|value|localized)", re.IGNORECASE)
+
+
+def _is_subtitle_blob(text: str) -> bool:
+    if not text or len(text) < 12:
+        return False
+    stripped = text.lstrip("\ufeff \t\r\n")
+    if stripped.startswith("WEBVTT") and "-->" in stripped:
+        return True
+    return bool(_SUBTITLE_TIME_RE.search(stripped))
+
+
+def _parse_subtitle_blocks(raw_text: str) -> list[tuple[str, str]]:
+    out = []
+    norm = raw_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    for b_idx, blk in enumerate(re.split(r"\n{2,}", norm.strip())):
+        lines = blk.split("\n")
+        arrow_i = -1
+        for i, ln in enumerate(lines[:3]):
+            if _SUBTITLE_TIME_RE.search(ln):
+                arrow_i = i
+                break
+        if arrow_i == -1:
+            continue
+        sub_text = "\n".join(lines[arrow_i + 1:]).strip("\n")
+        if sub_text.strip() and is_human_translatable(sub_text):
+            out.append((f"cue_{b_idx}", sub_text))
+    return out
+
+
+def _rebuild_subtitle_blocks(raw_text: str, translations: dict, cfg: dict, custom_fn, master_en: dict, skip_set: set, key_prefix: str) -> tuple[str, int]:
+    bom = "\ufeff" if raw_text.startswith("\ufeff") else ""
+    nl = "\r\n" if "\r\n" in raw_text else "\n"
+    body = raw_text[1:] if bom else raw_text
+    norm = body.replace("\r\n", "\n").replace("\r", "\n")
+    trailing_nl = "\n" if norm.endswith("\n") else ""
+    parts = re.split(r"(\n{2,})", norm.strip("\n"))
+    out_parts = []
+    b_idx = 0
+    patched = 0
+    for part in parts:
+        if not part or re.fullmatch(r"\n{2,}", part):
+            out_parts.append(part)
+            continue
+        lines = part.split("\n")
+        arrow_i = -1
+        for i, ln in enumerate(lines[:3]):
+            if _SUBTITLE_TIME_RE.search(ln):
+                arrow_i = i
+                break
+        key = f"{key_prefix}cue_{b_idx}"
+        if arrow_i != -1 and key in merged_or_dict(translations) and ARABIC_RE.search(translations[key]) and key.lower() not in skip_set:
+            val = custom_fn(translations[key], master_en.get(key, ""), key, cfg) if custom_fn else translations[key]
+            out_parts.append("\n".join(lines[:arrow_i + 1] + [shape_arabic_text(val, cfg, nl_token="\n")]))
+            patched += 1
+        else:
+            out_parts.append(part)
+        b_idx += 1
+    return (bom + "".join(out_parts) + trailing_nl).replace("\n", nl), patched
+
+
+def merged_or_dict(d):
+    return d if isinstance(d, dict) else {}
+
+
+def _norm_locale_tag(val: str) -> str:
+    s = val.strip().lower().replace("_", "-")
+    if s in ("english", "eng") or s.startswith("en-"):
+        return "en"
+    return s.split("-", 1)[0]
+
+
+def _is_source_locale_match(tree, container_path: str, source_locale: str = "en") -> bool:
+    src = _norm_locale_tag(source_locale)
+    if isinstance(tree, dict):
+        for k, v in tree.items():
+            if str(k).lower() in _MB_LOCALE_FIELDS and isinstance(v, str) and v.strip():
+                return _norm_locale_tag(v) == src
+    if container_path:
+        m = _KNOWN_LOCALES_RE.search(container_path.replace("\\", "/"))
+        if m:
+            return _norm_locale_tag(m.group(1)) == src
+    return True
+
+
+def _detect_cue_dict_text_fields(item: dict) -> list[str]:
+    has_start = False
+    has_end = False
+    text_fields = []
+    for k, v in item.items():
+        kl = str(k).lower()
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            if _CUE_START_RE.search(kl):
+                has_start = True
+            elif _CUE_END_RE.search(kl):
+                has_end = True
+        elif isinstance(v, str) and _CUE_TEXT_RE.search(kl):
+            text_fields.append(str(k))
+    if has_start and has_end and text_fields:
+        return text_fields
+    return []
+
+
+def _build_unity_container_map(env) -> dict[int, str]:
+    cmap = {}
+    for obj in env.objects:
+        if obj.type.name == "AssetBundle":
+            try:
+                ab = obj.read()
+                for k, info in getattr(ab, "m_Container", []):
+                    pid = getattr(getattr(info, "asset", None), "path_id", None)
+                    if pid is not None:
+                        cmap[int(pid)] = str(k)
+            except Exception:
+                pass
+    return cmap
+
+
+def _is_cue_text_translatable(val: str) -> bool:
+    s = val.strip()
+    return bool(s and len(s) >= 2 and any(ch.isalpha() for ch in s))
+
+
 def _walk_custom_mb_extract(obj, pid: int, path: str, out: dict):
     if isinstance(obj, dict):
         for k, v in obj.items():
             kl = str(k).lower()
-            if kl in ("m_name", "m_script", "m_gameobject", "m_enabled", "m_fileid", "m_pathid", "guid", "hash", "id"):
+            if kl in ("m_name", "m_script", "m_gameobject", "m_enabled", "m_fileid", "m_pathid", "m_guid", "guid", "hash", "id") or kl in _MB_LOCALE_FIELDS:
                 continue
             p = f"{path}.{k}" if path else str(k)
             if isinstance(v, str):
-                if any(w in kl for w in ("text", "title", "desc", "label", "msg", "message", "dialog", "caption", "name", "en", "english", "localized", "value", "content", "line", "prompt", "hint", "tip")):
+                if _is_subtitle_blob(v):
+                    for ck, cv in _parse_subtitle_blocks(v):
+                        out[f"MBSUB:{pid}:{p}:{ck}"] = cv
+                elif any(w in kl for w in ("text", "title", "desc", "label", "msg", "message", "dialog", "caption", "name", "en", "english", "localized", "value", "content", "line", "prompt", "hint", "tip")):
                     if is_human_translatable(v):
                         out[f"MB:{pid}:{p}"] = v
-            elif isinstance(v, (dict, list)):
+            elif isinstance(v, list) and v and len(v) <= 20000:
+                if all(isinstance(it, dict) for it in v[:min(5, len(v))]):
+                    sample_tfs = _detect_cue_dict_text_fields(v[0])
+                    if sample_tfs:
+                        for idx, it in enumerate(v):
+                            if not isinstance(it, dict):
+                                continue
+                            for tf in sample_tfs:
+                                tv = it.get(tf)
+                                if isinstance(tv, str) and _is_cue_text_translatable(tv):
+                                    out[f"MBCUE:{pid}:{p}:{idx}:{tf}"] = tv
+                        continue
+                _walk_custom_mb_extract(v, pid, p, out)
+            elif isinstance(v, dict):
                 _walk_custom_mb_extract(v, pid, p, out)
     elif isinstance(obj, list) and len(obj) <= 5000:
         for i, v in enumerate(obj):
@@ -450,10 +604,27 @@ def _walk_custom_mb_patch(obj, pid: int, path: str, merged: dict, cfg: dict, cus
             v = obj[k]
             p = f"{path}.{k}" if path else str(k)
             key = f"MB:{pid}:{p}"
-            if isinstance(v, str) and key in merged and ARABIC_RE.search(merged[key]) and key.lower() not in skip_set:
+            sub_prefix = f"MBSUB:{pid}:{p}:"
+            cue_prefix = f"MBCUE:{pid}:{p}:"
+            if isinstance(v, str) and any(mk.startswith(sub_prefix) for mk in merged):
+                new_s, c = _rebuild_subtitle_blocks(v, merged, cfg, custom_fn, master_en, skip_set, sub_prefix)
+                if c:
+                    obj[k] = new_s
+                    cnt += c
+            elif isinstance(v, str) and key in merged and ARABIC_RE.search(merged[key]) and key.lower() not in skip_set:
                 val = custom_fn(merged[key], master_en.get(key, ""), key, cfg) if custom_fn else merged[key]
                 obj[k] = shape_arabic_text(val, cfg, nl_token="\n")
                 cnt += 1
+            elif isinstance(v, list) and v and any(mk.startswith(cue_prefix) for mk in merged):
+                for idx, it in enumerate(v):
+                    if not isinstance(it, dict):
+                        continue
+                    for tk in list(it.keys()):
+                        ck = f"{cue_prefix}{idx}:{tk}"
+                        if ck in merged and isinstance(it[tk], str) and ARABIC_RE.search(merged[ck]) and ck.lower() not in skip_set:
+                            val = custom_fn(merged[ck], master_en.get(ck, ""), ck, cfg) if custom_fn else merged[ck]
+                            it[tk] = shape_arabic_text(val, cfg, nl_token="\n")
+                            cnt += 1
             elif isinstance(v, (dict, list)):
                 cnt += _walk_custom_mb_patch(v, pid, p, merged, cfg, custom_fn, master_en, skip_set)
     elif isinstance(obj, list) and len(obj) <= 5000:
@@ -463,11 +634,13 @@ def _walk_custom_mb_patch(obj, pid: int, path: str, merged: dict, cfg: dict, cus
     return cnt
 
 
-def extract_unity_universal(raw_file: Path) -> dict[str, str]:
+def extract_unity_universal(raw_file: Path, source_locale: str = "en") -> dict[str, str]:
     import UnityPy
     env = UnityPy.load(str(raw_file))
+    container_map = _build_unity_container_map(env)
     strings_map = {}
     for obj in env.objects:
+        cpath = container_map.get(obj.path_id, "")
         if obj.type.name == "MonoBehaviour":
             try:
                 tree = obj.read_typetree()
@@ -484,9 +657,11 @@ def extract_unity_universal(raw_file: Path) -> dict[str, str]:
                 strings_map[f"TMP:{obj.path_id}"] = tree["m_text"]
             elif isinstance(tree.get("m_Text"), str) and is_human_translatable(tree["m_Text"]):
                 strings_map[f"UIT:{obj.path_id}"] = tree["m_Text"]
-            else:
+            elif _is_source_locale_match(tree, cpath, source_locale):
                 _walk_custom_mb_extract(tree, obj.path_id, "", strings_map)
         elif obj.type.name == "TextAsset":
+            if not _is_source_locale_match(None, cpath, source_locale):
+                continue
             try:
                 ta = obj.read()
                 tname = (getattr(ta, "m_Name", "") or getattr(ta, "name", "") or "").lower()
@@ -495,6 +670,12 @@ def extract_unity_universal(raw_file: Path) -> dict[str, str]:
                 txt = ta.text
                 if not isinstance(txt, str) or not txt.strip():
                     continue
+                if _is_subtitle_blob(txt):
+                    sub_blocks = _parse_subtitle_blocks(txt)
+                    if sub_blocks:
+                        for ck, cv in sub_blocks:
+                            strings_map[f"TASUB:{obj.path_id}:{ck}"] = cv
+                        continue
                 if txt.lstrip().startswith(("{", "[")):
                     try:
                         for fk, fv in flatten_json(json.loads(txt)).items():
@@ -513,12 +694,14 @@ def extract_unity_universal(raw_file: Path) -> dict[str, str]:
     return strings_map
 
 
-def rebuild_unity_universal(raw_file: Path, out_file: Path, merged: dict, cfg: dict, custom_fn, master_en: dict, font_path: Path) -> tuple[int, int]:
+def rebuild_unity_universal(raw_file: Path, out_file: Path, merged: dict, cfg: dict, custom_fn, master_en: dict, font_path: Path, source_locale: str = "en") -> tuple[int, int]:
     import UnityPy
     env = UnityPy.load(str(raw_file))
+    container_map = _build_unity_container_map(env)
     skip_set = {k.lower() for k in cfg.get("skip_keys", [])}
     patched_cnt, fonts_injected = 0, 0
     for obj in env.objects:
+        cpath = container_map.get(obj.path_id, "")
         if obj.type.name == "MonoBehaviour":
             try:
                 tree = obj.read_typetree()
@@ -560,7 +743,7 @@ def rebuild_unity_universal(raw_file: Path, out_file: Path, merged: dict, cfg: d
                 val = custom_fn(merged[key], master_en.get(key, ""), key, cfg) if custom_fn else merged[key]
                 tree["m_Text"] = shape_arabic_text(val, cfg, nl_token="\n")
                 changed, patched_cnt = True, patched_cnt + 1
-            else:
+            elif _is_source_locale_match(tree, cpath, source_locale):
                 c = _walk_custom_mb_patch(tree, obj.path_id, "", merged, cfg, custom_fn, master_en, skip_set)
                 if c:
                     changed, patched_cnt = True, patched_cnt + c
@@ -572,8 +755,14 @@ def rebuild_unity_universal(raw_file: Path, out_file: Path, merged: dict, cfg: d
                 txt = ta.text
                 if not isinstance(txt, str) or not txt.strip():
                     continue
-                pj, pl = f"TAJ:{obj.path_id}:", f"TAL:{obj.path_id}:"
-                if any(k.startswith(pj) for k in merged):
+                ps, pj, pl = f"TASUB:{obj.path_id}:", f"TAJ:{obj.path_id}:", f"TAL:{obj.path_id}:"
+                if any(k.startswith(ps) for k in merged):
+                    new_s, c = _rebuild_subtitle_blocks(txt, merged, cfg, custom_fn, master_en, skip_set, ps)
+                    if c:
+                        ta.m_Script = new_s
+                        ta.save()
+                        patched_cnt += c
+                elif any(k.startswith(pj) for k in merged):
                     jdata = json.loads(txt)
                     c = apply_json_translations(jdata, {k[len(pj):]: v for k, v in merged.items() if k.startswith(pj)}, cfg, custom_fn, master_en)
                     if c:
@@ -1157,18 +1346,23 @@ def build_patch_from_map(title_id: str, gdir: Path, merged: dict, master_en: dic
         tree.write(str(out_xml), encoding="utf-8", xml_declaration=True)
         built_files.append((out_xml, meta["rel"]))
 
-    elif fname_low.endswith((".txt", ".srt", ".ini")) and raw_file.exists():
+    elif fname_low.endswith((".txt", ".srt", ".vtt", ".ini")) and raw_file.exists():
         engine_label = "Direct Text"
-        lines = raw_file.read_text(encoding="utf-8", errors="replace").splitlines()
+        raw_txt = raw_file.read_text(encoding="utf-8", errors="replace")
         skip_set = {k.lower() for k in cfg.get("skip_keys", [])}
-        for li in range(len(lines)):
-            key = f"L{li}"
-            if key in merged and ARABIC_RE.search(merged[key]) and key.lower() not in skip_set:
-                val = custom_fn(merged[key], master_en.get(key, ""), key, cfg) if custom_fn else merged[key]
-                lines[li] = shape_arabic_text(val, cfg, nl_token="\n")
-                patched_cnt += 1
         out_t = gdir / meta["fname"]
-        out_t.write_text("\n".join(lines), encoding="utf-8")
+        if fname_low.endswith((".srt", ".vtt")):
+            rebuilt_txt, patched_cnt = _rebuild_subtitle_blocks(raw_txt, merged, cfg, custom_fn, master_en, skip_set, "SUB:")
+            out_t.write_text(rebuilt_txt, encoding="utf-8")
+        else:
+            lines = raw_txt.splitlines()
+            for li in range(len(lines)):
+                key = f"L{li}"
+                if key in merged and ARABIC_RE.search(merged[key]) and key.lower() not in skip_set:
+                    val = custom_fn(merged[key], master_en.get(key, ""), key, cfg) if custom_fn else merged[key]
+                    lines[li] = shape_arabic_text(val, cfg, nl_token="\n")
+                    patched_cnt += 1
+            out_t.write_text("\n".join(lines), encoding="utf-8")
         built_files.append((out_t, meta["rel"]))
 
     return built_files, patched_cnt, engine_label
@@ -1254,7 +1448,11 @@ def cmd_extract_texts(title_id: str):
             for ci, cell in enumerate(row):
                 if is_human_translatable(cell):
                     strings_map[f"R{ri}C{ci}"] = cell
-    elif fname_low.endswith((".txt", ".srt", ".ini")):
+    elif fname_low.endswith((".srt", ".vtt")):
+        raw_txt = raw_file.read_text(encoding="utf-8", errors="replace")
+        for ck, cv in _parse_subtitle_blocks(raw_txt):
+            strings_map[f"SUB:{ck}"] = cv
+    elif fname_low.endswith((".txt", ".ini")):
         for li, line in enumerate(raw_file.read_text(encoding="utf-8", errors="replace").splitlines()):
             if is_human_translatable(line) and not line.strip().startswith(("#", ";", "[")):
                 strings_map[f"L{li}"] = line

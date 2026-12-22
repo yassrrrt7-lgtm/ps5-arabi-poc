@@ -10,6 +10,7 @@
 #include <fcntl.h>
 #include <netdb.h>
 #include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <poll.h>
 #include <pthread.h>
 #include <signal.h>
@@ -38,15 +39,15 @@
 
 #define HTTP_PORT 8080
 #define MAX_PATH_LEN 1024
-#define CHUNK_BUF_SIZE (512 * 1024)
-#define STREAM_CHUNK_SIZE (256 * 1024)
-#define IO_TIMEOUT_MS 5000
+#define CHUNK_BUF_SIZE (1024 * 1024)
+#define STREAM_CHUNK_SIZE (512 * 1024)
+#define IO_TIMEOUT_MS 15000
 
 #ifndef ARABI_HUB_VERSION
 #define ARABI_HUB_VERSION "v8.1-afr"
 #endif
 #ifndef ARABI_HUB_BUILD
-#define ARABI_HUB_BUILD 121
+#define ARABI_HUB_BUILD 122
 #endif
 
 static char g_tunnel_host[128] = "141.147.135.41";
@@ -1223,169 +1224,187 @@ static int afr_alloc_wx_pages(
 
     for (int pass = (alloc_code ? 1 : 0); pass < 2; pass++) {
         uint32_t req_sz = (pass == 0) ? (uint32_t)AFR_STUB_CODE_SIZE : (uint32_t)AFR_STUB_DATA_SIZE;
-        int start_ci = (pass == 1 && win_idx >= 0) ? win_idx : 0;
-        int end_ci   = (pass == 1 && win_idx >= 0) ? (win_idx + 1) : n_cands;
         int pass_done = 0;
         int any_state0_retry = 0;
+        /* pass=0: fast 12ms round first, then 40ms fallback round only if no winner.
+         * pass=1: try winner first (40ms), then rotate across other candidates (18ms each)
+         * in the same call so an idle winner does not stall hook installation for seconds. */
+        int max_rounds = (pass == 0) ? 2 : 1;
 
-        for (int ci = start_ci; ci < end_ci && !pass_done; ci++) {
-            uint64_t got_slot_va = cands[ci].got_addr;
-            uint64_t orig_func_va = cands[ci].orig_addr;
-            const char *cand_name = hot_names[cands[ci].prio];
-            long max_wait_ms = (pass == 0) ? 50L : ((win_idx >= 0) ? 1500L : 50L);
-            if (pass == 1 && wait_timeout_ms > 0 && win_idx >= 0 && wait_timeout_ms < max_wait_ms) {
-                max_wait_ms = (long)wait_timeout_ms;
-            }
-
-            AfrBootstrapState st_init;
-            memset(&st_init, 0, sizeof(st_init));
-            st_init.mmap_addr = mmap_addr;
-            st_init.orig_func = orig_func_va;
-            st_init.req_size  = (uint64_t)req_sz;
-            st_init.magic     = AFR_BOOT_STATE_MAGIC;
-
-            /* Only update RW boot_state_va; boot_code_va stays strictly RX untouched. */
-            if (mdbg_copyin(pid, &st_init, (intptr_t)boot_state_va, sizeof(st_init)) != 0 ||
-                mdbg_copyin(pid, &boot_code_va, (intptr_t)got_slot_va, 8) != 0) {
-                if (boot_needs_rx && synapse_is_pid_alive(pid)) {
-                    usleep(2000);
-                    if (kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ) != 0)
-                        kernel_mprotect(pid, boot_pg, 0x4000, PROT_READ);
+        for (int round = 0; round < max_rounds && !pass_done; round++) {
+            int order_idx[MAX_HOT_CANDS];
+            int n_order = 0;
+            if (pass == 1 && win_idx >= 0 && win_idx < n_cands) {
+                order_idx[n_order++] = win_idx;
+                for (int k = 0; k < n_cands; k++) {
+                    if (k != win_idx) order_idx[n_order++] = k;
                 }
-                snprintf(err_out, err_sz, "wx bootstrapper GOT write failed (pass=%d, %s)", pass, cand_name);
-                return -1;
+            } else {
+                for (int k = 0; k < n_cands; k++) order_idx[n_order++] = k;
             }
 
-            AfrBootstrapState st_cur;
-            memset(&st_cur, 0, sizeof(st_cur));
-            st_cur.magic = AFR_BOOT_STATE_MAGIC;
-            struct timespec t_start, t_now;
-            clock_gettime(CLOCK_MONOTONIC, &t_start);
-            for (;;) {
-                usleep(2000);
-                if (!synapse_is_pid_alive(pid)) break;
-                if (mdbg_copyout(pid, (intptr_t)boot_state_va, &st_cur, sizeof(st_cur)) == 0 &&
-                    (st_cur.magic != AFR_BOOT_STATE_MAGIC || st_cur.state == 2)) break;
-                clock_gettime(CLOCK_MONOTONIC, &t_now);
-                long elapsed_ms = (t_now.tv_sec - t_start.tv_sec) * 1000L + (t_now.tv_nsec - t_start.tv_nsec) / 1000000L;
-                if (elapsed_ms >= max_wait_ms) break;
-            }
-
-            /* 1) Restore previous GOT slot FIRST before checking quiescence or moving on */
-            int restore_ok = 1;
-            if (synapse_is_pid_alive(pid)) {
-                restore_ok = (mdbg_copyin(pid, &orig_func_va, (intptr_t)got_slot_va, 8) == 0);
-            }
-            if (!restore_ok) {
-                /* Keep boot_pg RX because GOT slot may still point to boot_code_va! */
-                afr_trace("wx: pass=%d got_restore_failed name=%s keep_rx=1", pass, cand_name);
-                snprintf(err_out, err_sz, "wx GOT restore failed (pass=%d, %s)", pass, cand_name);
-                return -1;
-            }
-
-            /* 2) Quiescence & concurrency guard: check state AND call_count ([r11+0x20]).
-             *    Wait briefly (2-5ms) so any thread inside fast_exit finishes jumping to orig_func
-             *    before we overwrite boot_state_va for the next candidate.
-             *    If state becomes 1 or 2, wait for 2 and use that winner immediately. */
-            if (synapse_is_pid_alive(pid) && st_cur.state != 2) {
-                uint64_t prev_calls = st_cur.call_count;
-                if (mdbg_copyout(pid, (intptr_t)boot_state_va, &st_cur, sizeof(st_cur)) == 0) {
-                    prev_calls = st_cur.call_count;
+            for (int oi = 0; oi < n_order && !pass_done; oi++) {
+                int ci = order_idx[oi];
+                uint64_t got_slot_va = cands[ci].got_addr;
+                uint64_t orig_func_va = cands[ci].orig_addr;
+                const char *cand_name = hot_names[cands[ci].prio];
+                long max_wait_ms = (pass == 0)
+                                   ? ((round == 0) ? 12L : 40L)
+                                   : ((oi == 0 && win_idx >= 0) ? 40L : 18L);
+                if (pass == 1 && wait_timeout_ms > 0 && wait_timeout_ms < max_wait_ms) {
+                    max_wait_ms = (long)wait_timeout_ms;
                 }
-                if (st_cur.state == 0) {
-                    struct timespec tq0, tq1;
-                    clock_gettime(CLOCK_MONOTONIC, &tq0);
-                    for (;;) {
+
+                AfrBootstrapState st_init;
+                memset(&st_init, 0, sizeof(st_init));
+                st_init.mmap_addr = mmap_addr;
+                st_init.orig_func = orig_func_va;
+                st_init.req_size  = (uint64_t)req_sz;
+                st_init.magic     = AFR_BOOT_STATE_MAGIC;
+
+                /* Only update RW boot_state_va; boot_code_va stays strictly RX untouched. */
+                if (mdbg_copyin(pid, &st_init, (intptr_t)boot_state_va, sizeof(st_init)) != 0 ||
+                    mdbg_copyin(pid, &boot_code_va, (intptr_t)got_slot_va, 8) != 0) {
+                    if (boot_needs_rx && synapse_is_pid_alive(pid)) {
                         usleep(2000);
-                        if (!synapse_is_pid_alive(pid)) break;
-                        if (mdbg_copyout(pid, (intptr_t)boot_state_va, &st_cur, sizeof(st_cur)) != 0) break;
-                        if (st_cur.state != 0) break;
-                        clock_gettime(CLOCK_MONOTONIC, &tq1);
-                        long qms = (tq1.tv_sec - tq0.tv_sec) * 1000L + (tq1.tv_nsec - tq0.tv_nsec) / 1000000L;
-                        if (st_cur.call_count == prev_calls || qms >= 5L) break;
+                        if (kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ) != 0)
+                            kernel_mprotect(pid, boot_pg, 0x4000, PROT_READ);
+                    }
+                    snprintf(err_out, err_sz, "wx bootstrapper GOT write failed (pass=%d, %s)", pass, cand_name);
+                    return -1;
+                }
+
+                AfrBootstrapState st_cur;
+                memset(&st_cur, 0, sizeof(st_cur));
+                st_cur.magic = AFR_BOOT_STATE_MAGIC;
+                struct timespec t_start, t_now;
+                clock_gettime(CLOCK_MONOTONIC, &t_start);
+                for (;;) {
+                    usleep(1000);
+                    if (!synapse_is_pid_alive(pid)) break;
+                    if (mdbg_copyout(pid, (intptr_t)boot_state_va, &st_cur, sizeof(st_cur)) == 0 &&
+                        (st_cur.magic != AFR_BOOT_STATE_MAGIC || st_cur.state == 2)) break;
+                    clock_gettime(CLOCK_MONOTONIC, &t_now);
+                    long elapsed_ms = (t_now.tv_sec - t_start.tv_sec) * 1000L + (t_now.tv_nsec - t_start.tv_nsec) / 1000000L;
+                    if (elapsed_ms >= max_wait_ms) break;
+                }
+
+                /* 1) Restore previous GOT slot FIRST before checking quiescence or moving on */
+                int restore_ok = 1;
+                if (synapse_is_pid_alive(pid)) {
+                    restore_ok = (mdbg_copyin(pid, &orig_func_va, (intptr_t)got_slot_va, 8) == 0);
+                }
+                if (!restore_ok) {
+                    /* Keep boot_pg RX because GOT slot may still point to boot_code_va! */
+                    afr_trace("wx: pass=%d got_restore_failed name=%s keep_rx=1", pass, cand_name);
+                    snprintf(err_out, err_sz, "wx GOT restore failed (pass=%d, %s)", pass, cand_name);
+                    return -1;
+                }
+
+                /* 2) Mandatory safety quiescence barrier: ALWAYS wait >= 1ms (usleep(1000))
+                 *    after restoring the GOT slot — even when calls == 0 — so any in-flight
+                 *    thread finishes exiting fast_exit before boot_state_va is reused. */
+                if (synapse_is_pid_alive(pid) && st_cur.state != 2) {
+                    uint64_t prev_calls = st_cur.call_count;
+                    usleep(1000);
+                    if (mdbg_copyout(pid, (intptr_t)boot_state_va, &st_cur, sizeof(st_cur)) == 0) {
                         prev_calls = st_cur.call_count;
                     }
-                }
-                if (synapse_is_pid_alive(pid) && st_cur.state == 1) {
-                    struct timespec tw0, tw1;
-                    clock_gettime(CLOCK_MONOTONIC, &tw0);
-                    for (;;) {
-                        usleep(1000);
-                        if (!synapse_is_pid_alive(pid)) break;
-                        if (mdbg_copyout(pid, (intptr_t)boot_state_va, &st_cur, sizeof(st_cur)) == 0 &&
-                    (st_cur.magic != AFR_BOOT_STATE_MAGIC || st_cur.state == 2)) break;
-                        clock_gettime(CLOCK_MONOTONIC, &tw1);
-                        long wms = (tw1.tv_sec - tw0.tv_sec) * 1000L + (tw1.tv_nsec - tw0.tv_nsec) / 1000000L;
-                        if (wms >= 1500L) break;
+                    if (st_cur.state == 0 && st_cur.call_count > 0) {
+                        struct timespec tq0, tq1;
+                        clock_gettime(CLOCK_MONOTONIC, &tq0);
+                        for (;;) {
+                            usleep(1000);
+                            if (!synapse_is_pid_alive(pid)) break;
+                            if (mdbg_copyout(pid, (intptr_t)boot_state_va, &st_cur, sizeof(st_cur)) != 0) break;
+                            if (st_cur.state != 0) break;
+                            clock_gettime(CLOCK_MONOTONIC, &tq1);
+                            long qms = (tq1.tv_sec - tq0.tv_sec) * 1000L + (tq1.tv_nsec - tq0.tv_nsec) / 1000000L;
+                            if (st_cur.call_count == prev_calls || qms >= 4L) break;
+                            prev_calls = st_cur.call_count;
+                        }
+                    }
+                    if (synapse_is_pid_alive(pid) && st_cur.state == 1) {
+                        struct timespec tw0, tw1;
+                        clock_gettime(CLOCK_MONOTONIC, &tw0);
+                        for (;;) {
+                            usleep(1000);
+                            if (!synapse_is_pid_alive(pid)) break;
+                            if (mdbg_copyout(pid, (intptr_t)boot_state_va, &st_cur, sizeof(st_cur)) == 0 &&
+                                (st_cur.magic != AFR_BOOT_STATE_MAGIC || st_cur.state == 2)) break;
+                            clock_gettime(CLOCK_MONOTONIC, &tw1);
+                            long wms = (tw1.tv_sec - tw0.tv_sec) * 1000L + (tw1.tv_nsec - tw0.tv_nsec) / 1000000L;
+                            if (wms >= 1500L) break;
+                        }
                     }
                 }
-            }
 
-            uint64_t t_pass_ms = 0;
-            synapse_note_seen_pid(pid, &t_pass_ms);
+                uint64_t t_pass_ms = 0;
+                synapse_note_seen_pid(pid, &t_pass_ms);
 
-            /* Magic integrity guard (#119): abort immediately if foreign write altered boot_state_va. */
-            if (synapse_is_pid_alive(pid) && st_cur.magic != AFR_BOOT_STATE_MAGIC) {
-                afr_trace("wx: magic_mismatch pass=%d name=%s got_magic=0x%llx state=%u arena=0x%llx keep_rx=1 t_ms=%llu",
-                          pass, cand_name, (unsigned long long)st_cur.magic,
-                          (unsigned)st_cur.state, (unsigned long long)st_cur.arena_base,
-                          (unsigned long long)t_pass_ms);
-                snprintf(err_out, err_sz, "wx boot_state magic_mismatch (pass=%d, %s)", pass, cand_name);
-                return -1;
-            }
+                /* Magic integrity guard (#119): abort immediately if foreign write altered boot_state_va. */
+                if (synapse_is_pid_alive(pid) && st_cur.magic != AFR_BOOT_STATE_MAGIC) {
+                    afr_trace("wx: magic_mismatch pass=%d name=%s got_magic=0x%llx state=%u arena=0x%llx keep_rx=1 t_ms=%llu",
+                              pass, cand_name, (unsigned long long)st_cur.magic,
+                              (unsigned)st_cur.state, (unsigned long long)st_cur.arena_base,
+                              (unsigned long long)t_pass_ms);
+                    snprintf(err_out, err_sz, "wx boot_state magic_mismatch (pass=%d, %s)", pass, cand_name);
+                    return -1;
+                }
 
-            if (synapse_is_pid_alive(pid) &&
-                st_cur.magic == AFR_BOOT_STATE_MAGIC &&
-                st_cur.call_count > 0 &&
-                st_cur.state == 2 &&
-                st_cur.arena_base >= 0x10000000ULL &&
-                (st_cur.arena_base & 0x3FFFULL) == 0 &&
-                synapse_is_arena_in_vmmap(pid, st_cur.arena_base, (uint64_t)req_sz)) {
-                if (pass == 0) {
-                    alloc_code = st_cur.arena_base;
-                    *code_va_out = alloc_code;
-                    win_idx = ci;
-                    afr_trace("wx: pass=0 hit name=%s got=0x%llx arena=0x%llx calls=%llu t_ms=%llu",
-                              cand_name, (unsigned long long)got_slot_va,
-                              (unsigned long long)alloc_code,
+                if (synapse_is_pid_alive(pid) &&
+                    st_cur.magic == AFR_BOOT_STATE_MAGIC &&
+                    st_cur.call_count > 0 &&
+                    st_cur.state == 2 &&
+                    st_cur.arena_base >= 0x10000000ULL &&
+                    (st_cur.arena_base & 0x3FFFULL) == 0 &&
+                    synapse_is_arena_in_vmmap(pid, st_cur.arena_base, (uint64_t)req_sz)) {
+                    if (pass == 0) {
+                        alloc_code = st_cur.arena_base;
+                        *code_va_out = alloc_code;
+                        win_idx = ci;
+                        afr_trace("wx: pass=0 hit r=%d name=%s got=0x%llx arena=0x%llx calls=%llu t_ms=%llu",
+                                  round, cand_name, (unsigned long long)got_slot_va,
+                                  (unsigned long long)alloc_code,
+                                  (unsigned long long)st_cur.call_count,
+                                  (unsigned long long)t_pass_ms);
+                    } else {
+                        alloc_data = st_cur.arena_base;
+                        afr_trace("wx: pass=1 wait_done name=%s state=2 arena=0x%llx calls=%llu restore_ok=1 t_ms=%llu",
+                                  cand_name, (unsigned long long)alloc_data,
+                                  (unsigned long long)st_cur.call_count,
+                                  (unsigned long long)t_pass_ms);
+                    }
+                    pass_done = 1;
+                    break;
+                }
+
+                if (!synapse_is_pid_alive(pid)) {
+                    snprintf(err_out, err_sz, "target process exited during pass=%d", pass);
+                    return -1;
+                }
+                if (st_cur.state == 0) {
+                    any_state0_retry = 1;
+                    afr_trace("wx: skip pass=%d r=%d name=%s got=0x%llx calls=%llu t_ms=%llu",
+                              pass, round, cand_name, (unsigned long long)got_slot_va,
                               (unsigned long long)st_cur.call_count,
                               (unsigned long long)t_pass_ms);
                 } else {
-                    alloc_data = st_cur.arena_base;
-                    afr_trace("wx: pass=1 wait_done name=%s state=2 arena=0x%llx calls=%llu restore_ok=1 t_ms=%llu",
-                              cand_name, (unsigned long long)alloc_data,
-                              (unsigned long long)st_cur.call_count,
-                              (unsigned long long)t_pass_ms);
+                    int keep_rx = (st_cur.state == 1);
+                    afr_trace("wx: pass=%d wait_done name=%s state=%u arena=0x%llx restore_ok=%d keep_rx=%d t_ms=%llu",
+                              pass, cand_name, (unsigned)st_cur.state, (unsigned long long)st_cur.arena_base,
+                              restore_ok, keep_rx, (unsigned long long)t_pass_ms);
+                    /* CRITICAL SAFETY (#117): Never strip PROT_EXEC while a game thread may still
+                     * be executing inside boot_code_va (state == 1) — doing so causes SIGSEGV/freeze. */
+                    if (!keep_rx && boot_needs_rx && synapse_is_pid_alive(pid)) {
+                        usleep(2000);
+                        if (kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ) != 0)
+                            kernel_mprotect(pid, boot_pg, 0x4000, PROT_READ);
+                    }
+                    snprintf(err_out, err_sz, "wx bootstrapper timeout (pass=%d, %s, state=%u)",
+                             pass, cand_name, (unsigned)st_cur.state);
+                    return -1;
                 }
-                pass_done = 1;
-                break;
-            }
-
-            if (!synapse_is_pid_alive(pid)) {
-                snprintf(err_out, err_sz, "target process exited during pass=%d", pass);
-                return -1;
-            }
-            if (st_cur.state == 0) {
-                any_state0_retry = 1;
-                afr_trace("wx: skip pass=%d name=%s got=0x%llx calls=%llu t_ms=%llu",
-                          pass, cand_name, (unsigned long long)got_slot_va,
-                          (unsigned long long)st_cur.call_count,
-                          (unsigned long long)t_pass_ms);
-            } else {
-                int keep_rx = (st_cur.state == 1);
-                afr_trace("wx: pass=%d wait_done name=%s state=%u arena=0x%llx restore_ok=%d keep_rx=%d t_ms=%llu",
-                          pass, cand_name, (unsigned)st_cur.state, (unsigned long long)st_cur.arena_base,
-                          restore_ok, keep_rx, (unsigned long long)t_pass_ms);
-                /* CRITICAL SAFETY (#117): Never strip PROT_EXEC while a game thread may still
-                 * be executing inside boot_code_va (state == 1) — doing so causes SIGSEGV/freeze. */
-                if (!keep_rx && boot_needs_rx && synapse_is_pid_alive(pid)) {
-                    usleep(2000);
-                    if (kernel_set_vmem_protection(pid, boot_pg, 0x4000, PROT_READ) != 0)
-                        kernel_mprotect(pid, boot_pg, 0x4000, PROT_READ);
-                }
-                snprintf(err_out, err_sz, "wx bootstrapper timeout (pass=%d, %s, state=%u)",
-                         pass, cand_name, (unsigned)st_cur.state);
-                return -1;
             }
         }
 
@@ -1397,7 +1416,7 @@ static int afr_alloc_wx_pages(
             }
             if (any_state0_retry) {
                 snprintf(err_out, err_sz, "wx bootstrapper idle across %d cands (pass=%d) — retryable",
-                         end_ci - start_ci, pass);
+                         n_cands, pass);
                 return -2;
             }
             snprintf(err_out, err_sz, "wx bootstrapper failed (pass=%d)", pass);
@@ -1921,56 +1940,96 @@ static int afr_scan_and_patch_got(
     }
     int n_targets = 0;
 
+    /* Fresh independent sysctl(KERN_PROC_VMMAP) with +25% + 16KB headroom & 3 ENOMEM retries */
     int mib_vm[4] = {CTL_KERN, KERN_PROC, KERN_PROC_VMMAP, pid};
+    void *vmbuf = NULL;
     size_t vmsz = 0;
-    if (sysctl(mib_vm, 4, NULL, &vmsz, NULL, 0) == 0 && vmsz > 0) {
-        void *vmbuf = malloc(vmsz);
-        if (vmbuf) {
-            if (sysctl(mib_vm, 4, vmbuf, &vmsz, NULL, 0) == 0) {
-                /* Pass 1: Collect loaded module RX ranges (eboot.bin, .prx, .sprx) */
-                AfrModRange *mods = (AfrModRange *)calloc(256, sizeof(AfrModRange));
-                int n_mods = mods ? afr_collect_mod_rx_ranges(vmbuf, vmsz, code_base, code_end, mods, 256) : 0;
+    int vm_errno = 0;
+    for (int vm_try = 0; vm_try < 3; vm_try++) {
+        size_t need = 0;
+        if (sysctl(mib_vm, 4, NULL, &need, NULL, 0) != 0 || need == 0) {
+            vm_errno = errno;
+            break;
+        }
+        if (need > (size_t)128 * 1024 * 1024) {
+            vm_errno = E2BIG;
+            break;
+        }
+        size_t cap = need + (need / 4) + 16384U;
+        void *buf = malloc(cap);
+        if (!buf) {
+            vm_errno = ENOMEM;
+            break;
+        }
+        size_t got = cap;
+        if (sysctl(mib_vm, 4, buf, &got, NULL, 0) == 0) {
+            if (got > 0) {
+                vmbuf = buf;
+                vmsz = got;
+            } else {
+                free(buf);
+                vm_errno = EAGAIN;
+            }
+            break;
+        }
+        vm_errno = errno;
+        free(buf);
+        if (vm_errno != ENOMEM) break;
+    }
 
-                /* Pass 2: Scan ONLY data/RELRO segments belonging to loaded modules */
-                for (char *vp = (char *)vmbuf; mods && vp < (char *)vmbuf + vmsz && n_targets < max_new;) {
-                    struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
-                    if (kve->kve_structsize <= 0) break;
-                    vp += kve->kve_structsize;
-                    int prot = kve->kve_protection;
-                    uint64_t seg_sz = 0;
-                    if (!afr_is_module_data_vma(kve, mods, n_mods, code_base, code_end, data_base, data_end, low_addr_only, allow_anon, &seg_sz)) continue;
+    int n_mods_trace = 0;
+    int vma_scanned = 0;
+    if (vmbuf) {
+        /* Pass 1: Collect loaded module RX ranges (eboot.bin, .prx, .sprx) */
+        AfrModRange *mods = (AfrModRange *)calloc(256, sizeof(AfrModRange));
+        int n_mods = mods ? afr_collect_mod_rx_ranges(vmbuf, vmsz, code_base, code_end, mods, 256) : 0;
+        n_mods_trace = n_mods;
 
-                    for (uint64_t off = 0; off < seg_sz && n_targets < max_new; off += CHUNK_BUF_SIZE) {
-                        size_t to_rd = CHUNK_BUF_SIZE;
-                        if (off + to_rd > seg_sz) to_rd = (size_t)(seg_sz - off);
-                        if (mdbg_copyout(pid, (intptr_t)(kve->kve_start + off), scan_buf, to_rd) != 0) break;
-                        for (size_t b = 0; b + 8 <= to_rd && n_targets < max_new; b += 8) {
-                            uint64_t cand_addr = kve->kve_start + off + b;
-                            if (cand_addr >= code_base && cand_addr < code_end) continue;
-                            if (data_end > data_base && cand_addr >= data_base && cand_addr < data_end) continue;
-                            uint64_t val = 0;
-                            memcpy(&val, scan_buf + b, 8);
-                            if (val < 0x10000ULL) continue;
-                            if (val >= code_base && val < code_end) continue;
-                            if (data_end > data_base && val >= data_base && val < data_end) continue;
-                            for (int fi = 0; fi < AFR_NUM_FUNCS; fi++) {
-                                if (orig_funcs[fi] && val == orig_funcs[fi]) {
-                                    targets[n_targets].got_addr = cand_addr;
-                                    targets[n_targets].stub_addr = stub_code + (uint64_t)fi * 0x20ULL;
-                                    targets[n_targets].prot = prot;
-                                    n_targets++;
-                                    break;
-                                }
-                            }
+        /* Pass 2: Scan ONLY data/RELRO segments belonging to loaded modules */
+        for (char *vp = (char *)vmbuf; mods && vp < (char *)vmbuf + vmsz && n_targets < max_new;) {
+            struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
+            if (kve->kve_structsize <= 0) break;
+            vp += kve->kve_structsize;
+            int prot = kve->kve_protection;
+            uint64_t seg_sz = 0;
+            if (!afr_is_module_data_vma(kve, mods, n_mods, code_base, code_end, data_base, data_end, low_addr_only, allow_anon, &seg_sz)) continue;
+            vma_scanned++;
+
+            for (uint64_t off = 0; off < seg_sz && n_targets < max_new; off += CHUNK_BUF_SIZE) {
+                size_t to_rd = CHUNK_BUF_SIZE;
+                if (off + to_rd > seg_sz) to_rd = (size_t)(seg_sz - off);
+                if (mdbg_copyout(pid, (intptr_t)(kve->kve_start + off), scan_buf, to_rd) != 0) break;
+                for (size_t b = 0; b + 8 <= to_rd && n_targets < max_new; b += 8) {
+                    uint64_t cand_addr = kve->kve_start + off + b;
+                    if (cand_addr >= code_base && cand_addr < code_end) continue;
+                    if (data_end > data_base && cand_addr >= data_base && cand_addr < data_end) continue;
+                    uint64_t val = 0;
+                    memcpy(&val, scan_buf + b, 8);
+                    if (val < 0x10000ULL) continue;
+                    if (val >= code_base && val < code_end) continue;
+                    if (data_end > data_base && val >= data_base && val < data_end) continue;
+                    for (int fi = 0; fi < AFR_NUM_FUNCS; fi++) {
+                        if (orig_funcs[fi] && val == orig_funcs[fi]) {
+                            targets[n_targets].got_addr = cand_addr;
+                            targets[n_targets].stub_addr = stub_code + (uint64_t)fi * 0x20ULL;
+                            targets[n_targets].prot = prot;
+                            n_targets++;
+                            break;
                         }
                     }
                 }
-                free(mods);
             }
-            free(vmbuf);
         }
+        free(mods);
+        free(vmbuf);
+    } else if (already_patched_count == 0) {
+        afr_trace("scan_got: sysctl_fail errno=%d low=%d anon=%d", vm_errno, low_addr_only, allow_anon);
     }
     free(scan_buf);
+    if (n_targets == 0 && already_patched_count == 0 && vmbuf != NULL) {
+        afr_trace("scan_got: n_targets=0 n_mods=%d vma=%d low=%d anon=%d",
+                  n_mods_trace, vma_scanned, low_addr_only, allow_anon);
+    }
 
     int patched = 0;
     for (int i = 0; i < n_targets; i++) {
@@ -2317,6 +2376,7 @@ static void *afr_watcher_thread(void *arg) {
                                 g_afr_hooks_installed += added;
                                 cur_total = g_afr_hooks_installed;
                                 pthread_mutex_unlock(&g_afr_lock);
+                                afr_trace("hook: stage1 added=%d total=%d", added, cur_total);
                                 char tmsg[256];
                                 snprintf(tmsg, sizeof(tmsg), "Arabi AFR v2.0: %s (+%d -> %d hooks)", g_afr_hooked_tid, added, cur_total);
                                 afr_toast(tmsg);
@@ -2499,6 +2559,9 @@ static void *afr_watcher_thread(void *arg) {
                             cached_stub_data, cached_data_size,
                             cached_orig_funcs, init_low, 1, 0);
                         if (n > 0) {
+                            uint64_t t_rp_ms = 0;
+                            synapse_note_seen_pid(pid, &t_rp_ms);
+                            afr_trace("hook: retry_patch n=%d t_ms=%llu", n, (unsigned long long)t_rp_ms);
                             pthread_mutex_lock(&g_afr_lock);
                             g_afr_hooked_pid = pid;
                             snprintf(g_afr_hooked_tid, sizeof(g_afr_hooked_tid), "%s", use_tid);
@@ -4995,9 +5058,22 @@ static void *bridge_thread_fn(void *arg) {
 
         int keepalive = 1;
         setsockopt(sock, SOL_SOCKET, SO_KEEPALIVE, &keepalive, sizeof(keepalive));
+#ifdef TCP_NODELAY
+        int nodelay = 1;
+        setsockopt(sock, IPPROTO_TCP, TCP_NODELAY, &nodelay, sizeof(nodelay));
+#endif
+        const int buf_tries[3] = {1024 * 1024, 512 * 1024, 256 * 1024};
+        for (int bi = 0; bi < 3; bi++) {
+            int sz = buf_tries[bi];
+            if (setsockopt(sock, SOL_SOCKET, SO_SNDBUF, &sz, sizeof(sz)) == 0) break;
+        }
+        for (int bi = 0; bi < 3; bi++) {
+            int sz = buf_tries[bi];
+            if (setsockopt(sock, SOL_SOCKET, SO_RCVBUF, &sz, sizeof(sz)) == 0) break;
+        }
         struct timeval rcv_tv = { .tv_sec = 25, .tv_usec = 0 };
         setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &rcv_tv, sizeof(rcv_tv));
-        struct timeval snd_tv = { .tv_sec = 10, .tv_usec = 0 };
+        struct timeval snd_tv = { .tv_sec = 25, .tv_usec = 0 };
         setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
 
         if (connect_with_timeout(sock, (struct sockaddr *)&sa, sizeof(sa), 8000) != 0) {
@@ -5229,22 +5305,24 @@ static void *bridge_thread_fn(void *arg) {
                         valid = 0;
                     } else {
                         snprintf(tmp_path, sizeof(tmp_path), "%s.tmp", final_path);
-                        snprintf(parent_dir, sizeof(parent_dir), "%s", final_path);
-                        char *slash = strrchr(parent_dir, '/');
-                        if (slash) { *slash = '\0'; mkdir_p(parent_dir); }
-                        if (strcmp(target_kind, "afr") == 0) {
-                            char tid_dir[MAX_PATH_LEN];
-                            chmod(root_dir, 0755);
-                            snprintf(tid_dir, sizeof(tid_dir), "%s/%s", root_dir, tid);
-                            chmod(tid_dir, 0755);
-                            for (char *p = parent_dir + strlen(tid_dir); *p; p++) {
-                                if (*p == '/') {
-                                    *p = '\0';
-                                    chmod(parent_dir, 0755);
-                                    *p = '/';
+                        if (off == 0 || is_final) {
+                            snprintf(parent_dir, sizeof(parent_dir), "%s", final_path);
+                            char *slash = strrchr(parent_dir, '/');
+                            if (slash) { *slash = '\0'; mkdir_p(parent_dir); }
+                            if (strcmp(target_kind, "afr") == 0) {
+                                char tid_dir[MAX_PATH_LEN];
+                                chmod(root_dir, 0755);
+                                snprintf(tid_dir, sizeof(tid_dir), "%s/%s", root_dir, tid);
+                                chmod(tid_dir, 0755);
+                                for (char *p = parent_dir + strlen(tid_dir); *p; p++) {
+                                    if (*p == '/') {
+                                        *p = '\0';
+                                        chmod(parent_dir, 0755);
+                                        *p = '/';
+                                    }
                                 }
+                                chmod(parent_dir, 0755);
                             }
-                            chmod(parent_dir, 0755);
                         }
                     }
                 }
@@ -5784,14 +5862,18 @@ static void *bridge_thread_fn(void *arg) {
                     }
 
                     int total_matches = 0;
+                    int low_game_matches = 0;
+                    int high_sys_matches = 0;
                     int open_matches = 0;
                     int sce_open_matches = 0;
                     int fopen_matches = 0;
                     int fios_matches = 0;
                     int ro_rw_segs_scanned = 0;
+                    int probe_eboot_low = afr_is_eboot_low(game_pid);
                     typedef struct {
                         uint64_t addr;
                         const char *sym;
+                        const char *scope;
                         int prot;
                         char path[128];
                     } afr_hit_t;
@@ -5840,10 +5922,16 @@ static void *bridge_thread_fn(void *arg) {
                                                 fios_matches++;
                                             }
                                             if (msym) {
+                                                uint64_t maddr = kve->kve_start + off + b;
+                                                int is_sys = afr_is_system_module_path(kve->kve_path);
+                                                int is_low_game = (!is_sys && (!probe_eboot_low || maddr < 0x100000000ULL));
                                                 total_matches++;
+                                                if (is_low_game) low_game_matches++;
+                                                else high_sys_matches++;
                                                 if (n_hits < 20) {
-                                                    hits[n_hits].addr = kve->kve_start + off + b;
+                                                    hits[n_hits].addr = maddr;
                                                     hits[n_hits].sym = msym;
+                                                    hits[n_hits].scope = is_low_game ? "low_game" : "high_sys";
                                                     hits[n_hits].prot = prot;
                                                     snprintf(hits[n_hits].path, sizeof(hits[n_hits].path), "%s",
                                                              kve->kve_path[0] ? kve->kve_path : "(anon)");
@@ -5865,19 +5953,19 @@ static void *bridge_thread_fn(void *arg) {
                              "\"libkernel\":\"%s\",\"libc\":\"%s\","
                              "\"orig_open_addr\":\"0x%llx\",\"orig_sceKernelOpen_addr\":\"0x%llx\","
                              "\"orig_fopen_addr\":\"0x%llx\",\"orig_sceFiosFHOpenSync_addr\":\"0x%llx\","
-                             "\"segs_scanned\":%d,\"total_matches\":%d,"
+                             "\"segs_scanned\":%d,\"total_matches\":%d,\"low_game_matches\":%d,\"high_sys_matches\":%d,"
                              "\"open_matches\":%d,\"sceKernelOpen_matches\":%d,\"fopen_matches\":%d,\"sceFiosFHOpenSync_matches\":%d,\"matches\":[",
                              (int)game_pid, game_tid, ARABI_HUB_VERSION, ARABI_HUB_BUILD, (int)getpid(), lk_name, libc_name,
                              (unsigned long long)orig_open, (unsigned long long)orig_sce_open,
                              (unsigned long long)orig_fopen, (unsigned long long)orig_fios_open,
-                             ro_rw_segs_scanned, total_matches,
+                             ro_rw_segs_scanned, total_matches, low_game_matches, high_sys_matches,
                              open_matches, sce_open_matches, fopen_matches, fios_matches);
                     sb_append(&sb, tmp);
                     for (int hi = 0; hi < n_hits; hi++) {
                         if (hi > 0) sb_append(&sb, ",");
                         snprintf(tmp, sizeof(tmp),
-                                 "{\"addr\":\"0x%llx\",\"sym\":\"%s\",\"prot\":%d,\"path\":\"%s\"}",
-                                 (unsigned long long)hits[hi].addr, hits[hi].sym, hits[hi].prot, hits[hi].path);
+                                 "{\"addr\":\"0x%llx\",\"sym\":\"%s\",\"scope\":\"%s\",\"prot\":%d,\"path\":\"%s\"}",
+                                 (unsigned long long)hits[hi].addr, hits[hi].sym, hits[hi].scope, hits[hi].prot, hits[hi].path);
                         sb_append(&sb, tmp);
                     }
                     sb_append(&sb, "],");

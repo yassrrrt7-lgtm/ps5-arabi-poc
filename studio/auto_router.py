@@ -131,10 +131,209 @@ TEXT_EXTS = {
     ".pot": "po",
     ".ini": "ini",
     ".srt": "srt",
+    ".vtt": "vtt",
     ".yaml": "yaml",
     ".yml": "yaml",
     ".txt": "txt",
 }
+
+_SUBTITLE_TIME_RE = re.compile(
+    r"(?:\d{1,2}:)?\d{2}:\d{2}[,.]\d{3}\s*-->\s*(?:\d{1,2}:)?\d{2}:\d{2}[,.]\d{3}"
+)
+_MB_LOCALE_FIELDS = ("m_locale", "locale", "m_language", "language", "m_lang", "lang")
+_MB_INTERNAL_SKIP = {
+    "m_gameobject", "m_enabled", "m_script", "m_name", "m_guid", "guid",
+    "m_fileid", "m_pathid", "m_id", "m_hash", "hash", "id",
+}
+_KNOWN_LOCALES_RE = re.compile(
+    r"/(en|en-us|en-gb|de|fr|es|es-es|es-419|it|pt|pt-br|pt-pt|ru|pl|nl|sv|da|no|fi|cs|hu|tr|ar|he|ja|jp|ko|kr|zh|zh-cn|zh-tw|zh-hans|zh-hant)(?:/|$)",
+    re.IGNORECASE,
+)
+_CUE_START_RE = re.compile(r"(start|begin|from|in_?time|time_?start)", re.IGNORECASE)
+_CUE_END_RE = re.compile(r"(end|stop|to|out_?time|time_?end|dur|duration)", re.IGNORECASE)
+_CUE_TEXT_RE = re.compile(r"(text|line|caption|subtitle|dialog|msg|message|content|body|value|localized)", re.IGNORECASE)
+_CATALOG_LOC_KW_RE = re.compile(
+    r"(localiz|subtitle|srt|vtt|caption|voiceover|\bvo_|dialog|stringtable|i2loc|lang|texts?/)",
+    re.IGNORECASE,
+)
+
+
+def _is_subtitle_blob(text: str) -> bool:
+    if not text or len(text) < 12:
+        return False
+    stripped = text.lstrip("\ufeff \t\r\n")
+    if stripped.startswith("WEBVTT") and "-->" in stripped:
+        return True
+    return bool(_SUBTITLE_TIME_RE.search(stripped))
+
+
+def _parse_subtitle_blocks(raw_text: str) -> list[tuple[str, str]]:
+    """Parse SRT or WebVTT text into (key, cue_text) pairs, preserving headers & timings."""
+    out: list[tuple[str, str]] = []
+    norm = raw_text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    for b_idx, blk in enumerate(re.split(r"\n{2,}", norm.strip())):
+        lines = blk.split("\n")
+        arrow_i = -1
+        for i, ln in enumerate(lines[:3]):
+            if _SUBTITLE_TIME_RE.search(ln):
+                arrow_i = i
+                break
+        if arrow_i == -1:
+            continue
+        sub_text = "\n".join(lines[arrow_i + 1:]).strip("\n")
+        if sub_text.strip() and is_translatable_string(sub_text):
+            out.append((f"cue_{b_idx}", sub_text))
+    return out
+
+
+def _rebuild_subtitle_blocks(raw_text: str, translations: dict[str, str], shape_rtl: bool, **shape_kw: Any) -> tuple[str, int]:
+    """Rebuild SRT or WebVTT text replacing only cue text lines; timestamps/headers stay verbatim."""
+    bom = "\ufeff" if raw_text.startswith("\ufeff") else ""
+    nl = "\r\n" if "\r\n" in raw_text else "\n"
+    body = raw_text[1:] if bom else raw_text
+    norm = body.replace("\r\n", "\n").replace("\r", "\n")
+    trailing_nl = "\n" if norm.endswith("\n") else ""
+    parts = re.split(r"(\n{2,})", norm.strip("\n"))
+    out_parts: list[str] = []
+    b_idx = 0
+    patched = 0
+    for part in parts:
+        if not part or re.fullmatch(r"\n{2,}", part):
+            out_parts.append(part)
+            continue
+        lines = part.split("\n")
+        arrow_i = -1
+        for i, ln in enumerate(lines[:3]):
+            if _SUBTITLE_TIME_RE.search(ln):
+                arrow_i = i
+                break
+        key = f"cue_{b_idx}"
+        alt_key = f"srt_{b_idx}"
+        repl = translations.get(key) if key in translations else translations.get(alt_key)
+        if arrow_i != -1 and repl is not None and repl.strip():
+            shaped = maybe_shape_arabic(repl, shape_rtl, **shape_kw)
+            out_parts.append("\n".join(lines[:arrow_i + 1] + [shaped]))
+            patched += 1
+        else:
+            out_parts.append(part)
+        b_idx += 1
+    rebuilt = bom + "".join(out_parts) + trailing_nl
+    return rebuilt.replace("\n", nl), patched
+
+
+def _norm_locale_tag(val: str) -> str:
+    s = val.strip().lower().replace("_", "-")
+    if s in ("english", "eng"):
+        return "en"
+    if s.startswith("en-"):
+        return "en"
+    return s.split("-", 1)[0]
+
+
+def _is_source_locale_match(tree: dict[str, Any] | None, container_path: str, source_locale: str = "en") -> bool:
+    """Generic source-locale guard: never touch non-source language assets."""
+    src = _norm_locale_tag(source_locale)
+    if isinstance(tree, dict):
+        for k, v in tree.items():
+            if str(k).lower() in _MB_LOCALE_FIELDS and isinstance(v, str) and v.strip():
+                return _norm_locale_tag(v) == src
+    if container_path:
+        m = _KNOWN_LOCALES_RE.search(container_path.replace("\\", "/"))
+        if m:
+            return _norm_locale_tag(m.group(1)) == src
+    return True
+
+
+def _detect_cue_dict_text_fields(item: dict[str, Any]) -> list[str]:
+    """Return text field names if dict looks like a timed subtitle cue block."""
+    has_start = False
+    has_end = False
+    text_fields: list[str] = []
+    for k, v in item.items():
+        kl = str(k).lower()
+        if isinstance(v, (int, float)) and not isinstance(v, bool):
+            if _CUE_START_RE.search(kl):
+                has_start = True
+            elif _CUE_END_RE.search(kl):
+                has_end = True
+        elif isinstance(v, str) and _CUE_TEXT_RE.search(kl):
+            text_fields.append(str(k))
+    if has_start and has_end and text_fields:
+        return text_fields
+    return []
+
+
+def _walk_mb_subtitles_extract(obj: Any, pid: int, path: str, out: dict[str, str]) -> None:
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            kl = str(k).lower()
+            if kl in _MB_INTERNAL_SKIP or kl in _MB_LOCALE_FIELDS:
+                continue
+            p = f"{path}.{k}" if path else str(k)
+            if isinstance(v, str):
+                if _is_subtitle_blob(v):
+                    for ck, cv in _parse_subtitle_blocks(v):
+                        out[f"MBSUB::{pid}::{p}::{ck}"] = cv
+            elif isinstance(v, list) and v and len(v) <= 20000:
+                if all(isinstance(it, dict) for it in v[:min(5, len(v))]):
+                    sample_tfs = _detect_cue_dict_text_fields(v[0])
+                    if sample_tfs:
+                        for idx, it in enumerate(v):
+                            if not isinstance(it, dict):
+                                continue
+                            for tf in sample_tfs:
+                                tv = it.get(tf)
+                                if isinstance(tv, str) and is_translatable_string(tv):
+                                    out[f"MBCUE::{pid}::{p}::{idx}::{tf}"] = tv
+                        continue
+                _walk_mb_subtitles_extract(v, pid, p, out)
+            elif isinstance(v, dict):
+                _walk_mb_subtitles_extract(v, pid, p, out)
+    elif isinstance(obj, list) and len(obj) <= 5000:
+        for idx, v in enumerate(obj):
+            if isinstance(v, (dict, list)):
+                _walk_mb_subtitles_extract(v, pid, f"{path}[{idx}]", out)
+
+
+def _walk_mb_subtitles_patch(
+    obj: Any,
+    pid: int,
+    path: str,
+    cue_map: dict[str, str],
+    sub_map: dict[str, dict[str, str]],
+    shape_rtl: bool,
+    **shape_kw: Any,
+) -> int:
+    cnt = 0
+    if isinstance(obj, dict):
+        for k in list(obj.keys()):
+            v = obj[k]
+            p = f"{path}.{k}" if path else str(k)
+            if isinstance(v, str) and p in sub_map:
+                new_s, c = _rebuild_subtitle_blocks(v, sub_map[p], shape_rtl, **shape_kw)
+                if c:
+                    obj[k] = new_s
+                    cnt += c
+            elif isinstance(v, list) and v:
+                prefix = f"{p}::"
+                if any(ck.startswith(prefix) for ck in cue_map):
+                    for idx, it in enumerate(v):
+                        if not isinstance(it, dict):
+                            continue
+                        for tk in list(it.keys()):
+                            ck = f"{p}::{idx}::{tk}"
+                            if ck in cue_map and isinstance(it[tk], str):
+                                it[tk] = maybe_shape_arabic(cue_map[ck], shape_rtl, **shape_kw)
+                                cnt += 1
+                else:
+                    cnt += _walk_mb_subtitles_patch(v, pid, p, cue_map, sub_map, shape_rtl, **shape_kw)
+            elif isinstance(v, (dict, list)):
+                cnt += _walk_mb_subtitles_patch(v, pid, p, cue_map, sub_map, shape_rtl, **shape_kw)
+    elif isinstance(obj, list) and len(obj) <= 5000:
+        for idx, v in enumerate(obj):
+            if isinstance(v, (dict, list)):
+                cnt += _walk_mb_subtitles_patch(v, pid, f"{path}[{idx}]", cue_map, sub_map, shape_rtl, **shape_kw)
+    return cnt
 
 MEDIA_SKIP_EXTS = {
     ".png", ".jpg", ".jpeg", ".webp", ".bmp", ".tga", ".dds",
@@ -608,14 +807,9 @@ def extract_text_format(kind: str, raw_text: str) -> dict[str, str]:
                 k, v = line.split("=", 1)
                 if is_translatable_string(v):
                     extracted[f"{section}::{k.strip()}::{l_idx}"] = v.strip()
-    elif kind == "srt":
-        blocks = re.split(r"\r?\n\r?\n", raw_text.strip())
-        for b_idx, blk in enumerate(blocks):
-            lines = blk.splitlines()
-            if len(lines) >= 3 and "-->" in lines[1]:
-                sub_text = "\n".join(lines[2:])
-                if is_translatable_string(sub_text):
-                    extracted[f"srt_{b_idx}"] = sub_text
+    elif kind in ("srt", "vtt"):
+        for ck, cv in _parse_subtitle_blocks(raw_text):
+            extracted[ck] = cv
     elif kind == "txt":
         for l_idx, line in enumerate(raw_text.splitlines()):
             if is_translatable_string(line):
@@ -687,17 +881,9 @@ def rebuild_text_format(kind: str, raw_text: str, translations: dict[str, str], 
                     continue
             out_lines.append(line)
         return "\n".join(out_lines) + ("\n" if raw_text.endswith("\n") else "")
-    if kind == "srt":
-        blocks = re.split(r"\r?\n\r?\n", raw_text.strip())
-        out_blocks = []
-        for b_idx, blk in enumerate(blocks):
-            lines = blk.splitlines()
-            key = f"srt_{b_idx}"
-            if len(lines) >= 3 and "-->" in lines[1] and key in translations:
-                out_blocks.append(f"{lines[0]}\n{lines[1]}\n{maybe_shape_arabic(translations[key], shape_rtl)}")
-            else:
-                out_blocks.append(blk)
-        return "\n\n".join(out_blocks) + "\n"
+    if kind in ("srt", "vtt"):
+        rebuilt, _ = _rebuild_subtitle_blocks(raw_text, translations, shape_rtl)
+        return rebuilt
     if kind == "txt":
         out_lines = []
         for l_idx, line in enumerate(raw_text.splitlines()):
@@ -865,11 +1051,28 @@ def _patch_i2_typetree(tree: dict[str, Any], local_map: dict[str, str], shape_rt
     return patched
 
 
-def extract_unity_file(path: Path) -> dict[str, str]:
+def _build_unity_container_map(env: Any) -> dict[int, str]:
+    cmap: dict[int, str] = {}
+    for obj in env.objects:
+        if obj.type.name == "AssetBundle":
+            try:
+                ab = obj.read()
+                for k, info in getattr(ab, "m_Container", []):
+                    pid = getattr(getattr(info, "asset", None), "path_id", None)
+                    if pid is not None:
+                        cmap[int(pid)] = str(k)
+            except Exception:
+                pass
+    return cmap
+
+
+def extract_unity_file(path: Path, source_locale: str = "en") -> dict[str, str]:
     import UnityPy
     env = UnityPy.load(str(path))
+    container_map = _build_unity_container_map(env)
     extracted: dict[str, str] = {}
     for obj in env.objects:
+        cpath = container_map.get(obj.path_id, "")
         if obj.type.name == "MonoBehaviour":
             try:
                 tree = obj.read_typetree()
@@ -887,6 +1090,8 @@ def extract_unity_file(path: Path) -> dict[str, str]:
                     extracted[f"TMP::{obj.path_id}"] = tree["m_text"]
                 elif isinstance(tree, dict) and isinstance(tree.get("m_Text"), str) and is_translatable_string(tree["m_Text"]):
                     extracted[f"UIT::{obj.path_id}"] = tree["m_Text"]
+                elif isinstance(tree, dict) and _is_source_locale_match(tree, cpath, source_locale):
+                    _walk_mb_subtitles_extract(tree, obj.path_id, "", extracted)
             except Exception:
                 try:
                     parsed = _parse_i2_binary(obj.get_raw_data())
@@ -902,6 +1107,8 @@ def extract_unity_file(path: Path) -> dict[str, str]:
 
         if obj.type.name != "TextAsset":
             continue
+        if not _is_source_locale_match(None, cpath, source_locale):
+            continue
         try:
             data = obj.read()
             name = getattr(data, "m_Name", None) or getattr(data, "name", f"obj_{obj.path_id}")
@@ -914,7 +1121,13 @@ def extract_unity_file(path: Path) -> dict[str, str]:
             text = raw_bytes.decode("utf-8", errors="strict")
             if not is_translatable_string(text):
                 continue
-            # Detect structured TextAsset (JSON/XML/CSV) or plain lines
+            # Detect structured TextAsset (SRT/VTT, JSON) or plain lines
+            if _is_subtitle_blob(text):
+                sub_blocks = _parse_subtitle_blocks(text)
+                if sub_blocks:
+                    for ck, cv in sub_blocks:
+                        extracted[f"TextAsset::{obj.path_id}::{name}::sub::{ck}"] = cv
+                    continue
             stripped = text.lstrip()
             if stripped.startswith(("{", "[")):
                 try:
@@ -941,20 +1154,32 @@ def rebuild_unity_file(
     engine_profile: str = "unity_tmp",
     wrap_width: int = 0,
     cspace_mode: str = "off",
+    source_locale: str = "en",
 ) -> int:
     import UnityPy
     env = UnityPy.load(str(path))
+    container_map = _build_unity_container_map(env)
     patched = 0
     ta_by_pid: dict[int, dict[str, str]] = {}
     i2_by_pid: dict[int, dict[str, str]] = {}
     st_by_pid: dict[int, dict[str, str]] = {}
     tmp_by_pid: dict[int, str] = {}
     uit_by_pid: dict[int, str] = {}
+    mbcue_by_pid: dict[int, dict[str, str]] = {}
+    mbsub_by_pid: dict[int, dict[str, dict[str, str]]] = {}
     for k, v in translations.items():
         parts = k.split("::", 4)
         if len(parts) == 5 and parts[0] == "TextAsset":
             pid = int(parts[1])
             ta_by_pid.setdefault(pid, {})[f"{parts[3]}::{parts[4]}"] = v
+            continue
+        if len(parts) == 5 and parts[0] == "MBCUE":
+            pid = int(parts[1])
+            mbcue_by_pid.setdefault(pid, {})[f"{parts[2]}::{parts[3]}::{parts[4]}"] = v
+            continue
+        if len(parts) == 4 and parts[0] == "MBSUB":
+            pid = int(parts[1])
+            mbsub_by_pid.setdefault(pid, {}).setdefault(parts[2], {})[parts[3]] = v
             continue
         st_parts = k.split("::", 2)
         if len(st_parts) == 3 and st_parts[0] == "ST":
@@ -978,6 +1203,29 @@ def rebuild_unity_file(
             i2_by_pid.setdefault(pid, {})[f"{i2_parts[2]}::{i2_parts[3]}"] = v
 
     for obj in env.objects:
+        if obj.type.name == "MonoBehaviour" and (obj.path_id in mbcue_by_pid or obj.path_id in mbsub_by_pid):
+            cpath = container_map.get(obj.path_id, "")
+            try:
+                tree = obj.read_typetree()
+                if isinstance(tree, dict) and _is_source_locale_match(tree, cpath, source_locale):
+                    c = _walk_mb_subtitles_patch(
+                        tree,
+                        obj.path_id,
+                        "",
+                        mbcue_by_pid.get(obj.path_id, {}),
+                        mbsub_by_pid.get(obj.path_id, {}),
+                        shape_rtl,
+                        engine_profile=engine_profile,
+                        wrap_width=wrap_width,
+                        cspace_mode=cspace_mode,
+                    )
+                    if c:
+                        obj.save_typetree(tree)
+                        patched += c
+                    continue
+            except Exception:
+                pass
+
         if obj.type.name == "MonoBehaviour" and obj.path_id in st_by_pid:
             local_st = st_by_pid[obj.path_id]
             try:
@@ -1075,8 +1323,18 @@ def rebuild_unity_file(
         text = raw_bytes.decode("utf-8", errors="replace")
         sub_map = ta_by_pid[obj.path_id]
 
+        sub_sub = {k[5:]: v for k, v in sub_map.items() if k.startswith("sub::")}
         json_sub = {k[6:]: v for k, v in sub_map.items() if k.startswith("json::")}
-        if json_sub:
+        if sub_sub:
+            new_text, _ = _rebuild_subtitle_blocks(
+                text,
+                sub_sub,
+                shape_rtl,
+                engine_profile=engine_profile,
+                wrap_width=wrap_width,
+                cspace_mode=cspace_mode,
+            )
+        elif json_sub:
             new_text = rebuild_text_format("json", text, json_sub, shape_rtl)
         else:
             line_sub = {k[6:]: v for k, v in sub_map.items() if k.startswith("line::")}
@@ -1095,6 +1353,79 @@ def rebuild_unity_file(
     else:
         out_path.write_bytes(env.file.save())
     return patched
+
+
+def discover_unity_catalog_bundles(catalog_path: Path, source_locale: str = "en") -> list[dict[str, Any]]:
+    """Generic Unity Addressables catalog.json bundle discovery for localization & timed subtitles."""
+    import base64
+    cat = json.loads(catalog_path.read_text(encoding="utf-8"))
+    iids = cat.get("m_InternalIds") or []
+    rtypes = cat.get("m_resourceTypes") or []
+    ed_b64 = cat.get("m_EntryDataString") or ""
+    bd_b64 = cat.get("m_BucketDataString") or ""
+    if not iids or not ed_b64 or not bd_b64:
+        return []
+
+    ed = base64.b64decode(ed_b64)
+    bd = base64.b64decode(bd_b64)
+    (entry_cnt,) = struct.unpack_from("<I", ed, 0)
+    entries = [struct.unpack_from("<7i", ed, 4 + i * 28) for i in range(entry_cnt) if 4 + (i + 1) * 28 <= len(ed)]
+
+    (bucket_cnt,) = struct.unpack_from("<I", bd, 0)
+    buckets: list[list[int]] = []
+    pos = 4
+    for _ in range(bucket_cnt):
+        if pos + 8 > len(bd):
+            break
+        _off, cnt = struct.unpack_from("<ii", bd, pos)
+        pos += 8
+        idxs = list(struct.unpack_from(f"<{cnt}i", bd, pos)) if cnt > 0 and pos + 4 * cnt <= len(bd) else []
+        pos += 4 * cnt
+        buckets.append(idxs)
+
+    by_bundle: dict[str, dict[str, Any]] = {}
+    for e in entries:
+        iid_i, _prov, dep_i, _dh, _di, _pk, rt_i = e
+        if not (0 <= iid_i < len(iids)):
+            continue
+        asset = str(iids[iid_i])
+        if asset.lower().endswith(".bundle"):
+            continue
+        cls_name = str(rtypes[rt_i].get("m_ClassName", "")) if 0 <= rt_i < len(rtypes) else ""
+        if not (_CATALOG_LOC_KW_RE.search(asset) or _CATALOG_LOC_KW_RE.search(cls_name)):
+            continue
+        if not _is_source_locale_match(None, asset, source_locale):
+            continue
+        if not (0 <= dep_i < len(buckets)):
+            continue
+        owner = ""
+        for be_i in buckets[dep_i]:
+            if 0 <= be_i < len(entries):
+                bi = entries[be_i][0]
+                if 0 <= bi < len(iids) and str(iids[bi]).lower().endswith(".bundle"):
+                    raw_b = str(iids[bi])
+                    if "/PS5/" in raw_b:
+                        owner = "Media/StreamingAssets/aa/PS5/" + raw_b.split("/PS5/")[-1]
+                    elif "/PS4/" in raw_b:
+                        owner = "Media/StreamingAssets/aa/PS4/" + raw_b.split("/PS4/")[-1]
+                    else:
+                        owner = raw_b
+                    break
+        if not owner:
+            continue
+        rec = by_bundle.setdefault(owner, {"bundle": owner, "count": 0, "types": set(), "samples": []})
+        rec["count"] += 1
+        if cls_name:
+            rec["types"].add(cls_name)
+        if len(rec["samples"]) < 3:
+            rec["samples"].append(asset)
+
+    result = [
+        {"bundle": r["bundle"], "count": r["count"], "types": sorted(r["types"]), "samples": r["samples"]}
+        for r in by_bundle.values()
+    ]
+    result.sort(key=lambda x: (-x["count"], x["bundle"]))
+    return result
 
 
 # ─────────────────────────── PIPELINE COMMANDS ───────────────────────────

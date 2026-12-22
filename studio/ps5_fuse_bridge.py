@@ -89,6 +89,23 @@ class PS5ReverseBridge:
         self._heartbeat_thread.start()
 
     @staticmethod
+    def _tune_stream_socket(sock: socket.socket):
+        try:
+            sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except OSError:
+            pass
+        for opt_name in ("SO_SNDBUF", "SO_RCVBUF"):
+            opt = getattr(socket, opt_name, None)
+            if opt is None:
+                continue
+            for buf_sz in (1024 * 1024, 512 * 1024, 256 * 1024):
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, opt, buf_sz)
+                    break
+                except OSError:
+                    continue
+
+    @staticmethod
     def _enable_keepalive(sock: socket.socket):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
         for opt_name, val in (("TCP_KEEPIDLE", 15), ("TCP_KEEPINTVL", 5), ("TCP_KEEPCNT", 3)):
@@ -98,6 +115,7 @@ class PS5ReverseBridge:
                     sock.setsockopt(socket.IPPROTO_TCP, opt, val)
                 except OSError:
                     pass
+        PS5ReverseBridge._tune_stream_socket(sock)
 
     @staticmethod
     def _shutdown_and_close(sock: Optional[socket.socket]) -> None:
@@ -370,7 +388,7 @@ class PS5ReverseBridge:
             raise FileNotFoundError(f"الملف غير موجود: {local_file}")
         tgt = (target or "backport").strip() or "backport"
         total = os.path.getsize(local_file)
-        chunk_size = 512 * 1024
+        chunk_size = (1024 * 1024) if int(getattr(self, "hub_build", 0) or 0) >= 122 else (512 * 1024)
         sent = 0
         t0 = time.time()
         remote_sha256 = ""
@@ -544,7 +562,7 @@ class PS5ReverseBridge:
                 try:
                     with open(out_path, mode) as f:
                         while pulled < remaining:
-                            to_recv = min(256 * 1024, remaining - pulled)
+                            to_recv = min(512 * 1024, remaining - pulled)
                             chunk = self._sock.recv(to_recv)
                             if not chunk:
                                 raise ConnectionError("EOF أثناء تدفق الملف")
@@ -674,7 +692,7 @@ class PS5ReverseBridge:
             fname += ".pkg"
 
         total = os.path.getsize(local_file)
-        chunk_size = 512 * 1024
+        chunk_size = (1024 * 1024) if int(getattr(self, "hub_build", 0) or 0) >= 122 else (512 * 1024)
         sent = 0
         remote_path = f"/data/pkg/{fname}"
         with open(local_file, "rb") as f:
@@ -718,7 +736,7 @@ class PS5ReverseBridge:
         total = os.path.getsize(elf_path)
         if total <= 0:
             raise ValueError(f"ملف ELF فارغ: {elf_path}")
-        chunk_size = 512 * 1024
+        chunk_size = (1024 * 1024) if int(getattr(self, "hub_build", 0) or 0) >= 122 else (512 * 1024)
         sent = 0
         reloading = False
         with open(elf_path, "rb") as f:
