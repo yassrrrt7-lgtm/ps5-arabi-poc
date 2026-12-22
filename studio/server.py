@@ -1722,7 +1722,7 @@ async def api_ps5_pull_file(body: dict):
                     print(f"[HTTP_PUT] FAILED (allow_fallback=False): {http_err}", flush=True)
                     raise HTTPException(status_code=502, detail={
                         "ok": False,
-                        "transport": "http2_put",
+                        "transport": "bearssl_put",
                         "error": str(http_err),
                         "cloudflared_url": cf_base,
                         "hub_build": hub_bld,
@@ -1734,7 +1734,7 @@ async def api_ps5_pull_file(body: dict):
         elif not allow_fallback:
             raise HTTPException(status_code=400, detail={
                 "ok": False,
-                "transport": "http2_put",
+                "transport": "bearssl_put",
                 "error": "HTTP_PUT unavailable (requires cloudflared URL and hub_build>=124)",
                 "cloudflared_url": cf_base,
                 "hub_build": hub_bld,
@@ -2029,18 +2029,53 @@ async def hub_xfer_upload(token: str, request: Request):
     target = Path(info["path"])
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = Path(str(target) + ".tmp")
-    body = await request.body()
-    if len(body) > 32 * 1024 * 1024:
-        raise HTTPException(status_code=413, detail="chunk too large")
+    clen_hdr = request.headers.get("content-length", "?")
+    t0 = time.time()
+    received = 0
+    max_chunk = 32 * 1024 * 1024
+    print(
+        f"[HUB_XFER_UL] START file={target.name} off={off} final={int(is_final)} clen={clen_hdr}",
+        flush=True,
+    )
     mode = "r+b" if (off > 0 and tmp_path.exists()) else "wb"
-    with open(tmp_path, mode) as f:
-        if off > 0:
-            f.seek(off)
-        f.write(body)
-        f.flush()
+    try:
+        with open(tmp_path, mode) as f:
+            if off > 0:
+                f.seek(off)
+            async for chunk in request.stream():
+                if not chunk:
+                    continue
+                received += len(chunk)
+                if received > max_chunk:
+                    raise HTTPException(status_code=413, detail="chunk too large")
+                f.write(chunk)
+            f.flush()
+    except HTTPException:
+        elapsed = max(0.001, time.time() - t0)
+        print(
+            f"[HUB_XFER_UL] REJECT file={target.name} off={off} received={received} elapsed={elapsed:.2f}s",
+            flush=True,
+        )
+        raise
+    except Exception as exc:
+        elapsed = max(0.001, time.time() - t0)
+        mb_s = (received / (1024 * 1024)) / elapsed
+        print(
+            f"[HUB_XFER_UL] ABORT file={target.name} off={off} received={received} "
+            f"elapsed={elapsed:.2f}s speed={mb_s:.2f}MB/s err={exc}",
+            flush=True,
+        )
+        raise HTTPException(status_code=500, detail=f"stream write failed: {exc}")
     if is_final:
         os.replace(tmp_path, target)
-    return {"ok": True, "received": len(body), "offset": off, "final": is_final}
+    elapsed = max(0.001, time.time() - t0)
+    mb_s = (received / (1024 * 1024)) / elapsed
+    print(
+        f"[HUB_XFER_UL] DONE file={target.name} off={off} received={received} "
+        f"final={int(is_final)} elapsed={elapsed:.2f}s speed={mb_s:.2f}MB/s",
+        flush=True,
+    )
+    return {"ok": True, "received": received, "offset": off, "final": is_final}
 
 
 UPLOAD_CHUNKS_ROOT = Path("/tmp/ps5_upload_chunks")

@@ -59,6 +59,8 @@ class PS5ReverseBridge:
         self.hub_version = ""
         self.hub_build = 0
         self.hub_pid = 0
+        self._auto_update_attempted = False
+        self._auto_update_notified_build = 0
         self.tree: Dict[str, int] = {}  # "/rel/path" -> size (bytes), -1 for dir
         self.dirs: Dict[str, List[str]] = {"/": []}
         self.pkg_files: Dict[str, int] = {}  # "/app.pkg", "/patch.pkg" -> size (bytes)
@@ -254,10 +256,64 @@ class PS5ReverseBridge:
                         pass
                     self.ensure_mounted()
                     self.ensure_pkg_mounted()
+                else:
+                    self._maybe_auto_update_on_idle(int(hello.get("build") or 0))
             except Exception:
                 if conn is not None and not assigned:
                     self._shutdown_and_close(conn)
                 time.sleep(0.5)
+
+    @staticmethod
+    def _read_local_elf_build(elf_path: str) -> int:
+        try:
+            with open(elf_path, "rb") as f:
+                data = f.read()
+            if len(data) < 64 * 1024 or not data.startswith(b"\x7fELF"):
+                return 0
+            needle = b"ARABI_HUB_BUILD_TAG:"
+            idx = data.find(needle)
+            if idx < 0:
+                return 0
+            j = idx + len(needle)
+            digits = bytearray()
+            while j < len(data) and 48 <= data[j] <= 57 and len(digits) < 8:
+                digits.append(data[j])
+                j += 1
+            return int(digits.decode("ascii")) if digits else 0
+        except Exception:
+            return 0
+
+    def _maybe_auto_update_on_idle(self, connected_build: int) -> None:
+        if connected_build <= 0:
+            return
+        elf_path = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "ps5_hub", "arabi_hub.elf"
+        )
+        local_build = self._read_local_elf_build(elf_path)
+        if local_build <= connected_build:
+            return
+        auto_enabled = os.environ.get("ARABI_AUTO_UPDATE_HUB", "0").strip() == "1"
+        if not auto_enabled:
+            if self._auto_update_notified_build != connected_build:
+                self._auto_update_notified_build = connected_build
+                print(
+                    f"[BRIDGE] NOTE: PS5 connected in IDLE on build=#{connected_build}; "
+                    f"newer local arabi_hub.elf build=#{local_build} is available (set ARABI_AUTO_UPDATE_HUB=1 to auto-update once per session).",
+                    flush=True,
+                )
+            return
+        if self._auto_update_attempted:
+            return
+        self._auto_update_attempted = True
+        print(
+            f"[BRIDGE] AUTO-UPDATE: PS5 is IDLE on build=#{connected_build} < local build=#{local_build}; sending SELF_UPDATE once.",
+            flush=True,
+        )
+        try:
+            res = self.self_update_hub(elf_path)
+            print(f"[BRIDGE] AUTO-UPDATE sent OK: {res}", flush=True)
+        except Exception as exc:
+            print(f"[BRIDGE] AUTO-UPDATE failed: {exc}", flush=True)
 
     @staticmethod
     def _read_line(sock: socket.socket) -> str:
@@ -613,27 +669,37 @@ class PS5ReverseBridge:
         url: str,
         token: str,
         progress_cb=None,
-        chunk_bytes: int = 8 * 1024 * 1024,
+        chunk_bytes: int = 512 * 1024,
+        resume: bool = True,
     ) -> dict:
-        """Fast Cloudflare HTTPS direct pull: PS5 uploads 8 MB chunks over raw IPv4 + BearSSL SNI."""
+        """Fast Cloudflare HTTPS direct pull: PS5 streams adaptive 512KB->2MB->4MB chunks over raw IPv4 + BearSSL SNI."""
         resolved_ip, sni_host, port, http_path = self._resolve_url_ipv4(url)
         clean_rel = rel_path.lstrip("/")
         out_path = os.path.abspath(local_out_path)
         os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
+        tmp_p = out_path + ".tmp"
         off = 0
+        if resume and os.path.isfile(tmp_p):
+            try:
+                off = os.path.getsize(tmp_p)
+            except OSError:
+                off = 0
+        start_off = off
         total = None
+        cur_chunk = max(256 * 1024, min(int(chunk_bytes or 512 * 1024), 4 * 1024 * 1024))
         t0 = time.time()
         self.transfer_state = {
             "active": True,
             "mode": "pull",
             "active_file": clean_rel,
-            "bytes_done": 0,
+            "bytes_done": off,
             "bytes_total": 0,
             "speed_mbps": 0.0,
         }
         try:
             while True:
-                is_final_guess = False if total is None else (off + chunk_bytes >= total)
+                is_final_guess = False if total is None else (off + cur_chunk >= total)
+                ct0 = time.time()
                 resp, _ = self._rpc({
                     "cmd": "HTTP_PUT",
                     "target": "app0",
@@ -645,9 +711,10 @@ class PS5ReverseBridge:
                     "http_path": http_path,
                     "token": token,
                     "offset": off,
-                    "length": chunk_bytes,
+                    "length": cur_chunk,
                     "final": 1 if is_final_guess else 0,
-                }, timeout=120.0)
+                }, timeout=45.0)
+                cdt = max(0.01, time.time() - ct0)
                 if not resp.get("ok"):
                     raw_s = json.dumps(resp, ensure_ascii=False)
                     print(f"[HTTP_PUT] PS5 error resp: {raw_s}", flush=True)
@@ -656,28 +723,32 @@ class PS5ReverseBridge:
                 sent = int(resp.get("sent", 0))
                 off += sent
                 self.bytes_pulled += sent
+                chunk_spd = (sent / (1024 * 1024)) / cdt if sent > 0 else 0.0
                 elapsed = max(0.01, time.time() - t0)
-                spd = round((off / (1024 * 1024)) / elapsed, 2)
+                spd = round(((off - start_off) / (1024 * 1024)) / elapsed, 2)
                 self.transfer_state.update({"bytes_done": off, "bytes_total": total, "speed_mbps": spd})
                 if progress_cb and total > 0:
                     progress_cb(off, total)
                 if off >= total:
-                    # If first chunk already covered entire file (total <= chunk_bytes), finalize atomically.
-                    if not is_final_guess:
-                        tmp_p = out_path + ".tmp"
-                        if os.path.isfile(tmp_p):
-                            os.replace(tmp_p, out_path)
+                    # If first chunk already covered entire file (total <= cur_chunk), finalize atomically.
+                    if not is_final_guess and os.path.isfile(tmp_p):
+                        os.replace(tmp_p, out_path)
                     break
                 if sent <= 0:
                     raise RuntimeError("HTTP_PUT توقّف عند 0 بايت")
+                # Adaptive ramp: 512 KB -> 2 MB -> 4 MB on steady throughput
+                if cur_chunk < 2 * 1024 * 1024 and chunk_spd >= 0.25:
+                    cur_chunk = 2 * 1024 * 1024
+                elif cur_chunk < 4 * 1024 * 1024 and chunk_spd >= 0.75:
+                    cur_chunk = 4 * 1024 * 1024
             return {
                 "ok": True,
                 "path": clean_rel,
                 "local_path": out_path,
                 "bytes": off,
-                "resumed_from": 0,
-                "pulled": off,
-                "transport": "http2_put",
+                "resumed_from": start_off,
+                "pulled": off - start_off,
+                "transport": "bearssl_put",
             }
         finally:
             self.transfer_state["active"] = False
