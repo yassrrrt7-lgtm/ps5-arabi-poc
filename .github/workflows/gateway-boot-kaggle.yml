@@ -163,6 +163,11 @@ jobs:
                   "if [ -x \"$RCLONE_BIN\" ]; then "
                   "  REM=$(\"$RCLONE_BIN\" listremotes 2>/dev/null | head -n1); "
                   "  if [ -n \"$REM\" ]; then "
+                  "    if [ -f ~/.arabi_studio_data/chats.db ]; then "
+                  "      python3 -c 'import os,sqlite3; src=sqlite3.connect(os.path.expanduser(\"~/.arabi_studio_data/chats.db\")); dst=sqlite3.connect(\"/tmp/chats_snap.db\"); src.backup(dst); dst.close(); src.close()' 2>/dev/null && "
+                  "      timeout 20 \"$RCLONE_BIN\" copyto /tmp/chats_snap.db \"${REM}ps5_arabi_shared/arabi_studio_data/chats.db\" 2>/dev/null || true; "
+                  "      rm -f /tmp/chats_snap.db; "
+                  "    fi; "
                   "    [ -d ~/ps5-arabi-poc/hub_games ] && timeout 25 \"$RCLONE_BIN\" copy ~/ps5-arabi-poc/hub_games \"${REM}ps5_arabi_shared/hub_games\" --update --exclude '*.tmp' 2>/dev/null || true; "
                   "    [ -d /tmp/ps5_cache ] && timeout 25 \"$RCLONE_BIN\" copy /tmp/ps5_cache \"${REM}ps5_arabi_shared/ps5_cache\" --update --exclude '*.tmp' --exclude 'vfs/**' --exclude 'vfsMeta/**' 2>/dev/null || true; "
                   "  fi; "
@@ -224,9 +229,9 @@ jobs:
           done
           ''').lstrip("\n")
 
-          # محرك التشغيل الدائم المتوافق 100% مع start_studio.sh الأصلي + مزامنة Drive بين الحسابات
+          # محرك التشغيل الدائم + مزامنة Drive (ملفات الألعاب + الكاش + محادثات chats.db بأمان SQLite)
           daemon_code = textwrap.dedent(r'''
-          import base64, io, json, os, re, shutil, signal, socket, subprocess, sys, tarfile, threading, time, urllib.request, zipfile
+          import base64, io, json, os, re, shutil, signal, socket, sqlite3, subprocess, sys, tarfile, threading, time, urllib.request, zipfile
 
           GATEWAY_URL = "https://ps5-arabic.hghh64843.workers.dev/api/update"
           REPO_SLUG = "yassrrrt7-lgtm/ps5-arabi-poc"
@@ -238,6 +243,8 @@ jobs:
           VENV_DIR = os.path.join(HOME, ".arabi_venv")
           SCRATCH_DIR = "/tmp/ps5_work"
           CLOUD_DRIVE = os.path.join(HOME, "cloud_drive")
+          STUDIO_DATA_DIR = os.path.join(HOME, ".arabi_studio_data")
+          CHATS_DB = os.path.join(STUDIO_DATA_DIR, "chats.db")
           READY_FILE = "/tmp/arabi_ready"
           STOP_FILE = "/tmp/arabi_stop"
           SYNC_LOCK = threading.Lock()
@@ -376,6 +383,60 @@ jobs:
 
               return cf_path
 
+          def sync_chats_db(direction="up"):
+              if not RCLONE_REMOTE:
+                  return
+              rclone_bin = shutil.which("rclone") or os.path.join(LOCAL_BIN, "rclone")
+              if not os.path.isfile(rclone_bin):
+                  return
+              remote_db = f"{RCLONE_REMOTE}ps5_arabi_shared/arabi_studio_data/chats.db"
+              os.makedirs(STUDIO_DATA_DIR, exist_ok=True)
+              try:
+                  if direction == "down":
+                      tmp_db = "/tmp/chats_remote.db"
+                      if os.path.exists(tmp_db):
+                          os.remove(tmp_db)
+                      subprocess.run(
+                          [rclone_bin, "copyto", remote_db, tmp_db],
+                          timeout=25, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
+                      )
+                      if os.path.isfile(tmp_db) and os.path.getsize(tmp_db) > 0:
+                          should_replace = not os.path.isfile(CHATS_DB)
+                          if not should_replace:
+                              if os.path.getmtime(tmp_db) > os.path.getmtime(CHATS_DB):
+                                  if os.path.getsize(CHATS_DB) > os.path.getsize(tmp_db):
+                                      bak = os.path.join(STUDIO_DATA_DIR, f"chats_backup_{int(time.time())}.db")
+                                      shutil.copy2(CHATS_DB, bak)
+                                  should_replace = True
+                          if should_replace:
+                              for ext in ("-wal", "-shm"):
+                                  p_ext = CHATS_DB + ext
+                                  if os.path.exists(p_ext):
+                                      os.remove(p_ext)
+                              shutil.move(tmp_db, CHATS_DB)
+                              print("chats.db restored from Google Drive.", flush=True)
+                          else:
+                              os.remove(tmp_db)
+                  else:
+                      if not os.path.isfile(CHATS_DB) or os.path.getsize(CHATS_DB) == 0:
+                          return
+                      snap = "/tmp/chats_snapshot.db"
+                      if os.path.exists(snap):
+                          os.remove(snap)
+                      src = sqlite3.connect(CHATS_DB, timeout=10)
+                      dst = sqlite3.connect(snap)
+                      src.backup(dst)
+                      dst.close()
+                      src.close()
+                      subprocess.run(
+                          [rclone_bin, "copyto", snap, remote_db],
+                          timeout=30, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
+                      )
+                      if os.path.exists(snap):
+                          os.remove(snap)
+              except Exception as e:
+                  print("chats.db sync note:", e, flush=True)
+
           def sync_shared_storage(direction="up"):
               if not RCLONE_REMOTE:
                   return
@@ -385,6 +446,8 @@ jobs:
               if not SYNC_LOCK.acquire(blocking=False):
                   return
               try:
+                  if direction == "up":
+                      sync_chats_db("up")
                   pairs = [
                       (os.path.join(WORK_DIR, "hub_games"), f"{RCLONE_REMOTE}ps5_arabi_shared/hub_games"),
                       ("/tmp/ps5_cache", f"{RCLONE_REMOTE}ps5_arabi_shared/ps5_cache"),
@@ -475,6 +538,7 @@ jobs:
                       subprocess.run(["git", "-C", WORK_DIR, "pull", "--ff-only"], check=False)
 
               subprocess.run(["sudo", "-n", "ln", "-sfn", WORK_DIR, WS_LINK], check=False)
+              sync_chats_db("down")
               threading.Thread(target=sync_shared_storage, args=("down",), daemon=True).start()
 
           def ensure_persistent_venv():
@@ -744,5 +808,5 @@ jobs:
         run: |
           curl -s -X POST "https://ps5-arabic.hghh64843.workers.dev/api/update" \
             -H "Authorization: Bearer ${GATEWAY_PASS}" \
-            -H "Content-Type": "application/json" \
+            -H "Content-Type: application/json" \
             -d '{"status":"offline","tunnel_url":""}'
