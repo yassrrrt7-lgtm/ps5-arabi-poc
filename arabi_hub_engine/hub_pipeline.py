@@ -675,20 +675,35 @@ def extract_unity_universal(raw_file: Path, source_locale: str = "en") -> dict[s
             try:
                 tree = obj.read_typetree()
             except Exception:
-                continue
-            if isinstance(tree.get("m_TableData"), list):
-                for ent in tree["m_TableData"]:
-                    eid, val = str(ent.get("m_Id", "")), ent.get("m_Localized", "")
-                    if eid and isinstance(val, str) and val.strip():
-                        strings_map[f"{obj.path_id}:{eid}"] = val
-            elif "mSource" in tree or "mTerms" in tree:
-                _extract_i2_terms(tree, obj.path_id, strings_map)
-            elif isinstance(tree.get("m_text"), str) and is_human_translatable(tree["m_text"]):
-                strings_map[f"TMP:{obj.path_id}"] = tree["m_text"]
-            elif isinstance(tree.get("m_Text"), str) and is_human_translatable(tree["m_Text"]):
-                strings_map[f"UIT:{obj.path_id}"] = tree["m_Text"]
-            elif _is_source_locale_match(tree, cpath, source_locale):
-                _walk_custom_mb_extract(tree, obj.path_id, "", strings_map)
+                tree = None
+            if tree is not None:
+                if isinstance(tree.get("m_TableData"), list):
+                    for ent in tree["m_TableData"]:
+                        eid, val = str(ent.get("m_Id", "")), ent.get("m_Localized", "")
+                        if eid and isinstance(val, str) and val.strip():
+                            strings_map[f"{obj.path_id}:{eid}"] = val
+                elif "mSource" in tree or "mTerms" in tree:
+                    _extract_i2_terms(tree, obj.path_id, strings_map)
+                elif isinstance(tree.get("m_text"), str) and is_human_translatable(tree["m_text"]):
+                    strings_map[f"TMP:{obj.path_id}"] = tree["m_text"]
+                elif isinstance(tree.get("m_Text"), str) and is_human_translatable(tree["m_Text"]):
+                    strings_map[f"UIT:{obj.path_id}"] = tree["m_Text"]
+                elif _is_source_locale_match(tree, cpath, source_locale):
+                    _walk_custom_mb_extract(tree, obj.path_id, "", strings_map)
+            else:
+                # Universal stripped-TypeTree fallback for I2.Loc.LanguageSourceAsset MonoBehaviours
+                try:
+                    from studio.auto_router import _parse_i2_binary, is_translatable_string
+                    parsed_i2 = _parse_i2_binary(obj.get_raw_data())
+                except Exception:
+                    parsed_i2 = None
+                    is_translatable_string = None
+                if parsed_i2 and is_translatable_string:
+                    for idx, t in enumerate(parsed_i2.get("terms") or []):
+                        langs = t.get("langs") or []
+                        if langs and isinstance(langs[0], str) and is_translatable_string(langs[0]):
+                            tname = str(t.get("term") or f"idx{idx}")
+                            strings_map[f"I2:{obj.path_id}:{idx}:{tname}"] = langs[0]
         elif obj.type.name == "TextAsset":
             if not _is_source_locale_match(None, cpath, source_locale):
                 continue
@@ -736,6 +751,31 @@ def rebuild_unity_universal(raw_file: Path, out_file: Path, merged: dict, cfg: d
             try:
                 tree = obj.read_typetree()
             except Exception:
+                tree = None
+            if tree is None:
+                # Universal stripped-TypeTree fallback for I2.Loc.LanguageSourceAsset MonoBehaviours
+                i2_prefix = f"I2:{obj.path_id}:"
+                local_i2 = {}
+                for mk, mv in merged.items():
+                    if not mk.startswith(i2_prefix) or mk.lower() in skip_set:
+                        continue
+                    if not isinstance(mv, str) or not ARABIC_RE.search(mv):
+                        continue
+                    rest = mk[len(i2_prefix):]
+                    if ":" not in rest:
+                        continue
+                    idx_s, tname = rest.split(":", 1)
+                    val = custom_fn(mv, master_en.get(mk, ""), mk, cfg) if custom_fn else mv
+                    local_i2[f"{idx_s}::{tname}"] = shape_arabic_text(val, cfg, nl_token="\n")
+                if local_i2:
+                    try:
+                        from studio.auto_router import _rebuild_i2_binary
+                        new_raw, c = _rebuild_i2_binary(obj.get_raw_data(), local_i2, shape_rtl=False)
+                        if c:
+                            obj.set_raw_data(new_raw)
+                            patched_cnt += c
+                    except Exception:
+                        pass
                 continue
             changed = False
             if isinstance(tree.get("m_TableData"), list):
