@@ -156,6 +156,16 @@ _CATALOG_LOC_KW_RE = re.compile(
     r"(localiz|subtitle|srt|vtt|caption|voiceover|\bvo_|dialog|stringtable|i2loc|lang|texts?/)",
     re.IGNORECASE,
 )
+_CATALOG_LOC_TYPE_RE = re.compile(
+    r"(stringtable|i2\.loc\.|languagedata|localized|subtitle|caption|dialog|loc_)",
+    re.IGNORECASE,
+)
+_CATALOG_FONT_TYPE_RE = re.compile(
+    r"(tmp_fontasset|unityengine\.font\b|fontasset)",
+    re.IGNORECASE,
+)
+_CATALOG_FONT_KW_RE = re.compile(r"(font|\.ttf\b|\.otf\b|sdf)", re.IGNORECASE)
+_CATALOG_UI_KW_RE = re.compile(r"(ingameui|mainmenu|menuui|ui_assets|\bui/|hud)", re.IGNORECASE)
 
 
 def _is_subtitle_blob(text: str) -> bool:
@@ -1356,15 +1366,24 @@ def rebuild_unity_file(
 
 
 def discover_unity_catalog_bundles(catalog_path: Path, source_locale: str = "en") -> list[dict[str, Any]]:
-    """Generic Unity Addressables catalog.json bundle discovery for localization & timed subtitles."""
+    """Generic Unity Addressables catalog (.json or binary catalog.bundle) bundle discovery via m_InternalIds & m_resourceTypes."""
     import base64
-    cat = json.loads(catalog_path.read_text(encoding="utf-8"))
+    from studio.unity_addressables_crc import load_catalog_json
+
+    cat, _ = load_catalog_json(catalog_path)
     iids = cat.get("m_InternalIds") or []
     rtypes = cat.get("m_resourceTypes") or []
     ed_b64 = cat.get("m_EntryDataString") or ""
     bd_b64 = cat.get("m_BucketDataString") or ""
     if not iids or not ed_b64 or not bd_b64:
         return []
+
+    def _norm_bundle_path(raw_b: str) -> str:
+        if "/PS5/" in raw_b:
+            return "Media/StreamingAssets/aa/PS5/" + raw_b.split("/PS5/")[-1]
+        if "/PS4/" in raw_b:
+            return "Media/StreamingAssets/aa/PS4/" + raw_b.split("/PS4/")[-1]
+        return raw_b
 
     ed = base64.b64decode(ed_b64)
     bd = base64.b64decode(bd_b64)
@@ -1384,6 +1403,19 @@ def discover_unity_catalog_bundles(catalog_path: Path, source_locale: str = "en"
         buckets.append(idxs)
 
     by_bundle: dict[str, dict[str, Any]] = {}
+
+    def _record(owner: str, role: str, cls_name: str, sample: str) -> None:
+        rec = by_bundle.setdefault(
+            owner,
+            {"bundle": owner, "count": 0, "roles": set(), "types": set(), "samples": []},
+        )
+        rec["count"] += 1
+        rec["roles"].add(role)
+        if cls_name:
+            rec["types"].add(cls_name)
+        if sample and len(rec["samples"]) < 3 and sample not in rec["samples"]:
+            rec["samples"].append(sample)
+
     for e in entries:
         iid_i, _prov, dep_i, _dh, _di, _pk, rt_i = e
         if not (0 <= iid_i < len(iids)):
@@ -1392,9 +1424,12 @@ def discover_unity_catalog_bundles(catalog_path: Path, source_locale: str = "en"
         if asset.lower().endswith(".bundle"):
             continue
         cls_name = str(rtypes[rt_i].get("m_ClassName", "")) if 0 <= rt_i < len(rtypes) else ""
-        if not (_CATALOG_LOC_KW_RE.search(asset) or _CATALOG_LOC_KW_RE.search(cls_name)):
+
+        is_font = bool(_CATALOG_FONT_TYPE_RE.search(cls_name) or _CATALOG_FONT_KW_RE.search(asset))
+        is_loc = bool(_CATALOG_LOC_TYPE_RE.search(cls_name) or _CATALOG_LOC_KW_RE.search(asset))
+        if not (is_font or is_loc):
             continue
-        if not _is_source_locale_match(None, asset, source_locale):
+        if is_loc and not is_font and not _is_source_locale_match(None, asset, source_locale):
             continue
         if not (0 <= dep_i < len(buckets)):
             continue
@@ -1403,28 +1438,44 @@ def discover_unity_catalog_bundles(catalog_path: Path, source_locale: str = "en"
             if 0 <= be_i < len(entries):
                 bi = entries[be_i][0]
                 if 0 <= bi < len(iids) and str(iids[bi]).lower().endswith(".bundle"):
-                    raw_b = str(iids[bi])
-                    if "/PS5/" in raw_b:
-                        owner = "Media/StreamingAssets/aa/PS5/" + raw_b.split("/PS5/")[-1]
-                    elif "/PS4/" in raw_b:
-                        owner = "Media/StreamingAssets/aa/PS4/" + raw_b.split("/PS4/")[-1]
-                    else:
-                        owner = raw_b
+                    owner = _norm_bundle_path(str(iids[bi]))
                     break
         if not owner:
             continue
-        rec = by_bundle.setdefault(owner, {"bundle": owner, "count": 0, "types": set(), "samples": []})
-        rec["count"] += 1
-        if cls_name:
-            rec["types"].add(cls_name)
-        if len(rec["samples"]) < 3:
-            rec["samples"].append(asset)
+        if is_font:
+            _record(owner, "font", cls_name, asset)
+        if is_loc:
+            _record(owner, "localization", cls_name, asset)
 
+    # Secondary discovery directly from bundle names when internal asset IDs lack extensions
+    for raw_id in iids:
+        raw_s = str(raw_id)
+        if not raw_s.lower().endswith(".bundle"):
+            continue
+        norm_b = _norm_bundle_path(raw_s)
+        b_name = Path(norm_b).name.lower()
+        if norm_b in by_bundle:
+            continue
+        if _CATALOG_FONT_KW_RE.search(b_name):
+            _record(norm_b, "font", "", raw_s)
+        elif _CATALOG_LOC_KW_RE.search(b_name):
+            _record(norm_b, "localization", "", raw_s)
+        elif _CATALOG_UI_KW_RE.search(b_name):
+            _record(norm_b, "ui_candidate", "", raw_s)
+
+    role_rank = {"localization": 0, "font": 1, "ui_candidate": 2}
     result = [
-        {"bundle": r["bundle"], "count": r["count"], "types": sorted(r["types"]), "samples": r["samples"]}
+        {
+            "bundle": r["bundle"],
+            "role": sorted(r["roles"], key=lambda x: role_rank.get(x, 9))[0],
+            "roles": sorted(r["roles"]),
+            "count": r["count"],
+            "types": sorted(r["types"]),
+            "samples": r["samples"],
+        }
         for r in by_bundle.values()
     ]
-    result.sort(key=lambda x: (-x["count"], x["bundle"]))
+    result.sort(key=lambda x: (role_rank.get(x["role"], 9), -x["count"], x["bundle"]))
     return result
 
 
@@ -1460,11 +1511,20 @@ def cmd_extract(args: argparse.Namespace) -> int:
     entries: list[dict[str, str]] = []
     files_manifest: list[dict[str, Any]] = []
     probe_items: list[dict[str, Any]] = []
+    catalog_discovery: list[dict[str, Any]] = []
     ext_counts: dict[str, int] = {}
 
     for file_idx, fpath in enumerate(collect_files(input_path)):
         rel = str(fpath.relative_to(base_dir)).replace("\\", "/")
         if should_skip_file(fpath, rel):
+            # Still run generic Addressables discovery on skipped catalog.json / catalog.bundle without extracting text
+            if fpath.name.lower() in ("catalog.json", "catalog.bundle"):
+                try:
+                    hits = discover_unity_catalog_bundles(fpath)
+                    if hits:
+                        catalog_discovery.append({"catalog": rel, "bundles": hits})
+                except Exception:
+                    pass
             continue
         ext = fpath.suffix.lower() or "<none>"
         ext_counts[ext] = ext_counts.get(ext, 0) + 1
@@ -1562,6 +1622,7 @@ def cmd_extract(args: argparse.Namespace) -> int:
         "files": files_manifest,
         "total_entries": len(entries),
         "unknown_count": len(probe_items),
+        "catalog_discovery": catalog_discovery,
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest_payload, ensure_ascii=False, indent=2), encoding="utf-8")
 

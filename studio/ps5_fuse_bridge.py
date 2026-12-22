@@ -686,7 +686,11 @@ class PS5ReverseBridge:
                 off = 0
         start_off = off
         total = None
-        cur_chunk = max(256 * 1024, min(int(chunk_bytes or 512 * 1024), 4 * 1024 * 1024))
+        min_chunk = 512 * 1024
+        max_chunk = 4 * 1024 * 1024
+        target_chunk_s = 13.5
+        backoff_s = 25.0
+        cur_chunk = max(min_chunk, min(int(chunk_bytes or min_chunk), max_chunk))
         t0 = time.time()
         self.transfer_state = {
             "active": True,
@@ -736,11 +740,26 @@ class PS5ReverseBridge:
                     break
                 if sent <= 0:
                     raise RuntimeError("HTTP_PUT توقّف عند 0 بايت")
-                # Adaptive ramp: 512 KB -> 2 MB -> 4 MB on steady throughput
-                if cur_chunk < 2 * 1024 * 1024 and chunk_spd >= 0.25:
-                    cur_chunk = 2 * 1024 * 1024
-                elif cur_chunk < 4 * 1024 * 1024 and chunk_spd >= 0.75:
-                    cur_chunk = 4 * 1024 * 1024
+                # Dynamic adaptive sizing: target ~12-15s per chunk (512 KB..4 MB), halve on >25s
+                prev_chunk = cur_chunk
+                if cdt > backoff_s:
+                    cur_chunk = max(min_chunk, cur_chunk // 2)
+                elif sent >= int(cur_chunk * 0.9):
+                    # Estimate safe bytes for target_chunk_s from measured round-trip throughput
+                    raw_target = int((sent / cdt) * target_chunk_s)
+                    # Align to 256 KB step and clamp to [min_chunk, max_chunk]
+                    aligned = (raw_target // (256 * 1024)) * (256 * 1024)
+                    if cdt > 18.0:
+                        # Above 18s do not grow further; stay conservative well below 40s PS5 deadline
+                        aligned = min(aligned, cur_chunk)
+                    cur_chunk = max(min_chunk, min(max_chunk, aligned))
+                if cur_chunk != prev_chunk:
+                    print(
+                        f"[HTTP_PUT] ADAPT file={os.path.basename(clean_rel)} "
+                        f"chunk {prev_chunk // 1024}KB -> {cur_chunk // 1024}KB "
+                        f"(cdt={cdt:.2f}s spd={chunk_spd:.2f}MB/s)",
+                        flush=True,
+                    )
             return {
                 "ok": True,
                 "path": clean_rel,

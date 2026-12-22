@@ -307,8 +307,18 @@ def qa_repair_and_validate(ar: str, orig_en: str) -> tuple[str, bool, bool]:
 
 # ─────────────────────────── ENGINE 1: UNITY UNIVERSAL ───────────────────────────
 
+def _is_addressables_catalog_file(path: Path) -> bool:
+    try:
+        from studio.unity_addressables_crc import is_unity_addressables_catalog
+        return is_unity_addressables_catalog(path)
+    except Exception:
+        return path.name.lower() in ("catalog.json", "catalog.bundle")
+
+
 def decode_unity_addressables_catalog(raw_catalog: Path, source_locale: str = "en"):
-    cat = json.loads(raw_catalog.read_text(encoding="utf-8"))
+    from studio.unity_addressables_crc import load_catalog_json
+
+    cat, _ = load_catalog_json(raw_catalog)
     iids = cat.get("m_InternalIds") or []
     rtypes = cat.get("m_resourceTypes") or []
     ed_b64 = cat.get("m_EntryDataString") or ""
@@ -336,22 +346,27 @@ def decode_unity_addressables_catalog(raw_catalog: Path, source_locale: str = "e
         off += 4 * cnt
         buckets.append(idxs)
 
+    def _norm_bundle(b: str) -> str:
+        if "/PS5/" in b:
+            return "Media/StreamingAssets/aa/PS5/" + b.split("/PS5/")[-1]
+        if "/PS4/" in b:
+            return "Media/StreamingAssets/aa/PS4/" + b.split("/PS4/")[-1]
+        return b
+
     def resolve_bundle(dep_idx: int) -> str:
         if 0 <= dep_idx < len(buckets):
             for be_i in buckets[dep_idx]:
                 if 0 <= be_i < len(entries):
                     iid_i = entries[be_i][0]
                     if 0 <= iid_i < len(iids) and iids[iid_i].lower().endswith(".bundle"):
-                        b = iids[iid_i]
-                        if "/PS5/" in b:
-                            return "Media/StreamingAssets/aa/PS5/" + b.split("/PS5/")[-1]
-                        if "/PS4/" in b:
-                            return "Media/StreamingAssets/aa/PS4/" + b.split("/PS4/")[-1]
-                        return b
+                        return _norm_bundle(iids[iid_i])
         return ""
 
     loc_kws = ("localiz", "lang", "english", "string", "subtit", "dialog", "i2loc", "tradu", "loc_", "texts/", "vocab", "caption", "srt", "vtt", "voiceover", "vo_")
-    font_kws = ("/font/", "/04_font/", ".ttf", ".otf", "sdf.asset")
+    loc_type_kws = ("stringtable", "i2.loc.", "languagedata", "localized", "subtitle", "srt", "vtt", "caption", "voiceover", "dialog")
+    font_kws = ("font", ".ttf", ".otf", "sdf.asset")
+    font_type_kws = ("tmp_fontasset", "unityengine.font", "fontasset")
+    ui_bundle_kws = ("ingameui", "mainmenu", "menuui", "ui_assets")
     media_exts = (".png", ".jpg", ".jpeg", ".tga", ".psd", ".dds", ".rendertexture", ".wav", ".ogg", ".mp3", ".mp4", ".mat", ".fbx", ".obj", ".prefab", ".shadergraph", ".shader", ".controller", ".anim", ".unity", ".lighting", ".physicmaterial")
     data_exts = (".asset", ".csv", ".json", ".xml", ".txt", ".bytes", ".po", ".tsv", ".srt", ".vtt")
 
@@ -370,38 +385,53 @@ def decode_unity_addressables_catalog(raw_catalog: Path, source_locale: str = "e
             continue
         if any(s in low for s in SKIP_TEXTASSET_NAMES):
             continue
-        if not _is_source_locale_match(None, asset, source_locale):
+        is_font_type = any(k in cls_low for k in font_type_kws)
+        is_loc_type = any(k in cls_low for k in loc_type_kws)
+        if not is_font_type and not is_loc_type and not _is_source_locale_match(None, asset, source_locale):
             continue
-        if any(k in low for k in font_kws) and not low.endswith(".mat"):
+        if (is_font_type or any(k in low for k in font_kws)) and not low.endswith(".mat"):
             bpath = resolve_bundle(dep_i)
             if bpath and bpath not in seen_f:
                 seen_f.add(bpath)
-                font_hits.append((bpath, asset))
+                font_hits.append((bpath, f"{asset} [{cls_low}]" if cls_low else asset))
             continue
-        if low.endswith(media_exts):
+        if not is_loc_type and low.endswith(media_exts):
             continue
-        if any(k in low for k in loc_kws) or any(k in cls_low for k in ("stringtable", "subtitle", "srt", "vtt", "caption", "voiceover", "dialog")):
+        if is_loc_type or any(k in low for k in loc_kws):
             bpath = resolve_bundle(dep_i)
             if bpath and bpath not in seen_l:
                 seen_l.add(bpath)
-                loc_hits.append((bpath, asset))
+                loc_hits.append((bpath, f"{asset} [{cls_low}]" if cls_low else asset))
         elif low.endswith(data_exts) and "/audio" not in low and "/vfx" not in low:
             bpath = resolve_bundle(dep_i)
             if bpath and bpath not in seen_d:
                 seen_d.add(bpath)
                 data_hits.append((bpath, asset))
+
+    # Secondary discovery from bundle filenames when internal asset IDs lack extensions
+    for raw_b in iids:
+        if not str(raw_b).lower().endswith(".bundle"):
+            continue
+        bpath = _norm_bundle(str(raw_b))
+        bname = Path(bpath).name.lower()
+        if any(k in bname for k in ("font",)) and bpath not in seen_f:
+            seen_f.add(bpath)
+            font_hits.append((bpath, raw_b))
+        elif any(k in bname for k in loc_kws) and bpath not in seen_l:
+            seen_l.add(bpath)
+            loc_hits.append((bpath, raw_b))
+        elif any(k in bname for k in ui_bundle_kws) and bpath not in seen_d:
+            seen_d.add(bpath)
+            data_hits.append((bpath, raw_b))
     return loc_hits, data_hits, font_hits
 
 
 def patch_unity_catalog_json(raw_catalog: Path, out_catalog: Path) -> bool:
+    """Generic Addressables CRC patcher supporting both `catalog.json` and binary `catalog.bundle`."""
     try:
-        txt = raw_catalog.read_text(encoding="utf-8")
-        patched = txt.replace('"m_UseCrcForCachedBundles":true', '"m_UseCrcForCachedBundles":false')
-        patched = patched.replace('"m_UseCrcForCachedBundles": true', '"m_UseCrcForCachedBundles": false')
-        patched = re.sub(r'"m_Crc"\s*:\s*\d+', '"m_Crc":0', patched)
-        json.loads(patched)
-        out_catalog.write_text(patched, encoding="utf-8")
-        return True
+        from studio.unity_addressables_crc import patch_catalog_crc_generic
+        res = patch_catalog_crc_generic(raw_catalog, out_catalog, patch_all=True)
+        return bool(res.get("ok"))
     except Exception:
         return False
 
@@ -1402,7 +1432,7 @@ def cmd_extract_texts(title_id: str):
     if raw_file.exists():
         record_manifest(gdir, "original_target_sha256", {meta["fname"]: sha256_file(raw_file)})
 
-    if fname_low == "catalog.json":
+    if raw_file.exists() and (fname_low in ("catalog.json", "catalog.bundle") or _is_addressables_catalog_file(raw_file)):
         loc_hits, data_hits, font_hits = decode_unity_addressables_catalog(raw_file)
         lines = [f"🔍 تم فك فهرس Unity Addressables للعبة {title_id}!"]
         chosen = loc_hits if loc_hits else data_hits
@@ -1461,7 +1491,7 @@ def cmd_extract_texts(title_id: str):
     raw_dir = gdir / "raw"
     if not strings_map and raw_dir.exists():
         for extra in sorted(raw_dir.glob("*")):
-            if extra.name == meta["fname"] or extra.name.lower() == "catalog.json":
+            if extra.name == meta["fname"] or extra.name.lower() in ("catalog.json", "catalog.bundle") or _is_addressables_catalog_file(extra):
                 continue
             if extra.suffix.lower() in (".bundle", ".assets"):
                 sub = extract_unity_universal(extra)
