@@ -1,4 +1,5 @@
 PS5_PAYLOAD_SDK ?= /tmp/ps5sdk/ps5-payload-sdk
+BEARSSL_DIR ?= /tmp/bearssl
 include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
 
 TARGET := arabi_hub.elf
@@ -15,8 +16,8 @@ rdr2_menu_pic_blob.h: rdr2_menu_pic.c arabi_shaper.c rdr2_hook_types.h
 EXTRA_CFLAGS ?=
 
 $(TARGET): $(SRCS) dashboard_html.h rdr2_menu_pic_blob.h
-	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) -fPIC -O2 -Wall -c $(SRCS) -o arabi_hub.o
-	$(LD) -o $@ arabi_hub.o $(PS5_SYSROOT)/lib/crt1.o -L$(PS5_SYSROOT)/lib -lc -lkernel_web -lSceLibcInternal -lSceNet -lSceSsl -lSceHttp2 $(LDFLAGS)
+	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) -I$(BEARSSL_DIR)/inc -fPIC -O2 -Wall -c $(SRCS) -o arabi_hub.o
+	$(LD) -o $@ arabi_hub.o $(BEARSSL_DIR)/libbearssl.a $(PS5_SYSROOT)/lib/crt1.o -L$(PS5_SYSROOT)/lib -lc -lkernel_web -lSceLibcInternal -lSceNet $(LDFLAGS)
 	rm -f arabi_hub.o
 
 clean:

@@ -1526,9 +1526,11 @@ async def api_ps5_push(body: dict):
             await broadcast({"type": "notify", "chat_id": cid, "text": f"⛔ تم منع الدفع إلى {title_id}: {err_msg}"})
             raise HTTPException(status_code=422, detail=gate)
 
+        allow_fallback = bool(body.get("allow_fallback", True))
         cf_base = _get_cloudflared_base_url()
+        hub_bld = int(getattr(bridge, "hub_build", 0) or 0)
         res = None
-        if cf_base and int(getattr(bridge, "hub_build", 0) or 0) >= 123 and os.path.getsize(local_file) > 1024 * 1024:
+        if cf_base and hub_bld >= 124 and os.path.getsize(local_file) > 1024 * 1024:
             tok = _register_hub_xfer_token("dl", local_file)
             try:
                 dl_url = f"{cf_base}/api/hub_xfer/dl/{tok}"
@@ -1543,10 +1545,27 @@ async def api_ps5_push(body: dict):
                     gate.get("local_sha256", ""),
                 )
             except Exception as http_err:
-                print(f"[HTTP_PULL] Falling back to bore PUSH: {http_err}")
+                if not allow_fallback:
+                    print(f"[HTTP_PULL] FAILED (allow_fallback=False): {http_err}", flush=True)
+                    raise HTTPException(status_code=502, detail={
+                        "ok": False,
+                        "transport": "http2_pull",
+                        "error": str(http_err),
+                        "cloudflared_url": cf_base,
+                        "hub_build": hub_bld,
+                    })
+                print(f"[HTTP_PULL] Falling back to bore PUSH: {http_err}", flush=True)
                 res = None
             finally:
                 _revoke_hub_xfer_token(tok)
+        elif not allow_fallback:
+            raise HTTPException(status_code=400, detail={
+                "ok": False,
+                "transport": "http2_pull",
+                "error": "HTTP_PULL unavailable (requires cloudflared URL, hub_build>=124, and file>1MB)",
+                "cloudflared_url": cf_base,
+                "hub_build": hub_bld,
+            })
         if res is None:
             res = await asyncio.to_thread(bridge.push_backport, title_id, local_file, rel_dest, target)
         await asyncio.to_thread(
@@ -1682,9 +1701,11 @@ async def api_ps5_pull_file(body: dict):
         )
 
     try:
+        allow_fallback = bool(body.get("allow_fallback", True))
         cf_base = _get_cloudflared_base_url()
+        hub_bld = int(getattr(bridge, "hub_build", 0) or 0)
         res = None
-        if cf_base and int(getattr(bridge, "hub_build", 0) or 0) >= 123:
+        if cf_base and hub_bld >= 124:
             tok = _register_hub_xfer_token("ul", local_out)
             try:
                 ul_url = f"{cf_base}/api/hub_xfer/ul/{tok}"
@@ -1697,10 +1718,27 @@ async def api_ps5_pull_file(body: dict):
                     _on_progress,
                 )
             except Exception as http_err:
-                print(f"[HTTP_PUT] Falling back to bore STREAM_PULL: {http_err}")
+                if not allow_fallback:
+                    print(f"[HTTP_PUT] FAILED (allow_fallback=False): {http_err}", flush=True)
+                    raise HTTPException(status_code=502, detail={
+                        "ok": False,
+                        "transport": "http2_put",
+                        "error": str(http_err),
+                        "cloudflared_url": cf_base,
+                        "hub_build": hub_bld,
+                    })
+                print(f"[HTTP_PUT] Falling back to bore STREAM_PULL: {http_err}", flush=True)
                 res = None
             finally:
                 _revoke_hub_xfer_token(tok)
+        elif not allow_fallback:
+            raise HTTPException(status_code=400, detail={
+                "ok": False,
+                "transport": "http2_put",
+                "error": "HTTP_PUT unavailable (requires cloudflared URL and hub_build>=124)",
+                "cloudflared_url": cf_base,
+                "hub_build": hub_bld,
+            })
         if res is None:
             res = await asyncio.to_thread(bridge.ps5_pull_file, rel_path, local_out, _on_progress)
         elapsed = max(0.01, time.time() - t0)
@@ -1709,6 +1747,8 @@ async def api_ps5_pull_file(body: dict):
         _upsert_chat_message("notify", done_txt, msg_id=cid, status="done")
         await broadcast({"type": "notify", "chat_id": cid, "text": done_txt})
         return res
+    except HTTPException:
+        raise
     except Exception as e:
         err_txt = f"❌ تعذر سحب الملف {rel_path}: {e}"
         _upsert_chat_message("notify", err_txt, msg_id=cid, status="error")

@@ -492,6 +492,24 @@ class PS5ReverseBridge:
         finally:
             self.transfer_state["active"] = False
 
+    @staticmethod
+    def _resolve_url_ipv4(url: str) -> Tuple[str, str, int, str]:
+        """Parse URL and resolve hostname strictly to IPv4 (AF_INET) on the studio server."""
+        from urllib.parse import urlparse
+        u = urlparse(url)
+        host = (u.hostname or "").strip()
+        port = int(u.port or (443 if u.scheme == "https" else 80))
+        http_path = u.path or "/"
+        if u.query:
+            http_path = f"{http_path}?{u.query}"
+        if not host:
+            raise ValueError(f"رابط غير صالح: {url}")
+        infos = socket.getaddrinfo(host, port, socket.AF_INET, socket.SOCK_STREAM)
+        if not infos:
+            raise RuntimeError(f"تعذّر حل IPv4 للنطاق: {host}")
+        resolved_ip = str(infos[0][4][0])
+        return resolved_ip, host, port, http_path
+
     def http_pull_file(
         self,
         title_id: str,
@@ -503,9 +521,10 @@ class PS5ReverseBridge:
         expected_sha256: str = "",
         chunk_bytes: int = 16 * 1024 * 1024,
     ) -> dict:
-        """Fast Cloudflare HTTPS direct push: PS5 pulls 16 MB Range chunks into .tmp with SHA-256 verification."""
+        """Fast Cloudflare HTTPS direct push: PS5 pulls 16 MB Range chunks over raw IPv4 + BearSSL SNI."""
         if not os.path.isfile(local_file):
             raise FileNotFoundError(f"الملف غير موجود: {local_file}")
+        resolved_ip, sni_host, port, http_path = self._resolve_url_ipv4(url)
         tgt = (target or "backport").strip() or "backport"
         total = os.path.getsize(local_file)
         if not expected_sha256:
@@ -541,6 +560,10 @@ class PS5ReverseBridge:
                     "path": rel_dest.lstrip("/"),
                     "target": tgt,
                     "url": url,
+                    "resolved_ip": resolved_ip,
+                    "host": sni_host,
+                    "port": port,
+                    "http_path": http_path,
                     "token": token,
                     "offset": off,
                     "length": req_len,
@@ -549,7 +572,9 @@ class PS5ReverseBridge:
                     "final": 1 if is_final else 0,
                 }, timeout=120.0)
                 if not resp.get("ok"):
-                    raise RuntimeError(resp.get("error", "فشل HTTP_PULL على السوني"))
+                    raw_s = json.dumps(resp, ensure_ascii=False)
+                    print(f"[HTTP_PULL] PS5 error resp: {raw_s}", flush=True)
+                    raise RuntimeError(f"{resp.get('error', 'فشل HTTP_PULL على السوني')} | raw={raw_s}")
                 got = int(resp.get("received", req_len))
                 if got <= 0 and total > off:
                     raise RuntimeError("HTTP_PULL أعاد 0 بايت قبل اكتمال الملف")
@@ -573,8 +598,9 @@ class PS5ReverseBridge:
                 "target": tgt,
                 "bytes": off,
                 "resumed_from": start_off,
+                "resolved_ip": resolved_ip,
                 "sha256": remote_sha256 or expected_sha256,
-                "transport": "http2_pull",
+                "transport": "bearssl_pull",
                 "speed_mbps": spd,
             }
         finally:
@@ -589,7 +615,8 @@ class PS5ReverseBridge:
         progress_cb=None,
         chunk_bytes: int = 8 * 1024 * 1024,
     ) -> dict:
-        """Fast Cloudflare HTTPS direct pull: PS5 uploads 8 MB chunks from app0 to studio server."""
+        """Fast Cloudflare HTTPS direct pull: PS5 uploads 8 MB chunks over raw IPv4 + BearSSL SNI."""
+        resolved_ip, sni_host, port, http_path = self._resolve_url_ipv4(url)
         clean_rel = rel_path.lstrip("/")
         out_path = os.path.abspath(local_out_path)
         os.makedirs(os.path.dirname(out_path) or ".", exist_ok=True)
@@ -612,13 +639,19 @@ class PS5ReverseBridge:
                     "target": "app0",
                     "path": clean_rel,
                     "url": url,
+                    "resolved_ip": resolved_ip,
+                    "host": sni_host,
+                    "port": port,
+                    "http_path": http_path,
                     "token": token,
                     "offset": off,
                     "length": chunk_bytes,
                     "final": 1 if is_final_guess else 0,
                 }, timeout=120.0)
                 if not resp.get("ok"):
-                    raise RuntimeError(resp.get("error", "فشل HTTP_PUT من السوني"))
+                    raw_s = json.dumps(resp, ensure_ascii=False)
+                    print(f"[HTTP_PUT] PS5 error resp: {raw_s}", flush=True)
+                    raise RuntimeError(f"{resp.get('error', 'فشل HTTP_PUT من السوني')} | raw={raw_s}")
                 total = int(resp.get("size", 0))
                 sent = int(resp.get("sent", 0))
                 off += sent
