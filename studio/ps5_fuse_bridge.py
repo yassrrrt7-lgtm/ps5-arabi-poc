@@ -69,6 +69,7 @@ class PS5ReverseBridge:
         self.pkg_bytes_pulled = 0
         self.bytes_pushed = 0
         self.last_seen = 0.0
+        self._connected_at = 0.0
         self.mount_active = False
         self.pkg_mount_active = False
         self._pkg_cache: OrderedDict[Tuple[str, int], bytes] = OrderedDict()
@@ -110,7 +111,7 @@ class PS5ReverseBridge:
     @staticmethod
     def _enable_keepalive(sock: socket.socket):
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-        for opt_name, val in (("TCP_KEEPIDLE", 15), ("TCP_KEEPINTVL", 5), ("TCP_KEEPCNT", 3)):
+        for opt_name, val in (("TCP_KEEPIDLE", 30), ("TCP_KEEPINTVL", 10), ("TCP_KEEPCNT", 4)):
             opt = getattr(socket, opt_name, None)
             if opt is not None:
                 try:
@@ -131,6 +132,22 @@ class PS5ReverseBridge:
             sock.close()
         except Exception:
             pass
+
+    @staticmethod
+    def _classify_disconnect_reason(exc: Exception) -> str:
+        if isinstance(exc, (TimeoutError, socket.timeout)):
+            return "timeout"
+        msg = str(exc or "").lower()
+        if "timed out" in msg or "timeout" in msg:
+            return "timeout"
+        if "eof" in msg or "socket closed" in msg or "broken pipe" in msg or "reset by peer" in msg:
+            return "EOF"
+        if "ping failed" in msg:
+            return "PING fail"
+        return type(exc).__name__
+
+    def _session_duration_s(self) -> float:
+        return max(0.0, time.time() - self._connected_at) if self._connected_at > 0 else 0.0
 
     def _close_active_socket(self, expected_gen: Optional[int] = None):
         with self._lock:
@@ -190,6 +207,7 @@ class PS5ReverseBridge:
                 self.hub_build = new_build
                 self.hub_pid = new_pid
                 self.last_seen = time.time()
+                self._connected_at = self.last_seen
                 if is_idle:
                     self.tree = {}
                     self.dirs = {"/": []}
@@ -206,11 +224,14 @@ class PS5ReverseBridge:
 
     def _heartbeat_loop(self):
         while True:
-            time.sleep(10)
+            time.sleep(7)
             if not self.connected or self._streaming_active:
                 continue
             with self._lock:
                 gen = self._sock_gen
+                b_num = self.hub_build
+                p_num = self.hub_pid
+                dur_s = self._session_duration_s()
             try:
                 resp, _ = self._rpc({"cmd": "PING"})
                 if not resp.get("ok"):
@@ -223,7 +244,13 @@ class PS5ReverseBridge:
                             self.hub_build = int(resp.get("build") or 0)
                         if "hub_pid" in resp:
                             self.hub_pid = int(resp.get("hub_pid") or 0)
-            except Exception:
+            except Exception as exc:
+                reason = self._classify_disconnect_reason(exc)
+                print(
+                    f"[BRIDGE] DISCONNECT src=heartbeat reason={reason} "
+                    f"build=#{b_num} pid={p_num} dur={dur_s:.1f}s err={exc}",
+                    flush=True,
+                )
                 self._close_active_socket(expected_gen=gen)
 
     def _accept_loop(self):
@@ -234,6 +261,9 @@ class PS5ReverseBridge:
         while True:
             conn = None
             assigned = False
+            b_num = self.hub_build
+            p_num = self.hub_pid
+            conn_t0 = time.time()
             try:
                 conn, addr = srv.accept()
                 self._enable_keepalive(conn)
@@ -241,7 +271,9 @@ class PS5ReverseBridge:
                 # Always read HELLO first BEFORE touching the active connection!
                 line = self._read_line(conn)
                 hello = json.loads(line)
-                conn.settimeout(30.0)
+                b_num = int(hello.get("build") or 0)
+                p_num = int(hello.get("hub_pid") or 0)
+                conn.settimeout(60.0)
                 new_title = hello.get("title_id", "UNKNOWN")
                 is_idle = (not new_title) or (new_title == "IDLE")
                 accepted = self._handle_new_connection(conn, addr, hello)
@@ -258,7 +290,14 @@ class PS5ReverseBridge:
                     self.ensure_pkg_mounted()
                 else:
                     self._maybe_auto_update_on_idle(int(hello.get("build") or 0))
-            except Exception:
+            except Exception as exc:
+                reason = self._classify_disconnect_reason(exc)
+                dur_s = max(0.0, time.time() - conn_t0)
+                print(
+                    f"[BRIDGE] DISCONNECT src=accept assigned={assigned} reason={reason} "
+                    f"build=#{b_num} pid={p_num} dur={dur_s:.1f}s err={exc}",
+                    flush=True,
+                )
                 if conn is not None and not assigned:
                     self._shutdown_and_close(conn)
                 time.sleep(0.5)
@@ -349,6 +388,14 @@ class PS5ReverseBridge:
                     self.last_seen = time.time()
                 return resp, bin_data
             except Exception as e:
+                cmd_name = str(cmd.get("cmd") or "")
+                reason = self._classify_disconnect_reason(e)
+                dur_s = self._session_duration_s()
+                print(
+                    f"[BRIDGE] DISCONNECT src=rpc cmd={cmd_name} reason={reason} "
+                    f"build=#{self.hub_build} pid={self.hub_pid} dur={dur_s:.1f}s err={e}",
+                    flush=True,
+                )
                 if gen == self._sock_gen:
                     self.connected = False
                     self._sock = None
@@ -1218,7 +1265,7 @@ class PS5ReverseBridge:
                         p_type, p_flags, p_offset, p_vaddr, p_paddr, p_filesz, p_memsz, p_align = struct.unpack(
                             "<IIQQQQQQ", phdrs_bytes[off:off + ph_sz]
                         )
-                        if p_type == 1 and p_filesz > 0:  # PT_LOAD
+                        if p_type in (1, 0x61000010) and p_filesz > 0:  # PT_LOAD / PT_SCE_RELRO
                             new_offsets[i] = cur_foff
                             cur_foff += ((p_filesz + 0x3FFF) // 0x4000) * 0x4000
                         else:
@@ -1267,14 +1314,14 @@ class PS5ReverseBridge:
                         ef.seek(64)
                         load_ranges = []
                         for i, ph in enumerate(parsed_phdrs):
-                            if ph[0] == 1:  # PT_LOAD
+                            if ph[0] in (1, 0x61000010):  # PT_LOAD / PT_SCE_RELRO
                                 ph[5] = seg_bytes_read.get(i, 0)  # p_filesz = actual bytes dumped
                                 if ph[5] == 0:
                                     ph[2] = 0
                                 else:
                                     load_ranges.append((ph[3], ph[2], ph[5]))  # (p_vaddr, p_offset, p_filesz)
                         for i, ph in enumerate(parsed_phdrs):
-                            if ph[0] != 1:
+                            if ph[0] not in (1, 0x61000010):
                                 mapped = False
                                 p_vaddr = ph[3]
                                 if p_vaddr != 0:

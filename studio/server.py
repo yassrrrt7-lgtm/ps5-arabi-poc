@@ -8,6 +8,7 @@ Gemini <-> Antigravity text file exchange, Telegram live notifications, GitHub r
 and the PS5 Remote Range Bridge (/mnt/ps5_game/).
 """
 import asyncio
+import base64
 from contextlib import asynccontextmanager
 import json
 import os
@@ -25,7 +26,7 @@ from typing import Dict, List, Optional, Tuple
 
 from datetime import datetime, timezone
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, Response
 from PIL import Image
 
 from ps5_fuse_bridge import CACHE_ROOT, PS5ReverseBridge
@@ -1804,6 +1805,62 @@ async def api_ps5_pull_target(body: dict):
         return res
     except Exception as e:
         raise HTTPException(status_code=400, detail=str(e))
+
+
+@app.get("/api/ps5/read_range")
+async def api_ps5_read_range(
+    path: str,
+    offset: int = 0,
+    length: int = 4096,
+    format: str = "bytes",
+):
+    """Generic read-only partial file reader (up to 1 MB) for any game archive via bridge.read_range."""
+    max_len = 1024 * 1024
+    raw_path = (path or "").strip()
+    if not raw_path or "\x00" in raw_path or "\\" in raw_path:
+        raise HTTPException(status_code=400, detail="Invalid path")
+    parts = [p for p in raw_path.split("/") if p]
+    if not parts or any(p in (".", "..") for p in parts):
+        raise HTTPException(status_code=400, detail="Invalid relative path")
+    norm_path = "/" + "/".join(parts)
+    if offset < 0:
+        raise HTTPException(status_code=400, detail="offset must be >= 0")
+    if length <= 0 or length > max_len:
+        raise HTTPException(status_code=400, detail=f"length must be between 1 and {max_len} bytes")
+    fmt = (format or "bytes").strip().lower()
+    if fmt not in ("bytes", "raw", "bin", "json"):
+        raise HTTPException(status_code=400, detail="format must be 'bytes' or 'json'")
+    if not bridge.connected:
+        raise HTTPException(status_code=400, detail="PS5 غير متصل بالجسر حالياً")
+    file_size = bridge.tree.get(norm_path, -1)
+    if bridge.tree and file_size < 0:
+        raise HTTPException(status_code=404, detail=f"File not found in game tree: {norm_path}")
+    try:
+        data = await asyncio.to_thread(bridge.read_range, norm_path, offset, length)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    if fmt == "json":
+        return {
+            "ok": True,
+            "title_id": bridge.title_id,
+            "path": norm_path,
+            "offset": offset,
+            "requested_length": length,
+            "length": len(data),
+            "file_size": file_size,
+            "hex": data.hex(),
+            "base64": base64.b64encode(data).decode("ascii"),
+        }
+    return Response(
+        content=data,
+        media_type="application/octet-stream",
+        headers={
+            "X-Arabi-Path": norm_path,
+            "X-Arabi-Offset": str(offset),
+            "X-Arabi-Length": str(len(data)),
+            "X-Arabi-File-Size": str(file_size),
+        },
+    )
 
 
 @app.get("/api/ps5/afr_probe")

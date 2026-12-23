@@ -48,7 +48,7 @@
 #define ARABI_HUB_VERSION "v8.1-afr"
 #endif
 #ifndef ARABI_HUB_BUILD
-#define ARABI_HUB_BUILD 125
+#define ARABI_HUB_BUILD 126
 #endif
 #define ARABI_STR_HELPER_(x) #x
 #define ARABI_STR_(x) ARABI_STR_HELPER_(x)
@@ -7759,7 +7759,7 @@ static void *bridge_thread_fn(void *arg) {
                                 int readable = 1;
                                 int seg_errno = 0;
                                 uint64_t bytes_read = 0;
-                                if (phdrs[i].p_type == PT_LOAD && phdrs[i].p_filesz > 0) {
+                                if ((phdrs[i].p_type == PT_LOAD || phdrs[i].p_type == 0x61000010u) && phdrs[i].p_filesz > 0) {
                                     if (vm_prot >= 0 && !(vm_prot & KVME_PROT_READ)) {
                                         readable = 0;
                                         seg_errno = EACCES;
