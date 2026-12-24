@@ -55,22 +55,35 @@ def analyze_compacted_font(payload: bytes) -> tuple[int, str, bool, dict]:
       - it is a tiny stub / unparseable table, OR
       - it does not cover all 26 basic uppercase ASCII letters (A-Z), OR
       - fewer than 20 of A-Z have distinct vector shape offsets (dummy/placeholder outlines, e.g. digits-only fonts), OR
-      - lowercase a-z has fewer than 15 distinct shapes while digits 0-9 are present.
+      - lowercase a-z has fewer than 15 distinct shapes while digits 0-9 are present, OR
+      - it is a sparse badge/icon/tag font (unique_shapes < 150 AND unique_ratio < 0.45),
+        avoiding false skips on CJK-padded Latin text fonts (which have unique_shapes >= 200)
+        and compact standalone ASCII text fonts (which have unique_ratio >= 0.45).
     """
     fid, fname = parse_compacted_font_header(payload)
     nul = payload.find(b"\x00", 2)
     if nul < 2 or nul + 19 > len(payload):
-        return fid, fname, False, {"reason": "stub_or_short"}
+        return fid, fname, False, {"reason": "stub_or_short", "tag_len": len(payload)}
     off = nul + 1
     _flags, _nom, _asc, _desc, _lead, ng, gsize = struct.unpack_from("<HHHHHII", payload, off)
     gt = off + 18 + gsize
     if ng == 0 or gt + ng * 8 > len(payload):
-        return fid, fname, False, {"reason": "empty_or_nonstandard_table", "ng": ng, "gsize": gsize}
+        return fid, fname, False, {
+            "reason": "empty_or_nonstandard_table",
+            "ng": ng,
+            "gsize": gsize,
+            "tag_len": len(payload),
+        }
 
     code_to_off: dict[int, int] = {}
+    unique_offs: set[int] = set()
     for i in range(ng):
         code, _adv, shape_off = struct.unpack_from("<HHI", payload, gt + i * 8)
         code_to_off[code] = shape_off
+        unique_offs.add(shape_off)
+
+    unique_shapes = len(unique_offs)
+    unique_ratio = unique_shapes / ng
 
     az_hi = range(ord("A"), ord("Z") + 1)
     az_lo = range(ord("a"), ord("z") + 1)
@@ -83,6 +96,9 @@ def analyze_compacted_font(payload: bytes) -> tuple[int, str, bool, dict]:
     stats = {
         "ng": ng,
         "gsize": gsize,
+        "tag_len": len(payload),
+        "unique_shapes": unique_shapes,
+        "unique_ratio": round(unique_ratio, 4),
         "AZ": az_present,
         "AZ_u": az_u,
         "az_u": az_lo_u,
@@ -96,6 +112,9 @@ def analyze_compacted_font(payload: bytes) -> tuple[int, str, bool, dict]:
         return fid, fname, False, stats
     if az_lo_u < 15 and dig_u >= 8:
         stats["reason"] = f"numbers_only(az_u={az_lo_u},dig_u={dig_u})"
+        return fid, fname, False, stats
+    if unique_shapes < 150 and unique_ratio < 0.45:
+        stats["reason"] = f"sparse_nontext(u={unique_shapes}/{ng},r={unique_ratio:.3f})"
         return fid, fname, False, stats
     stats["reason"] = "full_text_font"
     return fid, fname, True, stats
