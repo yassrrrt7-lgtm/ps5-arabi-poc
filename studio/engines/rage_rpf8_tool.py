@@ -348,66 +348,58 @@ def lzb16_decompress_py(src: bytes, dst_size: int) -> bytes:
     dst = bytearray()
     ip = 0
 
-    def _read_extra(cur_ip: int) -> Tuple[int, int]:
-        add = 0
+    def _read_ext(cur_ip: int, val: int) -> Tuple[int, int]:
         while cur_ip < src_len:
             b = src[cur_ip]
             cur_ip += 1
-            add += b
+            val += b
             if b != 0xFF:
                 break
-        return add, cur_ip
+        return val, cur_ip
 
     while ip < src_len and len(dst) < dst_size:
         tok = src[ip]
         ip += 1
-        if tok >= 0x80:
-            if (tok & 0x78) == 0x78:
-                lit_len = tok & 0x07
-                if lit_len == 7 and ip < src_len:
-                    b = src[ip]
-                    ip += 1
-                    lit_len += b
-                    if b == 0xFF:
-                        extra, ip = _read_extra(ip)
-                        lit_len += extra
-                take = min(lit_len, src_len - ip, dst_size - len(dst))
-                if take > 0:
-                    dst.extend(src[ip : ip + take])
-                    ip += take
-                continue
-            low = tok & 0x07
-            mlen = ((tok >> 3) & 0x0F) + 3
-            if ip >= src_len:
-                break
-            dist = (src[ip] << 3) | (low if low else 8)
-            ip += 1
-            if dist <= 0 or dist > len(dst):
-                raise RuntimeError(f"LZB16 invalid short distance {dist} at op={len(dst)}")
-            take = min(mlen, dst_size - len(dst))
-            for _ in range(take):
-                dst.append(dst[-dist])
-            continue
-
-        lit_len = tok >> 4
-        mlen = tok & 0x0F
-        if lit_len == 0x0F:
-            extra, ip = _read_extra(ip)
-            lit_len += extra
-        if lit_len > 0:
-            take = min(lit_len, src_len - ip, dst_size - len(dst))
-            dst.extend(src[ip : ip + take])
-            ip += take
-        if len(dst) >= dst_size or ip + 2 > src_len:
+        lit = tok & 0x0F
+        mlen = tok >> 4
+        if lit == 0x0F:
+            lit, ip = _read_ext(ip, lit)
+        if lit > 0:
+            take = min(lit, src_len - ip, dst_size - len(dst))
+            if take > 0:
+                dst.extend(src[ip : ip + take])
+                ip += take
+        if len(dst) >= dst_size or ip >= src_len:
             break
-        dist = src[ip] | (src[ip + 1] << 8)
-        ip += 2
+
+        if mlen == 0x0F:
+            m = src[ip]
+            ip += 1
+            if m >= 0x80:
+                low = m & 0x07
+                dist = low if low else 8
+                mlen = ((m >> 3) & 0x0F) + 2
+            elif m == 0x7F:
+                if ip + 2 > src_len:
+                    break
+                dist = src[ip] | (src[ip + 1] << 8)
+                ip += 2
+                mlen, ip = _read_ext(ip, 22 + 0x7F)
+            else:
+                if ip + 2 > src_len:
+                    break
+                dist = src[ip] | (src[ip + 1] << 8)
+                ip += 2
+                mlen = 22 + m
+        else:
+            if ip + 2 > src_len:
+                break
+            dist = src[ip] | (src[ip + 1] << 8)
+            ip += 2
+            mlen += 4
+
         if dist <= 0 or dist > len(dst):
             raise RuntimeError(f"LZB16 invalid distance {dist} at op={len(dst)}")
-        if mlen == 0x0F:
-            extra, ip = _read_extra(ip)
-            mlen += extra
-        mlen += 4
         take = min(mlen, dst_size - len(dst))
         for _ in range(take):
             dst.append(dst[-dist])
@@ -472,21 +464,19 @@ def _decompress_oodle_framed(
     # Fast path: single-quantum direct call for <= 0x40000 outputs
     hdr2 = raw[:2]
     if hdr2 == b"\xcc\x06":
-        # Uncompressed framed quantum: skip 6-byte Oodle quantum header when present
-        if len(raw) >= 6:
-            ql = (raw[2] << 16) | (raw[3] << 8) | raw[4]
-            if 0 < ql <= len(raw) - 6 and out_size <= OODLE_QUANTUM_MAX:
-                return raw[6 : 6 + min(ql, out_size)]
+        # Uncompressed Oodle quantum: 2-byte header (cc 06) followed directly by raw bytes
+        if len(raw) >= 2 + out_size:
+            return raw[2 : 2 + out_size]
         return raw[:out_size]
 
     if hdr2 == b"\x8c\x02":
-        # Oodle LZB16: decompress per quantum if multi-quantum, else direct
+        # Oodle LZB16: 4-byte quantum header (8c 02 <u16_be comp_len>) + block bytes
         dec = lzb16 or _get_lzb16()
         if out_size <= OODLE_QUANTUM_MAX:
             if len(raw) >= 6:
-                ql = (raw[2] << 16) | (raw[3] << 8) | raw[4]
-                if 0 < ql <= len(raw) - 6 and (raw[5] & 0x01) == 0:
-                    return dec.decompress(raw[6 : 6 + ql], out_size)
+                ql16 = (raw[2] << 8) | raw[3]
+                if 0 < ql16 and 4 + ql16 <= len(raw):
+                    return dec.decompress(raw[4 : 4 + ql16], out_size)
             return dec.decompress(raw, out_size)
 
     if ooz is None:
@@ -808,6 +798,7 @@ def build_rpf8(
         orig_q2 = int(it.get("orig_q2", 0))
         payload = bytes(it.get("data", b""))
         is_dir = (ext_id == 0xFE)
+        raw_passthrough = bool(it.get("raw_passthrough", False))
 
         if is_dir:
             entries.append(pack_rpf8_entry(
@@ -828,6 +819,31 @@ def build_rpf8(
         if pad:
             data_buf += b"\x00" * pad
             cur_off += pad
+
+        if raw_passthrough:
+            # Lossless verbatim passthrough for untouched unencrypted entries (e.g. RSC8 .otd resources)
+            stored = payload
+            padded_len = _align_up(len(stored), 16)
+            data_buf += stored
+            if padded_len > len(stored):
+                data_buf += b"\x00" * (padded_len - len(stored))
+            orig_cfg = int(it.get("orig_cfg", 0)) & 0xFF
+            orig_comp = int(it.get("compressor_id", 0)) & 0x1F
+            q0 = (
+                (fhash & 0xFFFFFFFF)
+                | (orig_cfg << 32)
+                | (0xFF << 40)
+                | ((ext_id & 0xFF) << 48)
+                | ((1 if is_res else 0) << 56)
+                | ((1 if it.get("is_signature_protected", False) else 0) << 57)
+            )
+            q1 = (
+                ((padded_len >> 4) & 0xFFFFFFF)
+                | (((cur_off >> 4) & 0x7FFFFFFF) << 28)
+                | (orig_comp << 59)
+            )
+            entries.append(RPF8Entry(q0, q1, orig_q2))
+            continue
 
         use_comp = int(it.get("compressor_id", compress))
         if use_comp == 1 and payload:
@@ -1043,6 +1059,220 @@ def decrypt_rpf8_tables_from_cache(rpf_path: Path, key_cache: dict) -> Tuple[RPF
     return hdr, entries, dec_names
 
 
+def patch_rpf8_fonts(
+    orig_rpf_path: Path,
+    out_rpf_path: Path,
+    ttf_path: Path,
+    *,
+    key_cache: Optional[dict] = None,
+    compress: int = 1,
+) -> dict:
+    """Universal RPF8 Scaleform font patcher (zero hardcoded Title IDs, names, or indices).
+
+    Scans every .gfx entry inside `orig_rpf_path`, dynamically detects DefineFont3 (Tag 75)
+    or DefineCompactedFont (Tag 1005) tags, injects Arabic + Latin glyphs from `ttf_path`
+    preserving font_id and ExportAssets (Tag 56) verbatim, keeps untouched unencrypted
+    resource entries lossless, rebuilds an unencrypted RPF8 (0x00ff), and verifies every entry.
+    """
+    if str(REPO_ROOT) not in sys.path:
+        sys.path.insert(0, str(REPO_ROOT))
+    from tools.universal_factory.plugins.scaleform_gfx import (
+        ScaleformGFXPlugin,
+        TAG_DEFINE_COMPACTED_FONT,
+        TAG_DEFINE_FONT_3,
+        TAG_EXPORT_ASSETS,
+        load_glyphs_from_ttf,
+        parse_compacted_font_header,
+    )
+
+    plugin = ScaleformGFXPlugin()
+    codepoint_ranges = (
+        (0x0020, 0x007E),
+        (0x00A0, 0x00FF),
+        (0x0600, 0x077F),
+        (0x2010, 0x2027),
+        (0xFB50, 0xFDFF),
+        (0xFE70, 0xFEFC),
+    )
+    glyphs, metrics = load_glyphs_from_ttf(str(ttf_path), ranges=codepoint_ranges)
+
+    archive_bytes = orig_rpf_path.read_bytes()
+    hdr = parse_rpf8_header(archive_bytes)
+    if hdr.is_plaintext:
+        ent_off = RPF8_HEADER_LEN + RPF8_RSA_SIG_LEN
+        entries = parse_rpf8_entries(archive_bytes[ent_off : ent_off + hdr.entry_count * RPF8_ENTRY_LEN], hdr.entry_count)
+        names = archive_bytes[len(archive_bytes) - hdr.names_length :] if hdr.names_length else b""
+    else:
+        if key_cache is None:
+            raise ValueError(f"Encrypted RPF8 requires --key-cache (tag=0x{hdr.decryption_tag:04x})")
+        hdr, entries, names = decrypt_rpf8_tables_from_cache(orig_rpf_path, key_cache)
+
+    ooz = OozDecompressor()
+    lzb16 = _get_lzb16()
+    items: List[Dict[str, object]] = []
+    report_entries: List[dict] = []
+    patched_hashes: Dict[int, bytes] = {}
+    gfx_total = 0
+    gfx_patched = 0
+
+    def _parse_exports(container) -> List[str]:
+        out_names: List[str] = []
+        for t in container.tags:
+            if t.code != TAG_EXPORT_ASSETS or len(t.raw_payload) < 2:
+                continue
+            pl = t.raw_payload
+            cnt = struct.unpack_from("<H", pl, 0)[0]
+            pos = 2
+            for _ in range(cnt):
+                if pos + 2 > len(pl):
+                    break
+                pos += 2
+                end = pl.find(b"\x00", pos)
+                if end == -1:
+                    break
+                out_names.append(pl[pos:end].decode("ascii", errors="replace"))
+                pos = end + 1
+        return out_names
+
+    for idx, e in enumerate(entries):
+        ext = get_rage_ext(e.file_ext_id, hdr.platform_char)
+        if ext != "gfx":
+            if not e.is_encrypted and e.is_resource:
+                raw_slice = archive_bytes[e.offset : e.offset + e.on_disk_size]
+                items.append({
+                    "file_hash": e.file_hash,
+                    "file_ext_id": e.file_ext_id,
+                    "is_resource": True,
+                    "orig_q2": e.q2,
+                    "orig_cfg": e.encryption_config,
+                    "is_signature_protected": e.is_signature_protected,
+                    "compressor_id": e.compressor_id,
+                    "raw_passthrough": True,
+                    "data": raw_slice,
+                })
+            else:
+                payload = open_rpf8_entry(archive_bytes, e, key_cache=key_cache, ooz=ooz, lzb16=lzb16)
+                items.append({
+                    "file_hash": e.file_hash,
+                    "file_ext_id": e.file_ext_id,
+                    "is_resource": e.is_resource,
+                    "orig_q2": e.q2,
+                    "data": payload,
+                    "compressor_id": compress if not e.is_directory else 0,
+                })
+            continue
+
+        gfx_total += 1
+        orig_gfx = open_rpf8_entry(archive_bytes, e, key_cache=key_cache, ooz=ooz, lzb16=lzb16)
+        cont = plugin.unpack(orig_gfx)
+        n75 = sum(1 for t in cont.tags if t.code == TAG_DEFINE_FONT_3)
+        n1005 = sum(1 for t in cont.tags if t.code == TAG_DEFINE_COMPACTED_FONT)
+        exports = _parse_exports(cont)
+
+        if n75 > 0 or n1005 > 0:
+            font_names = [parse_compacted_font_header(t.raw_payload)[1] for t in cont.tags if t.code == TAG_DEFINE_COMPACTED_FONT]
+            cont = plugin.inject_glyphs(cont, glyphs, codepoint_range=codepoint_ranges, metrics=metrics)
+            new_gfx = plugin.repack(cont)
+            errs = plugin.validate_structure(new_gfx, orig_raw=orig_gfx)
+            if errs:
+                raise RuntimeError(f"Patched GFX validation failed for 0x{e.file_hash:08x}: {errs}")
+            patched_hashes[e.file_hash] = new_gfx
+            gfx_patched += 1
+            items.append({
+                "file_hash": e.file_hash,
+                "file_ext_id": e.file_ext_id,
+                "is_resource": e.is_resource,
+                "orig_q2": e.q2,
+                "data": new_gfx,
+                "compressor_id": compress,
+            })
+            report_entries.append({
+                "index": idx,
+                "hash": f"0x{e.file_hash:08x}",
+                "status": "patched",
+                "orig_bytes": len(orig_gfx),
+                "new_bytes": len(new_gfx),
+                "orig_tag75": n75,
+                "orig_tag1005": n1005,
+                "new_tag75": n75 + n1005,
+                "font_names": font_names[:5],
+                "exports_count": len(exports),
+                "exports_sample": exports[:6],
+                "validate_errors": errs,
+            })
+        else:
+            items.append({
+                "file_hash": e.file_hash,
+                "file_ext_id": e.file_ext_id,
+                "is_resource": e.is_resource,
+                "orig_q2": e.q2,
+                "data": orig_gfx,
+                "compressor_id": compress,
+            })
+            report_entries.append({
+                "index": idx,
+                "hash": f"0x{e.file_hash:08x}",
+                "status": "untouched",
+                "orig_bytes": len(orig_gfx),
+                "new_bytes": len(orig_gfx),
+                "orig_tag75": 0,
+                "orig_tag1005": 0,
+                "exports_count": len(exports),
+            })
+
+    rebuilt = build_rpf8(items, platform_id=hdr.platform_id, names_bytes=names, compress=compress)
+    out_rpf_path.parent.mkdir(parents=True, exist_ok=True)
+    out_rpf_path.write_bytes(rebuilt)
+
+    # Mandatory round-trip verification of rebuilt archive and every .gfx entry
+    rhdr = parse_rpf8_header(rebuilt)
+    rentries = parse_rpf8_entries(rebuilt[0x110 : 0x110 + rhdr.entry_count * RPF8_ENTRY_LEN], rhdr.entry_count)
+    verify_ok, verify_stats = verify_rpf8_entries(rentries, len(rebuilt))
+    reopen_gfx_ok = 0
+    reopen_gfx_fail: List[dict] = []
+    for re_ent in rentries:
+        if get_rage_ext(re_ent.file_ext_id, rhdr.platform_char) != "gfx":
+            continue
+        data_rt = open_rpf8_entry(rebuilt, re_ent, ooz=ooz, lzb16=lzb16)
+        errs_rt = plugin.validate_structure(data_rt)
+        if errs_rt:
+            reopen_gfx_fail.append({"hash": f"0x{re_ent.file_hash:08x}", "errors": errs_rt})
+        elif re_ent.file_hash in patched_hashes and data_rt != patched_hashes[re_ent.file_hash]:
+            reopen_gfx_fail.append({"hash": f"0x{re_ent.file_hash:08x}", "errors": ["byte_mismatch"]})
+        else:
+            reopen_gfx_ok += 1
+
+    return {
+        "input": str(orig_rpf_path),
+        "output": str(out_rpf_path),
+        "output_bytes": len(rebuilt),
+        "output_sha256": hashlib.sha256(rebuilt).hexdigest(),
+        "glyph_count": len(glyphs),
+        "metrics": list(metrics),
+        "entries_total": len(entries),
+        "gfx_total": gfx_total,
+        "gfx_patched": gfx_patched,
+        "verify_ok": verify_ok,
+        "verify_stats": verify_stats,
+        "reopen_gfx_ok": reopen_gfx_ok,
+        "reopen_gfx_fail": reopen_gfx_fail,
+        "entries": report_entries,
+    }
+
+
+def _cmd_patch_fonts(args: argparse.Namespace) -> int:
+    kc = load_tfit_cache(Path(args.key_cache)) if args.key_cache else None
+    rep = patch_rpf8_fonts(
+        Path(args.rpf),
+        Path(args.out),
+        Path(args.ttf),
+        key_cache=kc,
+        compress=int(args.compress),
+    )
+    print(json.dumps(rep, indent=2, ensure_ascii=False))
+    return 0 if (rep["verify_ok"] and not rep["reopen_gfx_fail"]) else 1
+
+
 def _cmd_inspect(args: argparse.Namespace) -> int:
     rpf_path = Path(args.rpf)
     data = rpf_path.read_bytes()
@@ -1098,6 +1328,14 @@ def main() -> int:
 
     sp_ooz = sub.add_parser("check-ooz", help="Verify libooz.so loads via ctypes")
     sp_ooz.set_defaults(func=lambda _a: (print(f"OK: {OozDecompressor().path}"), 0)[1])
+
+    sp_pf = sub.add_parser("patch-fonts", help="Scan all .gfx entries in an RPF8 archive, inject Arabic glyphs, and rebuild unencrypted (0x00ff)")
+    sp_pf.add_argument("rpf", help="Input .rpf archive")
+    sp_pf.add_argument("--out", required=True, help="Output unencrypted .rpf path")
+    sp_pf.add_argument("--ttf", required=True, help="Source Arabic TTF/OTF font file")
+    sp_pf.add_argument("--key-cache", default="", help="Path to TFIT key cache JSON (if input is encrypted)")
+    sp_pf.add_argument("--compress", type=int, default=1, choices=(0, 1), help="0=store, 1=zlib deflate (-15)")
+    sp_pf.set_defaults(func=_cmd_patch_fonts)
 
     args = ap.parse_args()
     return int(args.func(args))

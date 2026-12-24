@@ -25,17 +25,24 @@ def parse_compacted_font_header(payload: bytes) -> tuple[int, str]:
     if len(payload) < 4:
         raise ValueError(f"Tag 1005 payload too short: {len(payload)} bytes")
     font_id = struct.unpack_from("<H", payload, 0)[0]
+    # Primary Scaleform format: u16 font_id followed immediately by null-terminated UTF-8/ASCII font name
+    nul = payload.find(b"\x00", 2)
+    if nul > 2:
+        cand = payload[2:nul]
+        if all(32 <= b < 127 for b in cand):
+            return font_id, cand.decode("ascii")
+    # Alternate length-prefixed format: u16 font_id, u8 name_len, name[name_len]
     name_len = payload[2]
-    if 3 + name_len <= len(payload):
+    if 0 < name_len and 3 + name_len <= len(payload):
         raw_name = payload[3 : 3 + name_len]
-        if raw_name and all(32 <= b < 127 for b in raw_name):
+        if all(32 <= b < 127 for b in raw_name):
             return font_id, raw_name.decode("ascii")
-    # Alternate Scaleform variant: u16 font_id, u8 flags, u8 name_len, name[name_len]
+    # Alternate variant: u16 font_id, u8 flags, u8 name_len, name[name_len]
     if len(payload) >= 5:
         alt_len = payload[3]
-        if 4 + alt_len <= len(payload):
+        if 0 < alt_len and 4 + alt_len <= len(payload):
             raw_alt = payload[4 : 4 + alt_len]
-            if raw_alt and all(32 <= b < 127 for b in raw_alt):
+            if all(32 <= b < 127 for b in raw_alt):
                 return font_id, raw_alt.decode("ascii")
     return font_id, f"font_{font_id}"
 

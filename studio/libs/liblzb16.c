@@ -1,29 +1,29 @@
 /* Generic Oodle LZB16 (0x8c 0x02) clean-room block decompressor.
- * Zero hardcoded game identifiers. Matches standard LZB16 LZ-family encoding:
- *   - token byte t: high nibble = literal run (15 -> extend with 0xFF chain),
- *     low nibble = match len - 4 (if m == 0x7F extend length after offset,
- *     if m >= 0x80 short-offset path).
- *   - offset encoded as 16-bit LE back-distance (clamped safely on EOF).
+ * Zero hardcoded game identifiers. Matches Oodle LZB16 token stream layout:
+ *   - tok = (match_nibble << 4) | lit_nibble
+ *   - lit == 0x0F -> extend literal run with 0xFF chain
+ *   - mlen < 0x0F -> 16-bit LE distance, match length = mlen + 4
+ *   - mlen == 0x0F -> read byte m:
+ *       * m >= 0x80: short offset (m & 7, or 8 if 0), len = ((m >> 3) & 0x0F) + 2
+ *       * m == 0x7F: 16-bit LE distance, extended 0xFF chain after offset (+ 22 + 0x7F)
+ *       * m <  0x7F: 16-bit LE distance, match length = 22 + m
  */
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
 
-static int read_extra_len(const uint8_t *src, size_t src_len, size_t *pos_io, size_t *out_add) {
+static void read_ext_chain(const uint8_t *src, size_t src_len, size_t *pos_io, size_t *val_io) {
     size_t pos = *pos_io;
-    size_t add = 0;
+    size_t val = *val_io;
     while (pos < src_len) {
         uint8_t b = src[pos++];
-        add += b;
+        val += b;
         if (b != 0xFFu) {
-            *pos_io = pos;
-            *out_add = add;
-            return 0;
+            break;
         }
     }
     *pos_io = pos;
-    *out_add = add;
-    return -1;
+    *val_io = val;
 }
 
 int lzb16_decompress_block(const uint8_t *src, size_t src_len,
@@ -33,87 +33,59 @@ int lzb16_decompress_block(const uint8_t *src, size_t src_len,
 
     while (ip < src_len && op < dst_len) {
         uint8_t tok = src[ip++];
+        size_t lit = (size_t)(tok & 0x0Fu);
+        size_t mlen = (size_t)(tok >> 4);
 
-        /* Check extended-literal vs standard literal+match token */
-        if (tok >= 0x80u) {
-            /* Short match: m = tok & 0x7F */
-            size_t match_len;
-            size_t dist;
-            if ((tok & 0x78u) == 0x78u) {
-                /* Escape/long literal run (0xF8..0xFF) or special short copy */
-                size_t lit_len = (size_t)(tok & 0x07u);
-                if (lit_len == 7u) {
-                    size_t extra = 0;
-                    if (ip < src_len) {
-                        lit_len += src[ip++];
-                        if (lit_len == 7u + 255u) {
-                            read_extra_len(src, src_len, &ip, &extra);
-                            lit_len += extra;
-                        }
-                    }
-                }
-                if (ip + lit_len > src_len) lit_len = src_len - ip;
-                if (op + lit_len > dst_len) lit_len = dst_len - op;
-                if (lit_len > 0) {
-                    memcpy(dst + op, src + ip, lit_len);
-                    ip += lit_len;
-                    op += lit_len;
-                }
-                continue;
-            }
-            /* Short offset encoding: 3-bit low offset + 1 extra byte or 8-byte step */
-            size_t low = (size_t)(tok & 0x07u);
-            match_len = (size_t)((tok >> 3) & 0x0Fu) + 3u;
-            if (ip >= src_len) {
-                break;
-            }
-            dist = ((size_t)src[ip++] << 3) | (low ? low : 8u);
-            if (dist == 0 || dist > op) {
-                return -2;
-            }
-            if (op + match_len > dst_len) match_len = dst_len - op;
-            for (size_t k = 0; k < match_len; ++k) {
-                dst[op] = dst[op - dist];
-                op++;
-            }
-            continue;
+        if (lit == 0x0Fu) {
+            read_ext_chain(src, src_len, &ip, &lit);
         }
-
-        /* tok < 0x80: high 4 bits? Standard LZB16 split */
-        size_t lit_len = (size_t)(tok >> 4);
-        size_t match_len = (size_t)(tok & 0x0Fu);
-        if (lit_len == 0x0Fu) {
-            size_t extra = 0;
-            read_extra_len(src, src_len, &ip, &extra);
-            lit_len += extra;
-        }
-        if (lit_len > 0) {
-            if (ip + lit_len > src_len) lit_len = src_len - ip;
-            if (op + lit_len > dst_len) lit_len = dst_len - op;
-            memcpy(dst + op, src + ip, lit_len);
-            ip += lit_len;
-            op += lit_len;
+        if (lit > 0) {
+            size_t take = lit;
+            if (ip + take > src_len) take = src_len - ip;
+            if (op + take > dst_len) take = dst_len - op;
+            if (take > 0) {
+                memcpy(dst + op, src + ip, take);
+                ip += take;
+                op += take;
+            }
         }
         if (op >= dst_len || ip >= src_len) {
             break;
         }
 
-        if (ip + 2 > src_len) {
-            break;
+        size_t dist = 0;
+        if (mlen == 0x0Fu) {
+            uint8_t m = src[ip++];
+            if (m >= 0x80u) {
+                size_t low = (size_t)(m & 0x07u);
+                dist = low ? low : 8u;
+                mlen = (size_t)((m >> 3) & 0x0Fu) + 2u;
+            } else if (m == 0x7Fu) {
+                if (ip + 2 > src_len) break;
+                dist = (size_t)src[ip] | ((size_t)src[ip + 1] << 8);
+                ip += 2;
+                mlen = 22u + 0x7Fu;
+                read_ext_chain(src, src_len, &ip, &mlen);
+            } else {
+                if (ip + 2 > src_len) break;
+                dist = (size_t)src[ip] | ((size_t)src[ip + 1] << 8);
+                ip += 2;
+                mlen = 22u + (size_t)m;
+            }
+        } else {
+            if (ip + 2 > src_len) break;
+            dist = (size_t)src[ip] | ((size_t)src[ip + 1] << 8);
+            ip += 2;
+            mlen += 4u;
         }
-        size_t dist = (size_t)src[ip] | ((size_t)src[ip + 1] << 8);
-        ip += 2;
+
         if (dist == 0 || dist > op) {
-            return -3;
+            return -2;
         }
-        if (match_len == 0x0Fu) {
-            size_t extra = 0;
-            read_extra_len(src, src_len, &ip, &extra);
-            match_len += extra;
+        if (op + mlen > dst_len) {
+            mlen = dst_len - op;
         }
-        match_len += 4u;
-        if (op + match_len > dst_len) match_len = dst_len - op;
-        for (size_t k = 0; k < match_len; ++k) {
+        for (size_t k = 0; k < mlen; ++k) {
             dst[op] = dst[op - dist];
             op++;
         }
