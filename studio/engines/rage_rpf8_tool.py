@@ -31,6 +31,16 @@ DEFAULT_LIBOOZ_PATHS = (
     REPO_ROOT / "studio" / "libs" / "libooz.so",
     Path.home() / ".local" / "lib" / "libooz.so",
 )
+DEFAULT_LIBLZB16_PATHS = (
+    REPO_ROOT / "studio" / "libs" / "liblzb16.so",
+    Path.home() / ".local" / "lib" / "liblzb16.so",
+)
+DEFAULT_LIBTFIT_PATHS = (
+    REPO_ROOT / "studio" / "libs" / "libtfit.so",
+    Path.home() / ".local" / "lib" / "libtfit.so",
+)
+
+OODLE_QUANTUM_MAX = 0x40000
 
 RPF8_MAGIC = b"8FPR"  # 0x52504638 little-endian ('RPF8')
 RPF8_RSA_SIG_LEN = 0x100
@@ -326,13 +336,273 @@ def decompress_entry_data(raw: bytes, compressor_id: int, out_size: int, ooz: Op
     if compressor_id == 1:
         return zlib.decompress(raw, -15)
     if compressor_id == 2:
-        if ooz is None:
-            ooz = OozDecompressor()
-        return ooz.decompress(raw, out_size)
+        return _decompress_oodle_framed(raw, out_size, ooz=ooz)
     raise ValueError(f"Unsupported RPF8 compressor_id={compressor_id}")
 
 
+# ─────────────────────────── LZB16 (0x8c 0x02) Wrapper + Fallback ───────────────────────────
+
+def lzb16_decompress_py(src: bytes, dst_size: int) -> bytes:
+    """Pure-Python clean-room fallback for Oodle LZB16 (0x8c 0x02) streams."""
+    src_len = len(src)
+    dst = bytearray()
+    ip = 0
+
+    def _read_extra(cur_ip: int) -> Tuple[int, int]:
+        add = 0
+        while cur_ip < src_len:
+            b = src[cur_ip]
+            cur_ip += 1
+            add += b
+            if b != 0xFF:
+                break
+        return add, cur_ip
+
+    while ip < src_len and len(dst) < dst_size:
+        tok = src[ip]
+        ip += 1
+        if tok >= 0x80:
+            if (tok & 0x78) == 0x78:
+                lit_len = tok & 0x07
+                if lit_len == 7 and ip < src_len:
+                    b = src[ip]
+                    ip += 1
+                    lit_len += b
+                    if b == 0xFF:
+                        extra, ip = _read_extra(ip)
+                        lit_len += extra
+                take = min(lit_len, src_len - ip, dst_size - len(dst))
+                if take > 0:
+                    dst.extend(src[ip : ip + take])
+                    ip += take
+                continue
+            low = tok & 0x07
+            mlen = ((tok >> 3) & 0x0F) + 3
+            if ip >= src_len:
+                break
+            dist = (src[ip] << 3) | (low if low else 8)
+            ip += 1
+            if dist <= 0 or dist > len(dst):
+                raise RuntimeError(f"LZB16 invalid short distance {dist} at op={len(dst)}")
+            take = min(mlen, dst_size - len(dst))
+            for _ in range(take):
+                dst.append(dst[-dist])
+            continue
+
+        lit_len = tok >> 4
+        mlen = tok & 0x0F
+        if lit_len == 0x0F:
+            extra, ip = _read_extra(ip)
+            lit_len += extra
+        if lit_len > 0:
+            take = min(lit_len, src_len - ip, dst_size - len(dst))
+            dst.extend(src[ip : ip + take])
+            ip += take
+        if len(dst) >= dst_size or ip + 2 > src_len:
+            break
+        dist = src[ip] | (src[ip + 1] << 8)
+        ip += 2
+        if dist <= 0 or dist > len(dst):
+            raise RuntimeError(f"LZB16 invalid distance {dist} at op={len(dst)}")
+        if mlen == 0x0F:
+            extra, ip = _read_extra(ip)
+            mlen += extra
+        mlen += 4
+        take = min(mlen, dst_size - len(dst))
+        for _ in range(take):
+            dst.append(dst[-dist])
+    return bytes(dst)
+
+
+class Lzb16Decompressor:
+    """ctypes wrapper for studio/libs/liblzb16.so with pure-Python fallback."""
+
+    def __init__(self, so_path: Optional[Path] = None) -> None:
+        self._fn = None
+        self.path: Optional[Path] = None
+        cands = (Path(so_path),) if so_path is not None else DEFAULT_LIBLZB16_PATHS
+        for cand in cands:
+            if cand.is_file():
+                try:
+                    lib = ctypes.CDLL(str(cand))
+                    fn = lib.lzb16_decompress_block
+                    fn.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.c_size_t]
+                    fn.restype = ctypes.c_int
+                    self._fn = fn
+                    self._lib = lib
+                    self.path = cand
+                    break
+                except OSError:
+                    continue
+
+    def decompress(self, src: bytes, dst_size: int) -> bytes:
+        if dst_size <= 0:
+            return b""
+        if self._fn is not None:
+            dst = ctypes.create_string_buffer(dst_size + 64)
+            src_buf = ctypes.create_string_buffer(src, len(src))
+            ret = self._fn(src_buf, len(src), dst, dst_size)
+            if ret >= 0:
+                return dst.raw[:ret]
+        return lzb16_decompress_py(src, dst_size)
+
+
+_DEFAULT_LZB16: Optional[Lzb16Decompressor] = None
+
+
+def _get_lzb16() -> Lzb16Decompressor:
+    global _DEFAULT_LZB16
+    if _DEFAULT_LZB16 is None:
+        _DEFAULT_LZB16 = Lzb16Decompressor()
+    return _DEFAULT_LZB16
+
+
+def _decompress_oodle_framed(
+    raw: bytes,
+    out_size: int,
+    ooz: Optional[OozDecompressor] = None,
+    lzb16: Optional[Lzb16Decompressor] = None,
+) -> bytes:
+    """Decompress single-quantum or multi-quantum Oodle streams (Kraken 0x8c06, LZB16 0x8c02, Raw 0xcc06)."""
+    if out_size <= 0:
+        return b""
+    if len(raw) < 2:
+        raise RuntimeError(f"Oodle stream truncated: {len(raw)} bytes")
+
+    # Fast path: single-quantum direct call for <= 0x40000 outputs
+    hdr2 = raw[:2]
+    if hdr2 == b"\xcc\x06":
+        # Uncompressed framed quantum: skip 6-byte Oodle quantum header when present
+        if len(raw) >= 6:
+            ql = (raw[2] << 16) | (raw[3] << 8) | raw[4]
+            if 0 < ql <= len(raw) - 6 and out_size <= OODLE_QUANTUM_MAX:
+                return raw[6 : 6 + min(ql, out_size)]
+        return raw[:out_size]
+
+    if hdr2 == b"\x8c\x02":
+        # Oodle LZB16: decompress per quantum if multi-quantum, else direct
+        dec = lzb16 or _get_lzb16()
+        if out_size <= OODLE_QUANTUM_MAX:
+            if len(raw) >= 6:
+                ql = (raw[2] << 16) | (raw[3] << 8) | raw[4]
+                if 0 < ql <= len(raw) - 6 and (raw[5] & 0x01) == 0:
+                    return dec.decompress(raw[6 : 6 + ql], out_size)
+            return dec.decompress(raw, out_size)
+
+    if ooz is None:
+        ooz = OozDecompressor()
+
+    # Exact single-quantum Oodle framed slice: total bytes = 6 + ql (strips 16-byte RPF8 tail padding)
+    if out_size <= OODLE_QUANTUM_MAX and len(raw) >= 6 and raw[0] == 0x8C:
+        ql = (raw[2] << 16) | (raw[3] << 8) | raw[4]
+        if 0 < ql and 6 + ql <= len(raw):
+            try:
+                return ooz.decompress(raw[: 6 + ql], out_size)
+            except RuntimeError:
+                pass
+
+    # Try single-shot libooz fallback
+    if out_size <= OODLE_QUANTUM_MAX:
+        try:
+            return ooz.decompress(raw, out_size)
+        except RuntimeError:
+            pass
+
+    # Multi-quantum framed stream walker (0x40000 uncompressed quantum stride; header = 6 bytes, pos += ql + 6)
+    out = bytearray()
+    pos = 0
+    while len(out) < out_size and pos + 2 <= len(raw):
+        want = min(OODLE_QUANTUM_MAX, out_size - len(out))
+        b0, b1 = raw[pos], raw[pos + 1]
+        if (b0, b1) == (0xCC, 0x06):
+            # Uncompressed block quantum
+            payload_start = pos + 6 if pos + 6 <= len(raw) else pos + 2
+            take = min(want, len(raw) - payload_start)
+            out.extend(raw[payload_start : payload_start + take])
+            pos = payload_start + take
+            continue
+        if b0 == 0x8C and pos + 6 <= len(raw):
+            # Read 24-bit big-endian compressed quantum length from bytes [2..4] (exact frame size = ql + 6)
+            ql = (raw[pos + 2] << 16) | (raw[pos + 3] << 8) | raw[pos + 4]
+            if 0 < ql and pos + 6 + ql <= len(raw):
+                chunk = raw[pos : pos + 6 + ql]
+                if b1 == 0x02:
+                    dec = lzb16 or _get_lzb16()
+                    out.extend(dec.decompress(raw[pos + 6 : pos + 6 + ql], want))
+                else:
+                    out.extend(ooz.decompress(chunk, want))
+                pos += ql + 6
+                continue
+        # Fallback: pass remaining slice directly to ooz
+        out.extend(ooz.decompress(raw[pos:], want))
+        break
+    if len(out) != out_size:
+        raise RuntimeError(f"Oodle multi-quantum size mismatch: got {len(out)}, expected {out_size}")
+    return bytes(out)
+
+
 # ─────────────────────────── TFIT v1 (PS4/Orbis) Cipher ───────────────────────────
+
+class _TfitNativeLib:
+    """Optional ctypes accelerator for studio/libs/libtfit.so."""
+
+    def __init__(self) -> None:
+        self._fn = None
+        for cand in DEFAULT_LIBTFIT_PATHS:
+            if cand.is_file():
+                try:
+                    lib = ctypes.CDLL(str(cand))
+                    fn = lib.tfit_cbc_decrypt
+                    fn.argtypes = [
+                        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_size_t,
+                        ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p,
+                    ]
+                    fn.restype = None
+                    self._fn = fn
+                    self._lib = lib
+                    self.path = cand
+                    break
+                except OSError:
+                    continue
+
+    def cbc_decrypt(self, data: bytes, rk_raw: bytes, tbl_raw: bytes, iv16: bytes) -> Optional[bytes]:
+        if self._fn is None or not data:
+            return None
+        dst = ctypes.create_string_buffer(len(data))
+        self._fn(data, dst, len(data), rk_raw, tbl_raw, iv16)
+        return dst.raw[: len(data)]
+
+
+_TFIT_NATIVE: Optional[_TfitNativeLib] = None
+
+
+def _get_tfit_native() -> _TfitNativeLib:
+    global _TFIT_NATIVE
+    if _TFIT_NATIVE is None:
+        _TFIT_NATIVE = _TfitNativeLib()
+    return _TFIT_NATIVE
+
+
+def prepare_tfit_material(key_cache: dict, key_id: int) -> Tuple[List[Tuple[int, int, int, int]], List[List[Tuple[int, ...]]], bytes, bytes, bytes]:
+    """Resolve (round_keys_17, tables_17, iv16, rk_raw, tbl_raw) for a given key_id from cache."""
+    tag = key_id
+    if tag >= 163 and tag == 0xC0:
+        tag = 163
+    keys_b64 = key_cache.get("keys_b64", {})
+    tbls_b64 = key_cache.get("tables_b64")
+    iv_b64 = key_cache.get("iv_b64")
+    if not (tbls_b64 and iv_b64 and str(tag) in keys_b64):
+        raise KeyError(f"Missing TFIT key material for key_id=0x{key_id:04x}")
+    iv = base64.b64decode(iv_b64)
+    key_raw = base64.b64decode(keys_b64[str(tag)])
+    rk_raw = key_raw[16 : 16 + 17 * 16]  # skip key[0], take keys[1..17]
+    round_keys = [struct.unpack_from("<IIII", rk_raw, r * 16) for r in range(17)]
+    tbl_raw = base64.b64decode(tbls_b64)
+    tables_17 = [
+        [struct.unpack_from("<256I", tbl_raw, (r * 16 + j) * 1024) for j in range(16)]
+        for r in range(17)
+    ]
+    return round_keys, tables_17, iv, rk_raw, tbl_raw
 
 def tfit_decrypt_block(
     block16: bytes,
@@ -369,8 +639,15 @@ def tfit_cbc_decrypt(
     round_keys_17: List[Tuple[int, int, int, int]],
     tables_17: List[List[Tuple[int, ...]]],
     iv16: bytes,
+    *,
+    rk_raw: Optional[bytes] = None,
+    tbl_raw: Optional[bytes] = None,
 ) -> bytes:
     """TFIT v1 CBC decryption for complete 16-byte blocks (trailing bytes preserved)."""
+    if rk_raw is not None and tbl_raw is not None:
+        nat = _get_tfit_native().cbc_decrypt(data, rk_raw, tbl_raw, iv16)
+        if nat is not None:
+            return nat
     n_blocks = len(data) // 16
     out = bytearray(len(data))
     prev = iv16
@@ -385,6 +662,253 @@ def tfit_cbc_decrypt(
     if rem:
         out[n_blocks * 16 :] = data[n_blocks * 16 :]
     return bytes(out)
+
+
+def tfit_cbc_decrypt_strided(
+    data: bytes,
+    config: int,
+    round_keys_17: List[Tuple[int, int, int, int]],
+    tables_17: List[List[Tuple[int, ...]]],
+    iv16: bytes,
+    *,
+    rk_raw: Optional[bytes] = None,
+    tbl_raw: Optional[bytes] = None,
+    chunk_size: int = 0,
+) -> bytes:
+    """Decrypt RPF8 strided-encrypted entry payload, chaining IV across consecutive ranges.
+
+    Matches rage::AES::UnpackConfig / Swage StridedCipher (do NOT reset IV between ranges).
+    """
+    ranges = unpack_rpf8_strided_ranges(config, len(data), chunk_size=chunk_size)
+    if not ranges:
+        return data
+    out = bytearray(data)
+    cur_iv = iv16
+    for start, end in ranges:
+        blk_len = ((end - start) // 16) * 16
+        if blk_len <= 0:
+            continue
+        ct = bytes(out[start : start + blk_len])
+        pt = tfit_cbc_decrypt(ct, round_keys_17, tables_17, cur_iv, rk_raw=rk_raw, tbl_raw=tbl_raw)
+        out[start : start + blk_len] = pt
+        # Chain IV across strided ranges (last 16 bytes of ciphertext)
+        cur_iv = ct[-16:]
+    return bytes(out)
+
+
+def open_rpf8_entry(
+    archive_bytes: bytes,
+    entry: RPF8Entry,
+    key_cache: Optional[dict] = None,
+    *,
+    ooz: Optional[OozDecompressor] = None,
+    lzb16: Optional[Lzb16Decompressor] = None,
+) -> bytes:
+    """Unified generic RPF8 entry reader: extract slice -> TFIT strided decrypt -> decompress."""
+    if entry.is_directory:
+        return b""
+    start = entry.offset
+    end = start + entry.on_disk_size
+    raw = archive_bytes[start:end]
+    if entry.is_encrypted:
+        if key_cache is None:
+            raise KeyError(f"Entry 0x{entry.file_hash:08x} is encrypted (key=0x{entry.encryption_key_id:02x}) but no key_cache given")
+        rk, tbls, iv, rk_raw, tbl_raw = prepare_tfit_material(key_cache, entry.encryption_key_id)
+        if entry.encryption_config == 0:
+            raw = tfit_cbc_decrypt(raw, rk, tbls, iv, rk_raw=rk_raw, tbl_raw=tbl_raw)
+        else:
+            raw = tfit_cbc_decrypt_strided(raw, entry.encryption_config, rk, tbls, iv, rk_raw=rk_raw, tbl_raw=tbl_raw)
+
+    out_size = entry.size
+    if entry.compressor_id == 2:
+        return _decompress_oodle_framed(raw, out_size, ooz=ooz, lzb16=lzb16)
+    return decompress_entry_data(raw, entry.compressor_id, out_size, ooz=ooz)
+
+
+# ─────────────────────────── Unencrypted RPF8 Builder / Repacker (0x00ff) ───────────────────────────
+
+def _align_up(n: int, align: int) -> int:
+    return (n + (align - 1)) & ~(align - 1)
+
+
+def pack_rpf8_entry(
+    *,
+    file_hash: int,
+    file_ext_id: int,
+    is_resource: bool,
+    offset: int,
+    on_disk_size: int,
+    compressor_id: int,
+    uncompressed_size: int,
+    orig_q2: int = 0,
+    is_signature_protected: bool = False,
+) -> RPF8Entry:
+    """Construct an unencrypted (key=0xFF, cfg=0x00) RPF8Entry preserving metadata/resource phys size."""
+    if offset % 16 != 0 or on_disk_size % 16 != 0:
+        raise ValueError(f"RPF8 offset/size must be 16-byte aligned (off={offset}, disk={on_disk_size})")
+    q0 = (
+        (file_hash & 0xFFFFFFFF)
+        | (0x00 << 32)  # encryption_config = 0
+        | (0xFF << 40)  # encryption_key_id = 0xFF (unencrypted)
+        | ((file_ext_id & 0xFF) << 48)
+        | ((1 if is_resource else 0) << 56)
+        | ((1 if is_signature_protected else 0) << 57)
+    )
+    q1 = (
+        ((on_disk_size >> 4) & 0xFFFFFFF)
+        | (((offset >> 4) & 0x7FFFFFFF) << 28)
+        | ((compressor_id & 0x1F) << 59)
+    )
+    if is_resource:
+        # Preserve original physical size in upper 32 bits and adjust virtual size only
+        orig_phys = (orig_q2 >> 32) & 0xFFFFFFF0
+        orig_low_flags = orig_q2 & 0xF
+        orig_hi_flags = (orig_q2 >> 32) & 0xF
+        new_virt = max(0, uncompressed_size - orig_phys)
+        if new_virt & 0xF:
+            new_virt = _align_up(new_virt, 16)
+        q2 = (new_virt & 0xFFFFFFF0) | orig_low_flags | (((orig_phys & 0xFFFFFFF0) | orig_hi_flags) << 32)
+    else:
+        q2 = uncompressed_size
+    return RPF8Entry(q0, q1, q2)
+
+
+def build_rpf8(
+    items: List[Dict[str, object]],
+    *,
+    platform_id: int,
+    names_bytes: bytes = b"",
+    compress: int = 1,
+) -> bytes:
+    """Build an unencrypted RPF8 archive (decryption_tag=0x00ff, key=0xff, cfg=0x00).
+
+    Each item dict requires:
+      - file_hash (int)
+      - file_ext_id (int)
+      - data (bytes) — uncompressed payload (or raw bytes for directory)
+      - is_resource (bool, optional)
+      - orig_q2 (int, optional)
+      - compressor_id (int, optional: 0=store, 1=zlib raw deflate -15)
+    """
+    if compress not in (0, 1):
+        raise ValueError(f"build_rpf8 supports compress=0 (store) or 1 (zlib -15), got {compress}")
+
+    sorted_items = sorted(items, key=lambda x: int(x["file_hash"]) & 0xFFFFFFFF)
+    entry_count = len(sorted_items)
+    header_plus_sig = RPF8_HEADER_LEN + RPF8_RSA_SIG_LEN  # 0x110
+    data_start = _align_up(header_plus_sig + entry_count * RPF8_ENTRY_LEN, 16)
+
+    data_buf = bytearray()
+    entries: List[RPF8Entry] = []
+
+    for it in sorted_items:
+        fhash = int(it["file_hash"]) & 0xFFFFFFFF
+        ext_id = int(it["file_ext_id"]) & 0xFF
+        is_res = bool(it.get("is_resource", False))
+        orig_q2 = int(it.get("orig_q2", 0))
+        payload = bytes(it.get("data", b""))
+        is_dir = (ext_id == 0xFE)
+
+        if is_dir:
+            entries.append(pack_rpf8_entry(
+                file_hash=fhash,
+                file_ext_id=ext_id,
+                is_resource=False,
+                offset=0,
+                on_disk_size=0,
+                compressor_id=0,
+                uncompressed_size=0,
+            ))
+            continue
+
+        # Nested RPF archives require 2048-byte alignment; others 16-byte alignment
+        align = 2048 if ext_id == 0 else 16
+        cur_off = data_start + len(data_buf)
+        pad = _align_up(cur_off, align) - cur_off
+        if pad:
+            data_buf += b"\x00" * pad
+            cur_off += pad
+
+        use_comp = int(it.get("compressor_id", compress))
+        if use_comp == 1 and payload:
+            co = zlib.compressobj(level=6, method=zlib.DEFLATED, wbits=-15)
+            packed = co.compress(payload) + co.flush()
+            if len(packed) < len(payload):
+                comp_id = 1
+                stored = packed
+            else:
+                comp_id = 0
+                stored = payload
+        else:
+            comp_id = 0
+            stored = payload
+
+        padded_len = _align_up(len(stored), 16)
+        data_buf += stored
+        if padded_len > len(stored):
+            data_buf += b"\x00" * (padded_len - len(stored))
+
+        entries.append(pack_rpf8_entry(
+            file_hash=fhash,
+            file_ext_id=ext_id,
+            is_resource=is_res,
+            offset=cur_off,
+            on_disk_size=padded_len,
+            compressor_id=comp_id,
+            uncompressed_size=len(payload),
+            orig_q2=orig_q2,
+        ))
+
+    out = bytearray()
+    out += struct.pack("<4sIIHH", RPF8_MAGIC, entry_count, len(names_bytes), 0x00FF, platform_id & 0xFFFF)
+    out += b"\x00" * RPF8_RSA_SIG_LEN
+    for e in entries:
+        out += struct.pack("<QQQ", e.q0, e.q1, e.q2)
+    cur_end = len(out)
+    if cur_end < data_start:
+        out += b"\x00" * (data_start - cur_end)
+    out += data_buf
+    if names_bytes:
+        out += names_bytes
+    return bytes(out)
+
+
+def repack_rpf8(
+    orig_rpf_path: Path,
+    replacements_by_hash: Dict[int, bytes],
+    *,
+    key_cache: Optional[dict] = None,
+    compress: int = 1,
+    ooz: Optional[OozDecompressor] = None,
+    lzb16: Optional[Lzb16Decompressor] = None,
+) -> bytes:
+    """Decrypt/unpack an existing RPF8 archive, apply byte replacements by file_hash, and rebuild unencrypted (0x00ff)."""
+    archive_bytes = orig_rpf_path.read_bytes()
+    hdr = parse_rpf8_header(archive_bytes)
+    if hdr.is_plaintext:
+        ent_off = RPF8_HEADER_LEN + RPF8_RSA_SIG_LEN
+        entries = parse_rpf8_entries(archive_bytes[ent_off : ent_off + hdr.entry_count * RPF8_ENTRY_LEN], hdr.entry_count)
+        names = archive_bytes[len(archive_bytes) - hdr.names_length :] if hdr.names_length else b""
+    else:
+        if key_cache is None:
+            raise ValueError(f"Encrypted RPF8 requires key_cache (tag=0x{hdr.decryption_tag:04x})")
+        hdr, entries, names = decrypt_rpf8_tables_from_cache(orig_rpf_path, key_cache)
+
+    items: List[Dict[str, object]] = []
+    for e in entries:
+        if e.file_hash in replacements_by_hash:
+            payload = replacements_by_hash[e.file_hash]
+        else:
+            payload = open_rpf8_entry(archive_bytes, e, key_cache=key_cache, ooz=ooz, lzb16=lzb16)
+        items.append({
+            "file_hash": e.file_hash,
+            "file_ext_id": e.file_ext_id,
+            "is_resource": e.is_resource,
+            "orig_q2": e.q2,
+            "data": payload,
+            "compressor_id": compress if not e.is_directory else 0,
+        })
+    return build_rpf8(items, platform_id=hdr.platform_id, names_bytes=names, compress=compress)
 
 
 # ─────────────────────────── Generic Key/Table Scanner ───────────────────────────

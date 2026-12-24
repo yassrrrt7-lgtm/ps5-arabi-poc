@@ -10,6 +10,8 @@ __pycache__/
 *.pak
 *.ipk
 *.tmp
+*.so
+hub_games/
 workspace/*_test/
 workspace/dumps/
 inbox/
