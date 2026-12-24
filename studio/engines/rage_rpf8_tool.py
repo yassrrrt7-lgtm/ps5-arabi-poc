@@ -465,8 +465,8 @@ def _decompress_oodle_framed(
 
     # Fast path: single-quantum direct call for <= 0x40000 outputs
     hdr2 = raw[:2]
-    if hdr2 == b"\xcc\x06":
-        # Uncompressed Oodle quantum: 2-byte header (cc 06) followed directly by raw bytes
+    if hdr2 in (b"\xcc\x06", b"\xcc\x02"):
+        # Uncompressed Oodle quantum: 2-byte header (cc 06 / cc 02) followed directly by raw bytes
         if len(raw) >= 2 + out_size:
             return raw[2 : 2 + out_size]
         return raw[:out_size]
@@ -1185,34 +1185,51 @@ def patch_rpf8_fonts(
         exports = _parse_exports(cont)
 
         if n75 > 0 or n1005 > 0:
-            font_names = [parse_compacted_font_header(t.raw_payload)[1] for t in cont.tags if t.code == TAG_DEFINE_COMPACTED_FONT]
             cont = plugin.inject_glyphs(cont, glyphs, codepoint_range=codepoint_ranges, metrics=metrics)
-            new_gfx = plugin.repack(cont)
-            errs = plugin.validate_structure(new_gfx, orig_raw=orig_gfx)
-            if errs:
-                raise RuntimeError(f"Patched GFX validation failed for 0x{e.file_hash:08x}: {errs}")
-            patched_hashes[e.file_hash] = new_gfx
-            gfx_patched += 1
-            items.append({
-                "file_hash": e.file_hash,
-                "file_ext_id": e.file_ext_id,
-                "is_resource": e.is_resource,
-                "orig_q2": e.q2,
-                "data": new_gfx,
-                "compressor_id": compress,
-            })
+            details = getattr(plugin, "last_patch_details", [])
+            patched_list = [d for d in details if d.get("action") in ("patched", "patched_df3")]
+            kept_list = [d for d in details if d.get("action") == "kept_orig"]
+            if patched_list:
+                new_gfx = plugin.repack(cont)
+                errs = plugin.validate_structure(new_gfx, orig_raw=orig_gfx)
+                if errs:
+                    raise RuntimeError(f"Patched GFX validation failed for 0x{e.file_hash:08x}: {errs}")
+                patched_hashes[e.file_hash] = new_gfx
+                gfx_patched += 1
+                items.append({
+                    "file_hash": e.file_hash,
+                    "file_ext_id": e.file_ext_id,
+                    "is_resource": e.is_resource,
+                    "orig_q2": e.q2,
+                    "data": new_gfx,
+                    "compressor_id": compress,
+                })
+                status = "patched"
+            else:
+                new_gfx = orig_gfx
+                errs = []
+                items.append({
+                    "file_hash": e.file_hash,
+                    "file_ext_id": e.file_ext_id,
+                    "is_resource": e.is_resource,
+                    "orig_q2": e.q2,
+                    "data": orig_gfx,
+                    "compressor_id": compress,
+                })
+                status = "kept_all_nontext"
             report_entries.append({
                 "index": idx,
                 "hash": f"0x{e.file_hash:08x}",
-                "status": "patched",
+                "status": status,
                 "orig_bytes": len(orig_gfx),
                 "new_bytes": len(new_gfx),
                 "orig_tag75": n75,
                 "orig_tag1005": n1005,
-                "new_tag75": n75 + n1005,
-                "font_names": font_names[:5],
+                "new_tag75": sum(1 for t in cont.tags if t.code == TAG_DEFINE_FONT_3),
+                "new_tag1005": sum(1 for t in cont.tags if t.code == TAG_DEFINE_COMPACTED_FONT),
+                "fonts_patched": [d.get("name", "?") for d in patched_list],
+                "fonts_kept_orig": [{"fid": d.get("fid"), "name": d.get("name"), "reason": d.get("reason")} for d in kept_list],
                 "exports_count": len(exports),
-                "exports_sample": exports[:6],
                 "validate_errors": errs,
             })
         else:

@@ -35,6 +35,8 @@ except ImportError:
 # ─────────────────────────── REGEXES ───────────────────────────
 
 ARABIC_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
+# Strictly Arabic letters/block check (U+0600..U+06FF + extended/presentation forms) for skipping non-Arabic lines
+HAS_ARABIC_LETTERS_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F\u08A0-\u08FF\uFB50-\uFDFF\uFE70-\uFEFF]")
 BIDI_CTRL_RE = re.compile(r"[\u200E\u200F\u202A-\u202E\u2066-\u2069\uFEFF]")
 # Optional Arabic diacritics (tashkeel), superscript alef, and tatweel.
 # Never touches hamzas (أإآؤئء), lam-alef, or non-Arabic scripts.
@@ -469,8 +471,12 @@ def _wrap_cspace_zero(text: str, cfg: Dict[str, Any], rich_text_enabled: Optiona
 # ─────────────────────────── PUBLIC API ───────────────────────────
 
 def _shape_core_line(line: str, eff: Dict[str, Any]) -> str:
-    """Core single-segment Arabic reshape + BiDi with token & paired-tag protection."""
-    if not line or not ARABIC_RE.search(line):
+    """Core single-segment Arabic reshape + BiDi with token & paired-tag protection.
+
+    Strictly skips shaping and BiDi for any segment lacking Arabic letters so English/Latin
+    punctuation never gets flipped.
+    """
+    if not line or not HAS_ARABIC_LETTERS_RE.search(line):
         return line
     reshaper = _DEFAULT_RESHAPER if eff.get("support_ligatures", True) else _NO_LIG_RESHAPER
 
@@ -512,7 +518,7 @@ def shape_line(
     **overrides: Any,
 ) -> str:
     """Shape a single logical line (no line breaks) with token, inline-prefix & paired-tag protection."""
-    if not line or not ARABIC_RE.search(line):
+    if not line or not HAS_ARABIC_LETTERS_RE.search(line):
         return line
     if not HAS_SHAPING_LIBS:
         raise RuntimeError("Install arabic-reshaper and python-bidi before shaping.")

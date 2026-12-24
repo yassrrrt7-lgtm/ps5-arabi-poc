@@ -47,6 +47,60 @@ def parse_compacted_font_header(payload: bytes) -> tuple[int, str]:
     return font_id, f"font_{font_id}"
 
 
+def analyze_compacted_font(payload: bytes) -> tuple[int, str, bool, dict]:
+    """Generically classify a Scaleform DefineCompactedFont (Tag 1005) tag as text vs non-text/icon/numbers.
+
+    Zero hardcoded font names. Returns (font_id, font_name, is_text_font, stats_dict).
+    A font is preserved verbatim (is_text_font=False) if:
+      - it is a tiny stub / unparseable table, OR
+      - it does not cover all 26 basic uppercase ASCII letters (A-Z), OR
+      - fewer than 20 of A-Z have distinct vector shape offsets (dummy/placeholder outlines, e.g. digits-only fonts), OR
+      - lowercase a-z has fewer than 15 distinct shapes while digits 0-9 are present.
+    """
+    fid, fname = parse_compacted_font_header(payload)
+    nul = payload.find(b"\x00", 2)
+    if nul < 2 or nul + 19 > len(payload):
+        return fid, fname, False, {"reason": "stub_or_short"}
+    off = nul + 1
+    _flags, _nom, _asc, _desc, _lead, ng, gsize = struct.unpack_from("<HHHHHII", payload, off)
+    gt = off + 18 + gsize
+    if ng == 0 or gt + ng * 8 > len(payload):
+        return fid, fname, False, {"reason": "empty_or_nonstandard_table", "ng": ng, "gsize": gsize}
+
+    code_to_off: dict[int, int] = {}
+    for i in range(ng):
+        code, _adv, shape_off = struct.unpack_from("<HHI", payload, gt + i * 8)
+        code_to_off[code] = shape_off
+
+    az_hi = range(ord("A"), ord("Z") + 1)
+    az_lo = range(ord("a"), ord("z") + 1)
+    digs = range(ord("0"), ord("9") + 1)
+    az_present = sum(1 for c in az_hi if c in code_to_off)
+    az_u = len({code_to_off[c] for c in az_hi if c in code_to_off})
+    az_lo_u = len({code_to_off[c] for c in az_lo if c in code_to_off})
+    dig_u = len({code_to_off[c] for c in digs if c in code_to_off})
+
+    stats = {
+        "ng": ng,
+        "gsize": gsize,
+        "AZ": az_present,
+        "AZ_u": az_u,
+        "az_u": az_lo_u,
+        "dig_u": dig_u,
+    }
+    if az_present < 26:
+        stats["reason"] = f"missing_AZ({az_present}/26)"
+        return fid, fname, False, stats
+    if az_u < 20:
+        stats["reason"] = f"dummy_AZ_shapes({az_u}/26)"
+        return fid, fname, False, stats
+    if az_lo_u < 15 and dig_u >= 8:
+        stats["reason"] = f"numbers_only(az_u={az_lo_u},dig_u={dig_u})"
+        return fid, fname, False, stats
+    stats["reason"] = "full_text_font"
+    return fid, fname, True, stats
+
+
 def load_glyphs_from_ttf(
     ttf_path: str,
     ranges: tuple[tuple[int, int], ...] = (
@@ -489,15 +543,32 @@ class ScaleformGFXPlugin(FontPlugin):
             return container
 
         has_df3 = any(t.code == TAG_DEFINE_FONT_3 for t in container.tags)
+        self.last_patch_details: list[dict] = []
         for tag in container.tags:
             if tag.code == TAG_DEFINE_FONT_3:
                 tag.raw_payload = self._patch_define_font3(tag.raw_payload, filtered)
                 tag.was_long = True
+                self.last_patch_details.append({"action": "patched_df3"})
             elif tag.code == TAG_DEFINE_COMPACTED_FONT and not has_df3:
-                font_id, font_name = parse_compacted_font_header(tag.raw_payload)
+                font_id, font_name, is_text, stats = analyze_compacted_font(tag.raw_payload)
+                if not is_text:
+                    # Preserve original Tag 1005 bytes verbatim for icon/symbol/numbers-only/stub fonts
+                    self.last_patch_details.append({
+                        "fid": font_id,
+                        "name": font_name,
+                        "action": "kept_orig",
+                        **stats,
+                    })
+                    continue
                 tag.code = TAG_DEFINE_FONT_3
                 tag.raw_payload = build_define_font3_payload(font_id, font_name, filtered, metrics=metrics)
                 tag.was_long = True
+                self.last_patch_details.append({
+                    "fid": font_id,
+                    "name": font_name,
+                    "action": "patched",
+                    **stats,
+                })
         return container
 
     def _patch_define_font3(self, payload: bytes, glyphs: dict[int, GlyphSpec]) -> bytes:
