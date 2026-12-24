@@ -109,6 +109,70 @@ def parse_yldb(data: bytes) -> Dict[str, object]:
     entries: List[Dict[str, object]] = []
     seen_nodes = set()
 
+    # Primary RAGE YLDB/OLDB format (atHashTable<atHashValue, TextEntry>):
+    #   +0x10: u64 buckets_ptr (virtual base 0x50000000)
+    #   +0x18: u16 bucket_count
+    #   +0x20: u16 entry_count
+    #   Node (24B): { u32 hash; u32 pad; u64 val_ptr; u64 next_ptr; }
+    #   Value:      { u64 pad0; u64 pad1; u64 str_ptr @ +0x10; u64 str_len @ +0x18; }
+    if n >= 0x30:
+        b_ptr = struct.unpack_from("<Q", data, 0x10)[0]
+        b_cnt = struct.unpack_from("<H", data, 0x18)[0]
+        if _is_virt_ptr(b_ptr, n) and 0 < b_cnt <= 200000:
+            b_off = b_ptr - RAGE_VIRT_BASE
+            if b_off + b_cnt * 8 <= n:
+                cand_oldb: List[Dict[str, object]] = []
+                visited = set()
+                ok_oldb = True
+                for b in range(b_cnt):
+                    np = struct.unpack_from("<Q", data, b_off + b * 8)[0]
+                    steps = 0
+                    while np != 0 and steps < 512:
+                        if not _is_virt_ptr(np, n):
+                            ok_oldb = False
+                            break
+                        no = np - RAGE_VIRT_BASE
+                        if no + 24 > n or no in visited:
+                            ok_oldb = False
+                            break
+                        visited.add(no)
+                        h, _pad, vptr, nxt = struct.unpack_from("<IIQQ", data, no)
+                        if not _is_virt_ptr(vptr, n):
+                            ok_oldb = False
+                            break
+                        vo = vptr - RAGE_VIRT_BASE
+                        if vo + 0x20 > n:
+                            ok_oldb = False
+                            break
+                        sptr = struct.unpack_from("<Q", data, vo + 0x10)[0]
+                        if not _is_virt_ptr(sptr, n):
+                            ok_oldb = False
+                            break
+                        so = sptr - RAGE_VIRT_BASE
+                        end = data.find(b"\x00", so)
+                        if end == -1:
+                            end = n
+                        cand_oldb.append({
+                            "hash": h,
+                            "node_off": no,
+                            "val_off": vo,
+                            "str_ptr_off": vo + 0x10,
+                            "str_len_off": vo + 0x18,
+                            "str_off": so,
+                            "text": data[so:end].decode("utf-8", errors="replace"),
+                        })
+                        np = nxt
+                        steps += 1
+                    if not ok_oldb:
+                        break
+                if ok_oldb and cand_oldb:
+                    return {
+                        "format": "oldb_hash_table",
+                        "hdr_ptr_off": 0x10,
+                        "hdr_cnt_off": 0x18,
+                        "entries": cand_oldb,
+                    }
+
     # Check header pointer at +0x10, +0x18 (u16 count, u16 cap) or +0x20 (buckets ptr)
     # Generic scan of header pointers pointing into buffer:
     for hdr_ptr_off, hdr_cnt_off in ((0x10, 0x18), (0x18, 0x20), (0x20, 0x28)):
@@ -254,6 +318,8 @@ def rebuild_yldb(orig_data: bytes, replacements: Dict[int, str], *, align: int =
         new_off = len(out)
         out += enc
         struct.pack_into("<Q", out, int(ent["str_ptr_off"]), RAGE_VIRT_BASE + new_off)
+        if "str_len_off" in ent:
+            struct.pack_into("<Q", out, int(ent["str_len_off"]), len(enc))
         updated += 1
 
     final_pad = _align_up(len(out), align) - len(out)

@@ -378,19 +378,21 @@ def lzb16_decompress_py(src: bytes, dst_size: int) -> bytes:
             if m >= 0x80:
                 low = m & 0x07
                 dist = low if low else 8
-                mlen = ((m >> 3) & 0x0F) + 2
+                mlen = ((m >> 3) & 0x0F) + 4
+                if (m & 0x78) == 0x78:
+                    mlen, ip = _read_ext(ip, mlen)
             elif m == 0x7F:
                 if ip + 2 > src_len:
                     break
                 dist = src[ip] | (src[ip + 1] << 8)
                 ip += 2
-                mlen, ip = _read_ext(ip, 22 + 0x7F)
+                mlen, ip = _read_ext(ip, 19 + 0x7F)
             else:
                 if ip + 2 > src_len:
                     break
                 dist = src[ip] | (src[ip + 1] << 8)
                 ip += 2
-                mlen = 22 + m
+                mlen = 19 + m
         else:
             if ip + 2 > src_len:
                 break
@@ -470,11 +472,13 @@ def _decompress_oodle_framed(
         return raw[:out_size]
 
     if hdr2 == b"\x8c\x02":
-        # Oodle LZB16: 4-byte quantum header (8c 02 <u16_be comp_len>) + block bytes
+        # Oodle LZB16: 4-byte quantum header (8c 02 <u16_be comp_len_minus_1>) + block bytes
         dec = lzb16 or _get_lzb16()
         if out_size <= OODLE_QUANTUM_MAX:
             if len(raw) >= 6:
                 ql16 = (raw[2] << 8) | raw[3]
+                if 0 < ql16 and 4 + ql16 + 1 <= len(raw):
+                    return dec.decompress(raw[4 : 4 + ql16 + 1], out_size)
                 if 0 < ql16 and 4 + ql16 <= len(raw):
                     return dec.decompress(raw[4 : 4 + ql16], out_size)
             return dec.decompress(raw, out_size)
@@ -700,6 +704,9 @@ def open_rpf8_entry(
     start = entry.offset
     end = start + entry.on_disk_size
     raw = archive_bytes[start:end]
+    # RPF8 resource entries (is_resource=True) carry an unencrypted 16-byte RSC8 prefix before the compressed/encrypted body
+    if entry.is_resource and entry.compressor_id != 0 and len(raw) >= 16:
+        raw = raw[16:]
     if entry.is_encrypted:
         if key_cache is None:
             raise KeyError(f"Entry 0x{entry.file_hash:08x} is encrypted (key=0x{entry.encryption_key_id:02x}) but no key_cache given")
@@ -860,7 +867,14 @@ def build_rpf8(
             stored = payload
 
         padded_len = _align_up(len(stored), 16)
-        data_buf += stored
+        rsc_hdr = bytes(it.get("rsc_header", b"")) if (is_res and comp_id != 0) else b""
+        if is_res and comp_id != 0 and len(rsc_hdr) != 16:
+            # Preserve exact 16-byte RSC8 prefix when present, otherwise fall back to uncompressed resource
+            rsc_hdr = b""
+            comp_id = 0
+            stored = payload
+            padded_len = _align_up(len(stored), 16)
+        data_buf += rsc_hdr + stored
         if padded_len > len(stored):
             data_buf += b"\x00" * (padded_len - len(stored))
 
@@ -869,7 +883,7 @@ def build_rpf8(
             file_ext_id=ext_id,
             is_resource=is_res,
             offset=cur_off,
-            on_disk_size=padded_len,
+            on_disk_size=len(rsc_hdr) + padded_len,
             compressor_id=comp_id,
             uncompressed_size=len(payload),
             orig_q2=orig_q2,

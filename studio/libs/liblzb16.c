@@ -1,12 +1,13 @@
 /* Generic Oodle LZB16 (0x8c 0x02) clean-room block decompressor.
- * Zero hardcoded game identifiers. Matches Oodle LZB16 token stream layout:
+ * Zero hardcoded game identifiers. Matches exact Oodle LZB16 token layout:
  *   - tok = (match_nibble << 4) | lit_nibble
  *   - lit == 0x0F -> extend literal run with 0xFF chain
  *   - mlen < 0x0F -> 16-bit LE distance, match length = mlen + 4
  *   - mlen == 0x0F -> read byte m:
- *       * m >= 0x80: short offset (m & 7, or 8 if 0), len = ((m >> 3) & 0x0F) + 2
- *       * m == 0x7F: 16-bit LE distance, extended 0xFF chain after offset (+ 22 + 0x7F)
- *       * m <  0x7F: 16-bit LE distance, match length = 22 + m
+ *       * m >= 0x80: short offset (m & 7, or 8 if 0), len = ((m >> 3) & 0x0F) + 4
+ *                    (if (m & 0x78) == 0x78, extend len with 0xFF chain)
+ *       * m == 0x7F: 16-bit LE distance, extended 0xFF chain after offset (+ 19 + 0x7F)
+ *       * m <  0x7F: 16-bit LE distance, match length = 19 + m
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -59,18 +60,21 @@ int lzb16_decompress_block(const uint8_t *src, size_t src_len,
             if (m >= 0x80u) {
                 size_t low = (size_t)(m & 0x07u);
                 dist = low ? low : 8u;
-                mlen = (size_t)((m >> 3) & 0x0Fu) + 2u;
+                mlen = (size_t)((m >> 3) & 0x0Fu) + 4u;
+                if ((m & 0x78u) == 0x78u) {
+                    read_ext_chain(src, src_len, &ip, &mlen);
+                }
             } else if (m == 0x7Fu) {
                 if (ip + 2 > src_len) break;
                 dist = (size_t)src[ip] | ((size_t)src[ip + 1] << 8);
                 ip += 2;
-                mlen = 22u + 0x7Fu;
+                mlen = 19u + 0x7Fu;
                 read_ext_chain(src, src_len, &ip, &mlen);
             } else {
                 if (ip + 2 > src_len) break;
                 dist = (size_t)src[ip] | ((size_t)src[ip + 1] << 8);
                 ip += 2;
-                mlen = 22u + (size_t)m;
+                mlen = 19u + (size_t)m;
             }
         } else {
             if (ip + 2 > src_len) break;
