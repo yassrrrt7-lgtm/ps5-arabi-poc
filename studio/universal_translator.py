@@ -125,12 +125,17 @@ ENDPOINTS: Dict[str, Dict[str, str]] = {
 }
 
 DEFAULT_PROBE_FLASH_MODELS: Tuple[str, ...] = (
+    "gemini-3.5-flash-lite",
+    "gemini-3.1-flash-lite",
+    "gemini-3.5-flash",
+    "gemini-3-flash-preview",
+    "gemini-3.1-flash-lite-preview",
+    "gemini-flash-lite-latest",
+    "gemini-flash-latest",
     "gemini-2.5-flash",
     "gemini-2.5-flash-lite",
     "gemini-2.0-flash",
     "gemini-2.0-flash-lite",
-    "gemini-2.5-flash-preview-05-20",
-    "gemini-2.5-flash-lite-preview-06-17",
 )
 
 # Non-text/specialized Gemini models to ignore during auto-selection
@@ -713,20 +718,30 @@ def probe_best_endpoint_and_model(
     if fallback_model and fallback_model not in candidate_models:
         candidate_models.append(fallback_model)
 
-    # Optionally enrich model list from AI Studio /v1beta/models if not AQ.* (or as fallback)
-    if not skip_discovery and not str(api_key).startswith("AQ."):
+    # Enrich fallback model list from AI Studio /v1beta/models so live models are queued ahead of stale names
+    discovered_live: List[str] = []
+    if not skip_discovery:
         try:
-            for m in list_available_flash_models(api_key, timeout=20):
+            discovered_live = list_available_flash_models(api_key, timeout=20)
+            for m in discovered_live:
                 if m not in candidate_models:
                     candidate_models.append(m)
         except Exception as exc:
-            print(f"[models-warn] list_models failed: {redact_secret(str(exc), api_key)[:180]}", flush=True)
+            if not str(api_key).startswith("AQ."):
+                print(f"[models-warn] list_models failed: {redact_secret(str(exc), api_key)[:180]}", flush=True)
 
     probe_errors: List[str] = []
     for ep_idx, ep_id in enumerate(endpoint_order):
-        # For AI Studio fallback on AQ.* key, try listing models too
         ep_models = list(candidate_models)
-        if ep_id == "aistudio_v1beta" and not skip_discovery and str(api_key).startswith("AQ."):
+        if ep_id == "aistudio_v1beta" and discovered_live:
+            # Prefer explicit user model first, then actually-listed live models before legacy defaults
+            ep_models = ([preferred_model] if preferred_model else []) + [
+                m for m in discovered_live if m != preferred_model
+            ]
+            for m in candidate_models:
+                if m not in ep_models:
+                    ep_models.append(m)
+        elif ep_id == "aistudio_v1beta" and not skip_discovery and not discovered_live:
             try:
                 for m in list_available_flash_models(api_key, timeout=15):
                     if m not in ep_models:
@@ -800,7 +815,9 @@ def call_gemini_with_retry(
       - Automatic fallback across models and endpoints on 404/auth/daily-quota exhaustion
       - Full secret redaction in every log and raised error
     """
-    for attempt in range(max_attempts):
+    max_loops = max(max_attempts, len(state.get("fallback_models") or []) + len(state.get("fallback_endpoints") or []) + max_attempts + 6)
+    transient_attempts = 0
+    for _loop in range(max_loops):
         ep_id = state.get("active_endpoint", "aistudio_v1beta")
         model = state["active_model"]
         prof_idx = state.get("safety_profile_idx", 0)
@@ -842,7 +859,8 @@ def call_gemini_with_retry(
                     or "perday" in low
                     or "daily" in low
                     or "limit: 0" in low
-                    or attempt >= 3
+                    or "exceeded your current quota" in low
+                    or transient_attempts >= 3
                 )
                 if hard_switch:
                     fallbacks: List[str] = state.get("fallback_models") or []
@@ -851,6 +869,7 @@ def call_gemini_with_retry(
                     if fallbacks:
                         old = f"{ep_id}/{model}"
                         state["active_model"] = fallbacks.pop(0)
+                        transient_attempts = 0
                         state["switched_models"].append((old, f"{ep_id}/{state['active_model']}", e.code))
                         print(
                             f"[fallback] HTTP {e.code} on {old}; switching to {ep_id}/{state['active_model']}...",
@@ -862,6 +881,7 @@ def call_gemini_with_retry(
                         old = f"{ep_id}/{model}"
                         state["active_endpoint"] = fb_eps.pop(0)
                         state["fallback_models"] = [m for m in DEFAULT_PROBE_FLASH_MODELS if m != model]
+                        transient_attempts = 0
                         state["switched_models"].append((old, f"{state['active_endpoint']}/{model}", e.code))
                         print(
                             f"[fallback-endpoint] HTTP {e.code} on {old}; switching to {state['active_endpoint']}/{model}...",
@@ -874,6 +894,7 @@ def call_gemini_with_retry(
                 if fb_eps:
                     old = f"{ep_id}/{model}"
                     state["active_endpoint"] = fb_eps.pop(0)
+                    transient_attempts = 0
                     state["switched_models"].append((old, f"{state['active_endpoint']}/{model}", e.code))
                     print(
                         f"[fallback-endpoint] HTTP {e.code} on {old}; switching to {state['active_endpoint']}/{model}...",
@@ -888,10 +909,11 @@ def call_gemini_with_retry(
                 except ValueError:
                     retry_after = 0.0
 
-            if e.code in (429, 500, 502, 503, 504) and attempt < max_attempts - 1:
-                wait = max(retry_after, min(120.0, (4.0 * (2 ** attempt)) + random.uniform(0.5, 2.5)))
+            if e.code in (429, 500, 502, 503, 504) and transient_attempts < max_attempts - 1:
+                wait = max(retry_after, min(120.0, (4.0 * (2 ** transient_attempts)) + random.uniform(0.5, 2.5)))
+                transient_attempts += 1
                 print(
-                    f"[retry] HTTP {e.code} on {ep_id}/{model}; sleeping {wait:.1f}s (attempt {attempt + 1}/{max_attempts})...",
+                    f"[retry] HTTP {e.code} on {ep_id}/{model}; sleeping {wait:.1f}s (attempt {transient_attempts}/{max_attempts})...",
                     flush=True,
                 )
                 time.sleep(wait)
@@ -899,8 +921,9 @@ def call_gemini_with_retry(
             raise RuntimeError(f"Gemini API HTTP {e.code} on {ep_id}/{model}: {safe_body[:400]}") from None
         except (urllib.error.URLError, json.JSONDecodeError, KeyError, IndexError, TimeoutError, RuntimeError) as e:
             safe_err = redact_secret(str(e), api_key)
-            if attempt < max_attempts - 1 and not safe_err.startswith("Gemini API HTTP 400"):
-                wait = min(60.0, (3.0 * (2 ** attempt)) + random.uniform(0.5, 1.5))
+            if transient_attempts < max_attempts - 1 and not safe_err.startswith("Gemini API HTTP 400"):
+                wait = min(60.0, (3.0 * (2 ** transient_attempts)) + random.uniform(0.5, 1.5))
+                transient_attempts += 1
                 print(
                     f"[retry] Transient error ({type(e).__name__}: {safe_err[:180]}); sleeping {wait:.1f}s...",
                     flush=True,
