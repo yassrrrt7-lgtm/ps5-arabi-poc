@@ -49,7 +49,7 @@ ARABIC_DIACRITICS_RE = re.compile(r"[\u064B-\u065F\u0670\u0640]")
 #   - $1..$9 positional vars (excludes currency prices like $49.95, $5.00, $10)
 #   - [BTN] / [ICON] bracket tags
 TOKEN_RE = re.compile(
-    r"(~[^~\r\n]{1,40}~"
+    r"(~[^~\r\n]{1,120}~"
     r"|\{[^{}]*(?:\{[^{}]*\}[^{}]*)*\}"
     r"|<[^>]+>"
     r"|%[A-Za-z_][A-Za-z0-9_]*%"
@@ -61,7 +61,7 @@ CRITICAL_PRINTF_RE = re.compile(r"%(?:\d+\$)?[+-]?(?:\d+)?(?:\.\d+)?[diuoxXfFeEg
 PLURAL_RE = re.compile(r"^\{([a-zA-Z0-9_]+):plural:([^|{}]+)\|([^{}]+)\}$")
 
 # Rich-text / invisible formatting tags (excluded from visible wrap width)
-INVISIBLE_TAG_RE = re.compile(r"<[^>]+>|~[^~\r\n]{1,40}~")
+INVISIBLE_TAG_RE = re.compile(r"<[^>]+>|~[^~\r\n]{1,120}~")
 
 # Line break splitter: matches ~n~/~N~, <br>/<br/>/<BR ...>, CRLF, LF
 LINE_BREAK_RE = re.compile(r"(~[nN]~|<[bB][rR]\s*/?>|\r\n|\n)")
@@ -70,6 +70,20 @@ LINE_BREAK_RE = re.compile(r"(~[nN]~|<[bB][rR]\s*/?>|\r\n|\n)")
 OPEN_TAG_RE = re.compile(r"^<([A-Za-z][A-Za-z0-9_-]*)(?:[=\s][^>]*)?(?<!/)>$")
 CLOSE_TAG_RE = re.compile(r"^</([A-Za-z][A-Za-z0-9_-]*)\s*>$")
 VOID_TAGS = frozenset({"br", "sprite", "space", "page", "pos", "indent", "margin", "line-height", "line-indent", "width"})
+
+# Inline engine directive / timing prefixes (RAGE / Scaleform style) that must stay at logical position before BiDi
+INLINE_PREFIX_RE = re.compile(r"^(?:~(?:[zmtdfqpr]|sl:[^~\r\n]+)~)+")
+INLINE_TIMING_SPLIT_RE = re.compile(r"(~sl:[^~\r\n]+~)")
+# Paired inline color/highlight tags: ~o~..~s~, ~e~..~s~, ~COLOR_RED~..~s~
+INLINE_COLOR_OPEN_RE = re.compile(r"^~(?:[oebyrgpquhw]|COLOR_[A-Z0-9_]+)~$")
+INLINE_COLOR_CLOSE_TAG = "~s~"
+
+# Alef Wasla normalization so shaped Arabic stays inside standard Presentation Forms-B fonts
+ALEF_WASLA_MAP = str.maketrans({
+    "\u0671": "\u0627",  # ٱ -> ا
+    "\uFB50": "\uFE8D",  # ﭐ -> ﺍ
+    "\uFB51": "\uFE8E",  # ﭑ -> ﺎ
+})
 
 # ─────────────────────────── ENGINE PROFILES ───────────────────────────
 
@@ -84,6 +98,7 @@ DEFAULT_PROFILE_CONFIG: Dict[str, Any] = {
     "support_ligatures": True,
     "strip_diacritics": True,
     "fix_paired_tags": True,
+    "preserve_inline_prefixes": False,
     "cspace_mode": "off",  # "off" | "auto_richtext" | "always"
 }
 
@@ -174,6 +189,7 @@ ENGINE_PROFILES: Dict[str, Dict[str, Any]] = {
         "convert_nl_to_br": False,
         "wrap_width": 0,
         "fix_paired_tags": True,
+        "preserve_inline_prefixes": True,
         "cspace_mode": "off",
     },
     "godot": {
@@ -337,13 +353,24 @@ def wrap_visible_words(line: str, wrap_width: int) -> List[str]:
 
 def _find_paired_tag_indices(tokens: List[str]) -> List[Tuple[int, int]]:
     """
-    Identify matched (open_idx, close_idx) pairs for Rich Text tags such as
-    `<color=#FF0000>...</color>`, `<b>...</b>`, `<i>...</i>`, `<size=...>...</size>`.
+    Identify matched (open_idx, close_idx) pairs for:
+      - Rich Text tags such as `<color=#FF0000>...</color>`, `<b>...</b>`, `<i>...</i>`, `<size=...>...</size>`.
+      - Inline color/highlight tags such as `~o~...~s~`, `~e~...~s~`, `~COLOR_RED~...~s~`.
     """
     stacks: Dict[str, List[int]] = {}
+    inline_color_stack: List[int] = []
     pairs: List[Tuple[int, int]] = []
 
     for idx, tok in enumerate(tokens):
+        if tok == INLINE_COLOR_CLOSE_TAG:
+            if inline_color_stack:
+                open_idx = inline_color_stack.pop()
+                pairs.append((open_idx, idx))
+            continue
+        if INLINE_COLOR_OPEN_RE.match(tok):
+            inline_color_stack.append(idx)
+            continue
+
         cm = CLOSE_TAG_RE.match(tok)
         if cm:
             name = cm.group(1).lower()
@@ -441,21 +468,13 @@ def _wrap_cspace_zero(text: str, cfg: Dict[str, Any], rich_text_enabled: Optiona
 
 # ─────────────────────────── PUBLIC API ───────────────────────────
 
-def shape_line(
-    line: str,
-    engine_profile: str = "generic",
-    cfg: Optional[Dict[str, Any]] = None,
-    **overrides: Any,
-) -> str:
-    """Shape a single logical line (no line breaks) with token & paired Rich Text protection."""
+def _shape_core_line(line: str, eff: Dict[str, Any]) -> str:
+    """Core single-segment Arabic reshape + BiDi with token & paired-tag protection."""
     if not line or not ARABIC_RE.search(line):
         return line
-    if not HAS_SHAPING_LIBS:
-        raise RuntimeError("Install arabic-reshaper and python-bidi before shaping.")
-
-    eff = resolve_config(engine_profile=engine_profile, cfg=cfg, **overrides)
     reshaper = _DEFAULT_RESHAPER if eff.get("support_ligatures", True) else _NO_LIG_RESHAPER
 
+    line = line.translate(ALEF_WASLA_MAP)
     tokens: List[str] = []
 
     def _repl(m: re.Match[str]) -> str:
@@ -467,6 +486,7 @@ def shape_line(
     if eff.get("strip_diacritics", True):
         protected = ARABIC_DIACRITICS_RE.sub("", protected)
     out = reshaper.reshape(protected) if eff.get("reshape", True) else protected
+    out = out.translate(ALEF_WASLA_MAP)
     if eff.get("bidi", True):
         out = get_display(out, base_dir=str(eff.get("base_dir", "R") or "R"))
 
@@ -483,6 +503,37 @@ def shape_line(
         out = "\u202D" + out + "\u202C"
 
     return out
+
+
+def shape_line(
+    line: str,
+    engine_profile: str = "generic",
+    cfg: Optional[Dict[str, Any]] = None,
+    **overrides: Any,
+) -> str:
+    """Shape a single logical line (no line breaks) with token, inline-prefix & paired-tag protection."""
+    if not line or not ARABIC_RE.search(line):
+        return line
+    if not HAS_SHAPING_LIBS:
+        raise RuntimeError("Install arabic-reshaper and python-bidi before shaping.")
+
+    eff = resolve_config(engine_profile=engine_profile, cfg=cfg, **overrides)
+    if eff.get("preserve_inline_prefixes", False):
+        # Preserve leading inline directives (e.g. ~z~, ~t~, ~m~, ~sl:...~) at index 0
+        pm = INLINE_PREFIX_RE.match(line)
+        prefix = pm.group(0) if pm else ""
+        body = line[len(prefix) :] if prefix else line
+        # Split timed inline subtitle chunks (~sl:...~) so chronological order never reverses
+        if "~sl:" in body:
+            segs = INLINE_TIMING_SPLIT_RE.split(body)
+            shaped_segs = [
+                seg if INLINE_TIMING_SPLIT_RE.fullmatch(seg) else _shape_core_line(seg, eff)
+                for seg in segs
+            ]
+            return prefix + "".join(shaped_segs)
+        return prefix + _shape_core_line(body, eff)
+
+    return _shape_core_line(line, eff)
 
 
 def shape_arabic_text(
