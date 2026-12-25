@@ -64,7 +64,8 @@ PLURAL_RE = re.compile(r"^\{([a-zA-Z0-9_]+):plural:([^|{}]+)\|([^{}]+)\}$")
 
 # Rich-text / invisible formatting tags (excluded from visible wrap width)
 INVISIBLE_TAG_RE = re.compile(r"<[^>]+>|~[^~\r\n]{1,120}~")
-INPUT_ICON_TAG_RE = re.compile(r"~INPUT(?:GROUP)?_[^~\r\n]+~")
+ICON_TAG_RE = re.compile(r"~(?:INPUT(?:GROUP)?|BLIP)_[^~\r\n]+~")
+NEWLINE_DETECT_CANDIDATES: Tuple[str, ...] = ("~n~", "<br>", "<br/>", "\r\n", "\n")
 
 # Line break splitter: matches ~n~/~N~, <br>/<br/>/<BR ...>, CRLF, LF
 LINE_BREAK_RE = re.compile(r"(~[nN]~|<[bB][rR]\s*/?>|\r\n|\n)")
@@ -273,34 +274,78 @@ def _sentinel(idx: int) -> str:
 def visible_length(text: str, *, input_icon_width: int = 0) -> int:
     """Length of text excluding invisible rich-text / control tags (<...>, ~...~) and BiDi controls.
 
-    When `input_icon_width > 0` (e.g. 3 for dialogue pre-wrap), button-icon tokens like
-    `~INPUT_...~` and `~INPUTGROUP_...~` count as `input_icon_width` visible characters.
+    When `input_icon_width > 0` (e.g. 3 for dialogue/tip pre-wrap), inline icon tokens like
+    `~INPUT_...~`, `~INPUTGROUP_...~`, and `~BLIP_...~` count as `input_icon_width` visible chars.
     """
     if not text:
         return 0
     s = text
     extra = 0
     if input_icon_width > 0:
-        icons = INPUT_ICON_TAG_RE.findall(s)
+        icons = ICON_TAG_RE.findall(s)
         if icons:
             extra = len(icons) * input_icon_width
-            s = INPUT_ICON_TAG_RE.sub("", s)
+            s = ICON_TAG_RE.sub("", s)
     return len(BIDI_CTRL_RE.sub("", INVISIBLE_TAG_RE.sub("", s))) + extra
+
+
+def detect_newline_token(source_texts: List[str], default: str = "\n") -> str:
+    """Dynamically detect the dominant newline token actually used by a game's text corpus."""
+    counts = {tok: 0 for tok in NEWLINE_DETECT_CANDIDATES}
+    for raw in source_texts:
+        s = str(raw or "")
+        for tok in NEWLINE_DETECT_CANDIDATES:
+            if tok in s:
+                counts[tok] += 1
+    best_tok = max(counts, key=lambda t: counts[t])
+    return best_tok if counts[best_tok] > 0 else default
+
+
+def select_prewrap_width(
+    text: str,
+    *,
+    dialogue_width: int = 36,
+    tip_width: int = 28,
+    tip_min_words: int = 4,
+    dialogue_prefix: str = "~z~",
+) -> int:
+    """Generically choose safe pre-wrap width for dialogue vs narrow tip/help/UI boxes.
+
+    Never wraps short UI titles/buttons (< `tip_min_words` words) or URLs/emails.
+    Returns 0 if no wrapping should be applied.
+    """
+    if not text or not HAS_ARABIC_LETTERS_RE.search(text):
+        return 0
+    if "http://" in text or "https://" in text or "@" in text:
+        return 0
+    if dialogue_prefix and dialogue_prefix in text:
+        return max(0, int(dialogue_width))
+    # For non-dialogue UI/tips/tutorials: only wrap genuinely long multi-word sentences
+    if tip_width <= 0:
+        return 0
+    clean_vis = BIDI_CTRL_RE.sub("", INVISIBLE_TAG_RE.sub(" ", text)).strip()
+    if len(clean_vis.split()) < tip_min_words:
+        return 0
+    if visible_length(text, input_icon_width=3) <= tip_width:
+        return 0
+    return int(tip_width)
 
 
 def compute_safe_line_width(
     source_texts: List[str],
     *,
     arabic_scale: float = 1.18,
-    percentile: float = 0.85,
+    percentile: float = 0.70,
     directive_filter: Optional[str] = "~z~",
-    min_chars: int = 32,
-    max_chars: int = 56,
+    font_width_ratio: float = 1.0,
+    min_chars: int = 28,
+    max_chars: int = 52,
 ) -> int:
-    """Dynamically compute a safe visible Arabic wrap width from source dialogue line lengths.
+    """Dynamically compute a safe visible Arabic wrap width from source line lengths.
 
     Zero hardcoded game IDs. Computes the requested percentile of visible segment lengths
-    (splitting on existing `~n~`, `~sl:...~`, newlines) and divides by `arabic_scale`.
+    (splitting on existing `~n~`, `~sl:...~`, newlines) and divides by `arabic_scale` and
+    optional `font_width_ratio` (e.g. Arabic/Latin glyph advance ratio).
     """
     lens: List[int] = []
     for raw in source_texts:
@@ -312,10 +357,10 @@ def compute_safe_line_width(
             if vl > 0:
                 lens.append(vl)
     if not lens:
-        return max(min_chars, min(max_chars, int(round(52.0 / max(0.5, arabic_scale)))))
+        return max(min_chars, min(max_chars, int(round(44.0 / max(0.5, arabic_scale * font_width_ratio)))))
     lens.sort()
     idx = min(len(lens) - 1, max(0, int(len(lens) * percentile)))
-    raw_width = lens[idx] / max(0.5, float(arabic_scale))
+    raw_width = lens[idx] / max(0.5, float(arabic_scale) * max(0.5, float(font_width_ratio)))
     return max(min_chars, min(max_chars, int(round(raw_width))))
 
 
