@@ -1178,6 +1178,15 @@ class PS5ReverseBridge:
             return json.loads(raw.decode("utf-8", errors="replace"))
         return resp
 
+    def nullfs_probe(self) -> dict:
+        """Opt-in manual diagnostic: getmntinfo() + isolated /data nullfs MNT_RDONLY test."""
+        resp, raw = self._rpc({"cmd": "NULLFS_PROBE"}, timeout=30.0)
+        if not resp.get("ok"):
+            raise RuntimeError(resp.get("error", "فشل NULLFS_PROBE"))
+        if raw:
+            return json.loads(raw.decode("utf-8", errors="replace"))
+        return resp
+
     def ram_scan_gxt2(self, title_id: str = "") -> dict:
         """Read-only scan of RW process memory for decrypted RAGE GXT2/YLDB tables."""
         self._streaming_active = True

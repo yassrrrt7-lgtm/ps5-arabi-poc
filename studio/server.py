@@ -1871,6 +1871,14 @@ async def api_ps5_afr_probe(title_id: str = ""):
         raise HTTPException(status_code=400, detail=str(e))
 
 
+@app.get("/api/ps5/nullfs_probe")
+async def api_ps5_nullfs_probe():
+    try:
+        return await asyncio.to_thread(bridge.nullfs_probe)
+    except Exception as e:
+        raise HTTPException(status_code=400, detail=str(e))
+
+
 @app.get("/api/ps5/ram_scan_gxt2")
 async def api_ps5_ram_scan_gxt2(title_id: str = ""):
     try:

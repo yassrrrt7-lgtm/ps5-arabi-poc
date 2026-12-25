@@ -301,10 +301,10 @@ static void hub_priv_selfcheck(void) {
     struct stat st;
     int uid = (int)getuid();
     int euid = (int)geteuid();
-    int data_ok = (access("/data", R_OK | W_OK) == 0) ? 1 : 0;
+    int data_ok = (faccessat(AT_FDCWD, "/data", R_OK | W_OK, AT_EACCESS) == 0) ? 1 : 0;
     int pfsmnt_ok = (stat("/mnt/sandbox/pfsmnt", &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0;
     mkdir("/data/arabi_afr", 0755);
-    int afr_ok = (access("/data/arabi_afr", R_OK | W_OK) == 0) ? 1 : 0;
+    int afr_ok = (faccessat(AT_FDCWD, "/data/arabi_afr", R_OK | W_OK, AT_EACCESS) == 0) ? 1 : 0;
 
     int kern_ok = 0;
     uint32_t self_hk = 0;
@@ -922,7 +922,7 @@ static void afr_collect_sandbox_dirs(const char *sb_dir, char *out, size_t out_s
                 }
             }
         }
-        int wr_ok = (access(full, W_OK) == 0) ? 1 : 0;
+        int wr_ok = (faccessat(AT_FDCWD, full, W_OK, AT_EACCESS) == 0) ? 1 : 0;
         char item[128];
         if (free_mb >= 0) {
             snprintf(item, sizeof(item), "%s%s(%s,0%o,w=%d,%lldMB)",
@@ -7591,6 +7591,253 @@ static void *bridge_thread_fn(void *arg) {
                     if (sb.len > 0) send_all(sock, sb.data, sb.len);
                     free(sb.data);
                 }
+            } else if (strcmp(cmd, "NULLFS_PROBE") == 0) {
+                /* Opt-in manual diagnostic ONLY: never runs automatically on game launch. */
+                static pthread_mutex_t s_nullfs_probe_lock = PTHREAD_MUTEX_INITIALIZER;
+                StrBuf sb = {0};
+                pthread_mutex_lock(&s_nullfs_probe_lock);
+
+                const char *src_dir  = "/data/arabi_nullfs_src";
+                const char *dst_dir  = "/data/arabi_nullfs_dst";
+                const char *src_file = "/data/arabi_nullfs_src/probe.txt";
+                const char *dst_file = "/data/arabi_nullfs_dst/probe.txt";
+                const char *probe_payload = "ARABI_NULLFS_OK\n";
+                const size_t probe_len = 16;
+
+                sb_append(&sb, "{\"ok\":true,\"hub_version\":");
+                sb_append_json_escaped(&sb, ARABI_HUB_VERSION);
+                char nb[512];
+                snprintf(nb, sizeof(nb),
+                         ",\"hub_build\":%d,\"hub_pid\":%d,\"uid\":%d,\"euid\":%d",
+                         ARABI_HUB_BUILD, (int)getpid(), (int)getuid(), (int)geteuid());
+                sb_append(&sb, nb);
+
+                /* Step 1: Read-only getmntinfo(MNT_NOWAIT); NEVER free() static libc buffer. */
+                struct statfs *mnts = NULL;
+                errno = 0;
+                int mnt_cnt = getmntinfo(&mnts, MNT_NOWAIT);
+                int mnt_err = (mnt_cnt < 0) ? errno : 0;
+                int nullfs_cnt = 0;
+                int sandbox_cnt = 0;
+                int dst_premounted = 0;
+
+                snprintf(nb, sizeof(nb),
+                         ",\"getmntinfo\":{\"count\":%d,\"errno\":%d,\"errstr\":",
+                         mnt_cnt, mnt_err);
+                sb_append(&sb, nb);
+                sb_append_json_escaped(&sb, mnt_err ? strerror(mnt_err) : "");
+                sb_append(&sb, ",\"mounts\":[");
+
+                if (mnt_cnt > 0 && mnts) {
+                    for (int i = 0; i < mnt_cnt; i++) {
+                        const char *fst = mnts[i].f_fstypename;
+                        const char *from = mnts[i].f_mntfromname;
+                        const char *on = mnts[i].f_mntonname;
+                        if (strcmp(fst, "nullfs") == 0) nullfs_cnt++;
+                        if (strncmp(on, "/mnt/sandbox/", 13) == 0) sandbox_cnt++;
+                        if (strcmp(on, dst_dir) == 0) dst_premounted = 1;
+                        if (i > 0) sb_append(&sb, ",");
+                        sb_append(&sb, "{\"fstype\":");
+                        sb_append_json_escaped(&sb, fst);
+                        sb_append(&sb, ",\"from\":");
+                        sb_append_json_escaped(&sb, from);
+                        sb_append(&sb, ",\"on\":");
+                        sb_append_json_escaped(&sb, on);
+                        snprintf(nb, sizeof(nb), ",\"flags\":\"0x%llx\"}",
+                                 (unsigned long long)mnts[i].f_flags);
+                        sb_append(&sb, nb);
+                    }
+                }
+                snprintf(nb, sizeof(nb),
+                         "],\"nullfs_count\":%d,\"sandbox_count\":%d}",
+                         nullfs_cnt, sandbox_cnt);
+                sb_append(&sb, nb);
+
+                /* Step 2: Isolated /data-only nullfs MNT_RDONLY test -> read verify -> unmount(0) -> cleanup. */
+                int mkdir_src_rc = -1, mkdir_src_err = 0;
+                int mkdir_dst_rc = -1, mkdir_dst_err = 0;
+                int write_ok = 0, write_err = 0;
+                int nmount_rc = -1, nmount_err = 0;
+                char nmount_errmsg[256];
+                memset(nmount_errmsg, 0, sizeof(nmount_errmsg));
+                int statfs_dst_rc = -1, statfs_dst_err = 0;
+                char dst_fstype[MFSNAMELEN];
+                dst_fstype[0] = '\0';
+                int read_ok = 0, read_err = 0, read_match = 0;
+                ssize_t read_bytes = -1;
+                int unmount_rc = -1, unmount_err = 0;
+                int unlink_rc = -1, unlink_err = 0;
+                int rmdir_src_rc = -1, rmdir_src_err = 0;
+                int rmdir_dst_rc = -1, rmdir_dst_err = 0;
+                int mounted = dst_premounted;
+
+                if (!dst_premounted) {
+                    errno = 0;
+                    if (mkdir(src_dir, 0755) == 0) {
+                        mkdir_src_rc = 0;
+                    } else if (errno == EEXIST) {
+                        mkdir_src_rc = 0;
+                        mkdir_src_err = EEXIST;
+                    } else {
+                        mkdir_src_err = errno;
+                    }
+
+                    errno = 0;
+                    if (mkdir(dst_dir, 0755) == 0) {
+                        mkdir_dst_rc = 0;
+                    } else if (errno == EEXIST) {
+                        mkdir_dst_rc = 0;
+                        mkdir_dst_err = EEXIST;
+                    } else {
+                        mkdir_dst_err = errno;
+                    }
+
+                    if (mkdir_src_rc == 0) {
+                        errno = 0;
+                        int sfd = open(src_file, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                        if (sfd >= 0) {
+                            errno = 0;
+                            ssize_t wr = write(sfd, probe_payload, probe_len);
+                            if (wr == (ssize_t)probe_len) {
+                                write_ok = 1;
+                            } else {
+                                write_err = (wr < 0) ? errno : EIO;
+                            }
+                            close(sfd);
+                        } else {
+                            write_err = errno;
+                        }
+                    }
+
+                    if (write_ok && mkdir_dst_rc == 0) {
+                        struct iovec iov[8];
+                        iov[0].iov_base = (void *)"fstype";
+                        iov[0].iov_len  = sizeof("fstype");
+                        iov[1].iov_base = (void *)"nullfs";
+                        iov[1].iov_len  = sizeof("nullfs");
+                        iov[2].iov_base = (void *)"fspath";
+                        iov[2].iov_len  = sizeof("fspath");
+                        iov[3].iov_base = (void *)dst_dir;
+                        iov[3].iov_len  = strlen(dst_dir) + 1;
+                        iov[4].iov_base = (void *)"target";
+                        iov[4].iov_len  = sizeof("target");
+                        iov[5].iov_base = (void *)src_dir;
+                        iov[5].iov_len  = strlen(src_dir) + 1;
+                        iov[6].iov_base = (void *)"errmsg";
+                        iov[6].iov_len  = sizeof("errmsg");
+                        iov[7].iov_base = nmount_errmsg;
+                        iov[7].iov_len  = sizeof(nmount_errmsg);
+
+                        errno = 0;
+                        nmount_rc = nmount(iov, 8, MNT_RDONLY);
+                        nmount_err = (nmount_rc != 0) ? errno : 0;
+                        nmount_errmsg[sizeof(nmount_errmsg) - 1] = '\0';
+
+                        if (nmount_rc == 0) {
+                            mounted = 1;
+                            struct statfs sf;
+                            memset(&sf, 0, sizeof(sf));
+                            errno = 0;
+                            statfs_dst_rc = statfs(dst_dir, &sf);
+                            statfs_dst_err = (statfs_dst_rc != 0) ? errno : 0;
+                            if (statfs_dst_rc == 0) {
+                                snprintf(dst_fstype, sizeof(dst_fstype), "%s", sf.f_fstypename);
+                            }
+
+                            errno = 0;
+                            int dfd = open(dst_file, O_RDONLY);
+                            if (dfd >= 0) {
+                                char rbuf[64];
+                                memset(rbuf, 0, sizeof(rbuf));
+                                errno = 0;
+                                read_bytes = read(dfd, rbuf, sizeof(rbuf) - 1);
+                                if (read_bytes >= 0) {
+                                    read_ok = 1;
+                                    read_match = ((size_t)read_bytes == probe_len &&
+                                                  memcmp(rbuf, probe_payload, probe_len) == 0) ? 1 : 0;
+                                } else {
+                                    read_err = errno;
+                                }
+                                close(dfd);
+                            } else {
+                                read_err = errno;
+                            }
+
+                            /* Immediate unmount WITHOUT MNT_FORCE */
+                            errno = 0;
+                            unmount_rc = unmount(dst_dir, 0);
+                            unmount_err = (unmount_rc != 0) ? errno : 0;
+                            if (unmount_rc == 0) {
+                                mounted = 0;
+                            }
+                        }
+                    }
+
+                    if (!mounted) {
+                        if (mkdir_src_rc == 0) {
+                            errno = 0;
+                            unlink_rc = unlink(src_file);
+                            unlink_err = (unlink_rc != 0) ? errno : 0;
+                            errno = 0;
+                            rmdir_src_rc = rmdir(src_dir);
+                            rmdir_src_err = (rmdir_src_rc != 0) ? errno : 0;
+                        }
+                        if (mkdir_dst_rc == 0) {
+                            errno = 0;
+                            rmdir_dst_rc = rmdir(dst_dir);
+                            rmdir_dst_err = (rmdir_dst_rc != 0) ? errno : 0;
+                        }
+                    }
+                }
+
+                snprintf(nb, sizeof(nb),
+                         ",\"isolated_test\":{\"src\":\"%s\",\"dst\":\"%s\",\"already_mounted\":%s,"
+                         "\"mkdir_src\":{\"rc\":%d,\"errno\":%d},"
+                         "\"mkdir_dst\":{\"rc\":%d,\"errno\":%d},"
+                         "\"write_probe\":{\"ok\":%s,\"errno\":%d},"
+                         "\"nmount\":{\"rc\":%d,\"errno\":%d,\"errstr\":",
+                         src_dir, dst_dir, dst_premounted ? "true" : "false",
+                         mkdir_src_rc, mkdir_src_err,
+                         mkdir_dst_rc, mkdir_dst_err,
+                         write_ok ? "true" : "false", write_err,
+                         nmount_rc, nmount_err);
+                sb_append(&sb, nb);
+                sb_append_json_escaped(&sb, nmount_err ? strerror(nmount_err) : "");
+                sb_append(&sb, ",\"errmsg\":");
+                sb_append_json_escaped(&sb, nmount_errmsg);
+                snprintf(nb, sizeof(nb), "},\"statfs_dst\":{\"rc\":%d,\"errno\":%d,\"fstype\":",
+                         statfs_dst_rc, statfs_dst_err);
+                sb_append(&sb, nb);
+                sb_append_json_escaped(&sb, dst_fstype);
+                snprintf(nb, sizeof(nb),
+                         "},\"read_probe\":{\"ok\":%s,\"bytes\":%lld,\"match\":%s,\"errno\":%d,\"errstr\":",
+                         read_ok ? "true" : "false",
+                         (long long)read_bytes,
+                         read_match ? "true" : "false",
+                         read_err);
+                sb_append(&sb, nb);
+                sb_append_json_escaped(&sb, read_err ? strerror(read_err) : "");
+                snprintf(nb, sizeof(nb), "},\"unmount\":{\"rc\":%d,\"errno\":%d,\"errstr\":",
+                         unmount_rc, unmount_err);
+                sb_append(&sb, nb);
+                sb_append_json_escaped(&sb, unmount_err ? strerror(unmount_err) : "");
+                snprintf(nb, sizeof(nb),
+                         "},\"cleanup\":{\"skipped_mounted\":%s,\"unlink_rc\":%d,\"unlink_errno\":%d,"
+                         "\"rmdir_src_rc\":%d,\"rmdir_src_errno\":%d,"
+                         "\"rmdir_dst_rc\":%d,\"rmdir_dst_errno\":%d}}}",
+                         mounted ? "true" : "false",
+                         unlink_rc, unlink_err,
+                         rmdir_src_rc, rmdir_src_err,
+                         rmdir_dst_rc, rmdir_dst_err);
+                sb_append(&sb, nb);
+
+                pthread_mutex_unlock(&s_nullfs_probe_lock);
+
+                char hdr[128];
+                snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"bin_len\":%zu}\n", sb.len);
+                send_all(sock, hdr, strlen(hdr));
+                if (sb.len > 0) send_all(sock, sb.data, sb.len);
+                free(sb.data);
             } else if (strcmp(cmd, "RAM_SCAN_GXT2") == 0) {
                 char req_tid[64] = "";
                 json_get_str(line, "title_id", req_tid, sizeof(req_tid));
