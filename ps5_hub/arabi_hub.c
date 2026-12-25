@@ -1911,7 +1911,7 @@ static int afr_alloc_wx_pages(
                 uint64_t orig_func_va = cands[ci].orig_addr;
                 const char *cand_name = hot_names[cands[ci].prio];
                 long max_wait_ms = (pass == 0)
-                                   ? ((round == 0) ? ((oi == 0 && cached_wx_name[0]) ? 18L : 6L) : 18L)
+                                   ? ((round == 0) ? ((oi == 0 && cached_wx_name[0]) ? 18L : 10L) : 18L)
                                    : ((oi == 0 && win_idx >= 0) ? 20L : 10L);
                 if (pass == 1 && wait_timeout_ms > 0 && wait_timeout_ms < max_wait_ms) {
                     max_wait_ms = (long)wait_timeout_ms;
@@ -2716,6 +2716,7 @@ static int afr_scan_and_patch_got(
     }
 
     int patched = 0;
+    int diag_logged = 0;
     for (int i = 0; i < n_targets; i++) {
         if (targets[i].got_addr >= code_base && targets[i].got_addr < code_end) continue;
         if (data_end > data_base && targets[i].got_addr >= data_base && targets[i].got_addr < data_end) continue;
@@ -2723,14 +2724,49 @@ static int afr_scan_and_patch_got(
         if (page_base >= code_base && page_base < code_end) continue;
         if (data_end > data_base && page_base >= data_base && page_base < data_end) continue;
         int need_prot = !(targets[i].prot & KVME_PROT_WRITE);
+        int mp_rc = 0, vm_rc = 0;
         if (need_prot) {
-            if (kernel_mprotect(pid, (intptr_t)page_base, 0x4000, targets[i].prot | KVME_PROT_WRITE) != 0 &&
-                kernel_set_vmem_protection(pid, (intptr_t)page_base, 0x4000, targets[i].prot | KVME_PROT_WRITE) != 0)
+            mp_rc = kernel_mprotect(pid, (intptr_t)page_base, 0x4000, targets[i].prot | KVME_PROT_WRITE);
+            if (mp_rc != 0) {
+                vm_rc = kernel_set_vmem_protection(pid, (intptr_t)page_base, 0x4000, targets[i].prot | KVME_PROT_WRITE);
+            }
+            if (mp_rc != 0 && vm_rc != 0) {
+                /* Fallback for low_game prot=1 ONLY (< 4GB; NEVER touch high_sys >= 0x100000000ULL):
+                 * attempt direct mdbg_copyin with immediate mdbg_copyout readback verification (#133). */
+                if (targets[i].got_addr < 0x100000000ULL && targets[i].prot == KVME_PROT_READ) {
+                    int ci_rc = mdbg_copyin(pid, &targets[i].stub_addr, (intptr_t)targets[i].got_addr, 8);
+                    uint64_t rb = 0;
+                    int co_rc = (ci_rc == 0) ? mdbg_copyout(pid, (intptr_t)targets[i].got_addr, &rb, 8) : -1;
+                    int rb_ok = (ci_rc == 0 && co_rc == 0 && rb == targets[i].stub_addr) ? 1 : 0;
+                    if (rb_ok) {
+                        patched++;
+                        if (diag_logged < 8) {
+                            afr_trace("got_ro_fb: addr=0x%llx ok=1 mp=%d vm=%d",
+                                      (unsigned long long)targets[i].got_addr, mp_rc, vm_rc);
+                            diag_logged++;
+                        }
+                    } else if (diag_logged < 8) {
+                        afr_trace("got_fail: addr=0x%llx prot=%d mp=%d vm=%d ci=%d co=%d rb_ok=0",
+                                  (unsigned long long)targets[i].got_addr, targets[i].prot,
+                                  mp_rc, vm_rc, ci_rc, co_rc);
+                        diag_logged++;
+                    }
+                } else if (diag_logged < 8) {
+                    afr_trace("got_fail: addr=0x%llx prot=%d mp=%d vm=%d ci=-1",
+                              (unsigned long long)targets[i].got_addr, targets[i].prot, mp_rc, vm_rc);
+                    diag_logged++;
+                }
                 continue;
+            }
             /* Keep PROT_READ|PROT_WRITE (non-EXEC, W^X safe) to prevent SIGSEGV races with rtld/boot threads */
         }
-        if (mdbg_copyin(pid, &targets[i].stub_addr, (intptr_t)targets[i].got_addr, 8) == 0) {
+        int ci_rc = mdbg_copyin(pid, &targets[i].stub_addr, (intptr_t)targets[i].got_addr, 8);
+        if (ci_rc == 0) {
             patched++;
+        } else if (diag_logged < 8) {
+            afr_trace("got_fail: addr=0x%llx prot=%d mp=%d vm=%d ci=%d",
+                      (unsigned long long)targets[i].got_addr, targets[i].prot, mp_rc, vm_rc, ci_rc);
+            diag_logged++;
         }
     }
     free(targets);
@@ -2769,12 +2805,15 @@ static int afr_is_eboot_got_ready(pid_t pid, int low_addr_only) {
 
 static int afr_install_hooks(
     pid_t pid, const char *tid, const char *app0_hint, int low_addr_only,
+    int retry_count, const char *last_retry_reason,
     uint64_t orig_funcs_out[AFR_NUM_FUNCS], char *err_out, size_t err_sz
 ) {
     uint64_t t_start_ms = 0;
     synapse_note_seen_pid(pid, &t_start_ms);
-    afr_trace("hook: start tid=%s pid=%d low=%d t_ms=%llu",
-              tid ? tid : "", (int)pid, low_addr_only, (unsigned long long)t_start_ms);
+    afr_trace("hook: start tid=%s pid=%d low=%d retry=%d last=%s t_ms=%llu",
+              tid ? tid : "", (int)pid, low_addr_only, retry_count,
+              (last_retry_reason && last_retry_reason[0]) ? last_retry_reason : "none",
+              (unsigned long long)t_start_ms);
 
     char wd_diag[256] = "";
     if (afr_wd_is_disabled(tid, wd_diag, sizeof(wd_diag))) {
@@ -2785,9 +2824,28 @@ static int afr_install_hooks(
 
     char afr_dir[MAX_PATH_LEN];
     snprintf(afr_dir, sizeof(afr_dir), "/data/arabi_afr/%s", tid);
-    /* Resolve sandbox-visible alt root BEFORE collecting pairs (standalone elfldr without etaHEN) */
+    /* Resolve sandbox-visible alt root BEFORE collecting pairs (standalone elfldr without etaHEN).
+     * On retries (retry_count > 0), skip redundant probe if nullfs_ro is already mounted for this TID (#133). */
     char resolved_alt_root[128] = "";
-    afr_run_sandbox_probe(tid, resolved_alt_root, sizeof(resolved_alt_root));
+    int reused_active_nullfs = 0;
+    if (retry_count > 0) {
+        char expect_mnt[MAX_PATH_LEN];
+        snprintf(expect_mnt, sizeof(expect_mnt), "/mnt/sandbox/%s_000/arabi_afr", tid);
+        pthread_mutex_lock(&g_afr_nullfs_lock);
+        int mnt_match = (strcmp(g_afr_nullfs_mount_path, expect_mnt) == 0);
+        pthread_mutex_unlock(&g_afr_nullfs_lock);
+        if (mnt_match) {
+            pthread_mutex_lock(&g_afr_lock);
+            if (strcmp(g_afr_sandbox_status, "nullfs_ro") == 0 && g_afr_sandbox_root[0]) {
+                snprintf(resolved_alt_root, sizeof(resolved_alt_root), "%s", g_afr_sandbox_root);
+                reused_active_nullfs = 1;
+            }
+            pthread_mutex_unlock(&g_afr_lock);
+        }
+    }
+    if (!reused_active_nullfs) {
+        afr_run_sandbox_probe(tid, resolved_alt_root, sizeof(resolved_alt_root));
+    }
     /* Mandatory fail-safe: NEVER install hooks pointing to an unreachable /data path on chroot_blocked. */
     {
         char sb_st[32] = "", sb_msg[192] = "";
@@ -3201,7 +3259,9 @@ static void *afr_watcher_thread(void *arg) {
                             (void)write(lfd, use_tid, strlen(use_tid));
                             close(lfd);
                         }
-                        int n = afr_install_hooks(pid, use_tid, cur_app0, init_low, cached_orig_funcs, err, sizeof(err));
+                        int n = afr_install_hooks(pid, use_tid, cur_app0, init_low,
+                                                  retry_count, last_retry_reason,
+                                                  cached_orig_funcs, err, sizeof(err));
                         if (n > 0) {
                             unlink(AFR_ATTEMPT_LOCK);
                             attempt_lock_armed = 0;
@@ -3262,7 +3322,8 @@ static void *afr_watcher_thread(void *arg) {
                                           (int)MAX_AFR_RETRY_COUNT, (int)pid, use_tid);
                                 continue;
                             }
-                            usleep(100000);
+                            /* Fast 25ms retry pacing during the first 1s of boot (#133), 100ms afterwards */
+                            usleep((retry_ms < 1000L) ? 25000 : 100000);
                             continue;
                         } else {
                             /* CRITICAL SAFETY (#117): On fatal/unsafe failure (n == -1, e.g. state == 1 timeout),
