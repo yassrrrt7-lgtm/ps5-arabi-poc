@@ -1140,8 +1140,17 @@ typedef struct {
     char sb_on[MAX_PATH_LEN];
     char rel_on[256];
     unsigned long long free_mb;
-    int prio; /* 0 = common_temp, 1 = av_contents, 2 = other writable /user/* */
+    unsigned long long flags;
+    int prio; /* 0 = content_tmp, 1 = common_temp, 2 = playready, 3 = other writable /user/ */
 } AfrBridgeCand;
+
+static int afr_ends_with(const char *s, const char *suffix) {
+    if (!s || !suffix) return 0;
+    size_t sl = strlen(s);
+    size_t xl = strlen(suffix);
+    if (sl < xl) return 0;
+    return (strcmp(s + (sl - xl), suffix) == 0) ? 1 : 0;
+}
 
 static int afr_cmp_bridge_cand(const void *a, const void *b) {
     const AfrBridgeCand *ca = (const AfrBridgeCand *)a;
@@ -1172,17 +1181,23 @@ static int afr_probe_file_readable(const char *path) {
     return (nr > 0) ? 1 : 0;
 }
 
-/* Read-only mount discovery for /mnt/sandbox/<TID>_000/ (#140): zero nmount/unmount.
+/* Read-only mount discovery for /mnt/sandbox/<TID>_000/ (#141): zero nmount/unmount.
  * Uses getfsstat(..., MNT_NOWAIT) with dynamic buffer, falling back to locked getmntinfo(). */
 static int afr_collect_sandbox_mounts_and_cands(
     const char *sb_dir,
     AfrBridgeCand *cands,
     int max_cands,
     char *summary_out,
-    size_t summary_sz
+    size_t summary_sz,
+    int *sb_mnts_out,
+    int *user_mnts_out,
+    int *rdonly_out
 ) {
     static pthread_mutex_t s_afr_mntinfo_lock = PTHREAD_MUTEX_INITIALIZER;
     if (summary_out && summary_sz > 0) summary_out[0] = '\0';
+    if (sb_mnts_out) *sb_mnts_out = 0;
+    if (user_mnts_out) *user_mnts_out = 0;
+    if (rdonly_out) *rdonly_out = 0;
     if (!sb_dir || !sb_dir[0]) return 0;
 
     char sb_prefix[MAX_PATH_LEN + 2];
@@ -1219,6 +1234,7 @@ static int afr_collect_sandbox_mounts_and_cands(
 
     int sb_mnt_cnt = 0;
     int user_mnt_cnt = 0;
+    int rdonly_cnt = 0;
     int n_cands = 0;
     char user_list[768] = "";
     size_t ulen = 0;
@@ -1234,13 +1250,17 @@ static int afr_collect_sandbox_mounts_and_cands(
 
         const char *rel = on + pfx_len;
         if (!rel[0]) continue;
-        char entry[288];
+        char entry[320];
         if (strncmp(from, "/user/", 6) == 0) {
+            int is_ro = (mnts[i].f_flags & MNT_RDONLY) ? 1 : 0;
             user_mnt_cnt++;
-            snprintf(entry, sizeof(entry), "%s%s->%s", (ulen > 0) ? "," : "", from, rel);
+            snprintf(entry, sizeof(entry), "%s%s->%s%s",
+                     (ulen > 0) ? "," : "", from, rel, is_ro ? "(ro)" : "");
             afr_append_trunc(user_list, sizeof(user_list), &ulen, entry);
 
-            if ((mnts[i].f_flags & MNT_RDONLY) == 0 && n_cands < max_cands) {
+            if (is_ro) {
+                rdonly_cnt++;
+            } else if (n_cands < max_cands) {
                 int dup = 0;
                 for (int j = 0; j < n_cands; j++) {
                     if (strcmp(cands[j].host_base, from) == 0 && strcmp(cands[j].rel_on, rel) == 0) {
@@ -1254,12 +1274,18 @@ static int afr_collect_sandbox_mounts_and_cands(
                     snprintf(c->host_base, sizeof(c->host_base), "%s", from);
                     snprintf(c->sb_on, sizeof(c->sb_on), "%s", on);
                     snprintf(c->rel_on, sizeof(c->rel_on), "%s", rel);
-                    if (strstr(from, "common_temp") != NULL || strstr(rel, "common_temp") != NULL) {
+                    c->flags = (unsigned long long)mnts[i].f_flags;
+                    if (afr_ends_with(rel, "/content_tmp") || strcmp(rel, "content_tmp") == 0 ||
+                        afr_ends_with(from, "/content_tmp")) {
                         c->prio = 0;
-                    } else if (strstr(from, "av_contents") != NULL || strcmp(rel, "av_contents") == 0) {
+                    } else if (afr_ends_with(rel, "/common_temp") || strcmp(rel, "common_temp") == 0 ||
+                               afr_ends_with(from, "/common_temp")) {
                         c->prio = 1;
-                    } else {
+                    } else if (afr_ends_with(rel, "/playready") || strcmp(rel, "playready") == 0 ||
+                               afr_ends_with(from, "/playready")) {
                         c->prio = 2;
+                    } else {
+                        c->prio = 3;
                     }
                     n_cands++;
                 }
@@ -1278,7 +1304,7 @@ static int afr_collect_sandbox_mounts_and_cands(
         free(dyn_buf);
     }
 
-    /* Enrich free_mb outside any getmntinfo lock */
+    /* Enrich free_mb outside any getmntinfo lock (statvfs on host_base only) */
     for (int i = 0; i < n_cands; i++) {
         struct statvfs sv;
         if (statvfs(cands[i].host_base, &sv) == 0) {
@@ -1289,6 +1315,9 @@ static int afr_collect_sandbox_mounts_and_cands(
         qsort(cands, (size_t)n_cands, sizeof(AfrBridgeCand), afr_cmp_bridge_cand);
     }
 
+    if (sb_mnts_out) *sb_mnts_out = sb_mnt_cnt;
+    if (user_mnts_out) *user_mnts_out = user_mnt_cnt;
+    if (rdonly_out) *rdonly_out = rdonly_cnt;
     if (summary_out && summary_sz > 0) {
         if (user_mnt_cnt > 0) {
             snprintf(summary_out, summary_sz, "mnts=%d user_mnts=[%s]", sb_mnt_cnt, user_list);
@@ -1416,10 +1445,11 @@ static void afr_run_sandbox_probe(const char *tid, char *alt_root_out, size_t al
             }
         }
 
-        /* Stage-2 Isolated Branch (#140): reached ONLY when ok and mirrored paths failed
+        /* Stage-2 Isolated Branch (#141): reached ONLY when ok and mirrored paths failed
          * (e.g. 1MB sandbox without download0). Reads live mount table (read-only getfsstat/getmntinfo)
-         * and dynamically tests writable /user/* mounts inside /mnt/sandbox/<TID>_000/ with fast .probe
-         * before transferring AFR files via hardlink (with copy fallback). Zero nmount, zero unmount. */
+         * and dynamically tests writable user mounts inside /mnt/sandbox/<TID>_000/ with fast .probe
+         * before transferring AFR files via hardlink (with copy fallback). Zero nmount, zero unmount.
+         * Never checks st_dev equality (nullfs st_dev differs from bfs) and never uses access(W_OK). */
         {
             char user_tid_dir[MAX_PATH_LEN];
             snprintf(user_tid_dir, sizeof(user_tid_dir), "/user/data/arabi_afr/%s", tid);
@@ -1430,39 +1460,36 @@ static void afr_run_sandbox_probe(const char *tid, char *alt_root_out, size_t al
 
             AfrBridgeCand cands[AFR_MAX_BRIDGE_CANDS];
             char mnts_summary[1024] = "";
+            int sb_mnts = 0, user_mnts = 0, rdonly_mnts = 0;
             int n_cands = afr_collect_sandbox_mounts_and_cands(
-                sb_dir, cands, AFR_MAX_BRIDGE_CANDS, mnts_summary, sizeof(mnts_summary));
+                sb_dir, cands, AFR_MAX_BRIDGE_CANDS, mnts_summary, sizeof(mnts_summary),
+                &sb_mnts, &user_mnts, &rdonly_mnts);
 
             pthread_mutex_lock(&g_afr_lock);
             snprintf(g_afr_sandbox_mounts, sizeof(g_afr_sandbox_mounts), "%s", mnts_summary);
             pthread_mutex_unlock(&g_afr_lock);
-            afr_trace("sandbox: %s", mnts_summary);
+            afr_trace("sandbox: mnts=%d user=%d cands=%d rdonly=%d",
+                      sb_mnts, user_mnts, n_cands, rdonly_mnts);
 
             for (int ci = 0; ci < n_cands; ci++) {
-                struct stat st_host, st_sb;
-                if (stat(cands[ci].host_base, &st_host) != 0 || !S_ISDIR(st_host.st_mode)) continue;
-                if (stat(cands[ci].sb_on, &st_sb) != 0 || !S_ISDIR(st_sb.st_mode)) continue;
-
-                if (st_host.st_dev != st_sb.st_dev) {
-                    afr_trace("sandbox: bridge skip %s dev_mismatch hdev=%llu sdev=%llu",
-                              cands[ci].rel_on,
-                              (unsigned long long)st_host.st_dev,
-                              (unsigned long long)st_sb.st_dev);
+                struct stat st_host;
+                errno = 0;
+                if (stat(cands[ci].host_base, &st_host) != 0 || !S_ISDIR(st_host.st_mode)) {
+                    afr_trace("bridge_skip rel=%s why=stat_host err=%d", cands[ci].rel_on, errno);
                     continue;
                 }
 
-                struct statvfs sv_h, sv_s;
-                uint64_t free_h = 0, free_s = 0;
-                if (statvfs(cands[ci].host_base, &sv_h) != 0 || statvfs(cands[ci].sb_on, &sv_s) != 0) {
+                struct statvfs sv_h;
+                errno = 0;
+                if (statvfs(cands[ci].host_base, &sv_h) != 0) {
+                    afr_trace("bridge_skip rel=%s why=statvfs err=%d", cands[ci].rel_on, errno);
                     continue;
                 }
-                free_h = (uint64_t)sv_h.f_bavail * (uint64_t)sv_h.f_frsize;
-                free_s = (uint64_t)sv_s.f_bavail * (uint64_t)sv_s.f_frsize;
-                if (free_h <= req_bytes || free_s <= req_bytes) {
-                    afr_trace("sandbox: bridge skip %s low_space free=%lluMB sb_free=%lluMB req=%lluMB",
+                uint64_t free_h = (uint64_t)sv_h.f_bavail * (uint64_t)sv_h.f_frsize;
+                if (free_h <= req_bytes) {
+                    afr_trace("bridge_skip rel=%s why=low_space free=%lluMB req=%lluMB",
                               cands[ci].rel_on,
                               (unsigned long long)(free_h / (1024ULL * 1024ULL)),
-                              (unsigned long long)(free_s / (1024ULL * 1024ULL)),
                               (unsigned long long)(req_bytes / (1024ULL * 1024ULL)));
                     continue;
                 }
@@ -1485,24 +1512,43 @@ static void afr_run_sandbox_probe(const char *tid, char *alt_root_out, size_t al
                 }
 
                 /* Fast 16-byte .probe verification BEFORE transferring AFR files */
+                errno = 0;
                 afr_mkdir_p_0755(host_dir);
+                struct stat st_hd;
+                if (stat(host_dir, &st_hd) != 0 || !S_ISDIR(st_hd.st_mode)) {
+                    afr_trace("bridge_skip rel=%s why=mkdir err=%d", cands[ci].rel_on, errno);
+                    continue;
+                }
                 chmod(host_parent, 0755);
                 chmod(host_dir, 0755);
+
                 char host_probe[MAX_PATH_LEN];
                 char sb_probe[MAX_PATH_LEN];
                 snprintf(host_probe, sizeof(host_probe), "%s/.probe", host_dir);
                 snprintf(sb_probe, sizeof(sb_probe), "%s/.probe", sb_check_dir);
+                errno = 0;
                 int pwr = open(host_probe, O_WRONLY | O_CREAT | O_TRUNC, 0644);
                 ssize_t pn = -1;
+                int pwerr = errno;
                 if (pwr >= 0) {
                     const char *pm = "ARABI_AFR_PROBE\n";
+                    errno = 0;
                     pn = write(pwr, pm, 16);
+                    pwerr = (pn == 16) ? 0 : errno;
                     close(pwr);
                     chmod(host_probe, 0644);
                 }
-                if (pn != 16 || !afr_probe_file_readable(sb_probe)) {
+                if (pn != 16) {
+                    afr_trace("bridge_skip rel=%s why=probe_wr err=%d", cands[ci].rel_on, pwerr);
+                    afr_rm_tree(host_dir, 0);
+                    (void)rmdir(host_parent);
+                    continue;
+                }
+                errno = 0;
+                if (!afr_probe_file_readable(sb_probe)) {
                     int perr = errno;
-                    afr_trace("sandbox: bridge probe_fail dst=%s sb=%s err=%d", host_dir, sb_check_dir, perr);
+                    afr_trace("bridge_skip rel=%s why=probe_rd err=%d fl=0x%llx",
+                              cands[ci].rel_on, perr, cands[ci].flags);
                     afr_rm_tree(host_dir, 0);
                     (void)rmdir(host_parent);
                     continue;
@@ -1526,16 +1572,16 @@ static void afr_run_sandbox_probe(const char *tid, char *alt_root_out, size_t al
                     snprintf(g_afr_sandbox_status, sizeof(g_afr_sandbox_status), "av_bridge");
                     snprintf(g_afr_sandbox_root, sizeof(g_afr_sandbox_root), "%s", ingame_root);
                     snprintf(g_afr_sandbox_msg, sizeof(g_afr_sandbox_msg),
-                             "av_bridge %s -> %s (src=%s hl=%d cp=%d fail=%d lerr=%d sdev=%llu ddev=%llu free=%lluMB) %s",
+                             "av_bridge %s -> %s (src=%s hl=%d cp=%d fail=%d lerr=%d sdev=%llu ddev=%llu free=%lluMB)",
                              host_dir, ingame_root, bridge_src, hl_cnt, cp_cnt, fail_cnt, link_err,
-                             src_dev, dst_dev, free_mb, mnts_summary);
+                             src_dev, dst_dev, free_mb);
                     pthread_mutex_unlock(&g_afr_lock);
-                    afr_trace("sandbox: av_bridge OK dst=%s -> %s src=%s hl=%d cp=%d lerr=%d sdev=%llu ddev=%llu free=%lluMB",
-                              host_dir, ingame_root, bridge_src, hl_cnt, cp_cnt, link_err, src_dev, dst_dev, free_mb);
+                    afr_trace("sandbox: av_bridge OK dst=%s -> %s src=%s hl=%d cp=%d lerr=%d free=%lluMB",
+                              host_dir, ingame_root, bridge_src, hl_cnt, cp_cnt, link_err, free_mb);
                     return;
                 } else {
-                    afr_trace("sandbox: av_bridge failed dst=%s src=%s hl=%d cp=%d fail=%d err=%d lerr=%d sdev=%llu ddev=%llu",
-                              host_dir, bridge_src, hl_cnt, cp_cnt, fail_cnt, first_err, link_err, src_dev, dst_dev);
+                    afr_trace("bridge_skip rel=%s why=sync_fail hl=%d cp=%d fail=%d err=%d lerr=%d",
+                              cands[ci].rel_on, hl_cnt, cp_cnt, fail_cnt, first_err, link_err);
                     afr_rm_tree(host_dir, 0);
                     (void)rmdir(host_parent);
                 }
