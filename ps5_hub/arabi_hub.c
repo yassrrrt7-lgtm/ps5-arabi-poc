@@ -1628,10 +1628,10 @@ static int afr_alloc_wx_pages(
                  (unsigned long long)boot_state_va, state_src, n_cands);
         return -2;
     }
-    /* Safe startup pacing (#120): since from_file == 1 and mathematical p_memsz slack
-     * are already verified above, hook immediately when n_cands >= 10 (~150-350ms).
-     * Only wait briefly (t_gate_ms < 500ms) when n_cands < 10 so small games proceed cleanly at 500ms. */
-    if (n_cands < 10 && t_gate_ms < 500ULL) {
+    /* Safe startup pacing (#137): once from_file == 1, mathematical p_memsz slack,
+     * and >= 2 hot GOT candidates are verified, proceed immediately (synapse_verify_rw_state_va
+     * runs next). Only keep a brief 200ms settle when n_cands < 2. */
+    if (n_cands < 2 && t_gate_ms < 200ULL) {
         snprintf(err_out, err_sz, "wx early-boot wait (from_file=%d, cands=%d, t_ms=%llu)",
                  from_file, n_cands, (unsigned long long)t_gate_ms);
         return -2;
@@ -1678,12 +1678,25 @@ static int afr_alloc_wx_pages(
         uint32_t req_sz = (pass == 0) ? (uint32_t)AFR_STUB_CODE_SIZE : (uint32_t)AFR_STUB_DATA_SIZE;
         int pass_done = 0;
         int any_state0_retry = 0;
-        /* pass=0: fast 12ms round first, then 40ms fallback round only if no winner.
-         * pass=1: try winner first (40ms), then rotate across other candidates (18ms each)
-         * in the same call so an idle winner does not stall hook installation for seconds. */
-        int max_rounds = (pass == 0) ? 2 : 1;
+        /* #137: Fast 2ms polling with 30fps-safe ceilings (exits in 2-6ms on 60fps games,
+         * succeeds in ~33ms on 30fps games on the first attempt with retry=0).
+         * pass=0: round 0 gives 50ms when <=4 cands or cached winner (16ms otherwise), round 1 gives 60ms.
+         * pass=1: retry up to 3 rounds IN-PLACE on the already-scanned cands[] (capped at 1200ms)
+         * so we NEVER return -2 and waste ~300ms re-scanning eboot slacks and vmmap after pass=0 succeeded. */
+        int max_rounds = (pass == 0) ? 2 : 3;
+        struct timespec t_pass_start;
+        clock_gettime(CLOCK_MONOTONIC, &t_pass_start);
+        long pass1_total_cap_ms = (wait_timeout_ms > 0 && wait_timeout_ms < 1200) ? (long)wait_timeout_ms : 1200L;
 
         for (int round = 0; round < max_rounds && !pass_done; round++) {
+            if (pass == 1 && round > 0) {
+                struct timespec t_rnow;
+                clock_gettime(CLOCK_MONOTONIC, &t_rnow);
+                long pass1_elapsed = (t_rnow.tv_sec - t_pass_start.tv_sec) * 1000L +
+                                     (t_rnow.tv_nsec - t_pass_start.tv_nsec) / 1000000L;
+                if (pass1_elapsed >= pass1_total_cap_ms) break;
+                usleep(2000);
+            }
             int order_idx[MAX_HOT_CANDS];
             int n_order = 0;
             if (pass == 1 && win_idx >= 0 && win_idx < n_cands) {
@@ -1701,10 +1714,22 @@ static int afr_alloc_wx_pages(
                 uint64_t orig_func_va = cands[ci].orig_addr;
                 const char *cand_name = hot_names[cands[ci].prio];
                 long max_wait_ms = (pass == 0)
-                                   ? ((round == 0) ? ((oi == 0 && cached_wx_name[0]) ? 18L : 10L) : 18L)
-                                   : ((oi == 0 && win_idx >= 0) ? 20L : 10L);
-                if (pass == 1 && wait_timeout_ms > 0 && wait_timeout_ms < max_wait_ms) {
-                    max_wait_ms = (long)wait_timeout_ms;
+                                   ? ((round == 0)
+                                      ? (((oi == 0 && cached_wx_name[0]) || n_cands <= 4) ? 50L : 16L)
+                                      : 60L)
+                                   : ((oi == 0) ? 100L : 40L);
+                if (pass == 1) {
+                    struct timespec t_cnow;
+                    clock_gettime(CLOCK_MONOTONIC, &t_cnow);
+                    long pass1_elapsed = (t_cnow.tv_sec - t_pass_start.tv_sec) * 1000L +
+                                         (t_cnow.tv_nsec - t_pass_start.tv_nsec) / 1000000L;
+                    if (pass1_elapsed >= pass1_total_cap_ms) {
+                        oi = n_order;
+                        round = max_rounds;
+                        break;
+                    }
+                    long rem = pass1_total_cap_ms - pass1_elapsed;
+                    if (rem < max_wait_ms) max_wait_ms = rem;
                 }
 
                 AfrBootstrapState st_init;
@@ -1732,7 +1757,7 @@ static int afr_alloc_wx_pages(
                 struct timespec t_start, t_now;
                 clock_gettime(CLOCK_MONOTONIC, &t_start);
                 for (;;) {
-                    usleep(1000);
+                    usleep(2000);
                     if (!synapse_is_pid_alive(pid)) break;
                     if (mdbg_copyout(pid, (intptr_t)boot_state_va, &st_cur, sizeof(st_cur)) == 0 &&
                         (st_cur.magic != AFR_BOOT_STATE_MAGIC || st_cur.state == 2)) break;
@@ -1836,8 +1861,8 @@ static int afr_alloc_wx_pages(
                         snprintf(g_afr_wx_win_tid, sizeof(g_afr_wx_win_tid), "%s", tid_hint ? tid_hint : "");
                         g_afr_wx_win_pid = pid;
                         pthread_mutex_unlock(&g_afr_lock);
-                        afr_trace("wx: pass=1 wait_done name=%s state=2 arena=0x%llx calls=%llu restore_ok=1 t_ms=%llu",
-                                  cand_name, (unsigned long long)alloc_data,
+                        afr_trace("wx: pass=1 wait_done r=%d name=%s state=2 arena=0x%llx calls=%llu restore_ok=1 t_ms=%llu",
+                                  round, cand_name, (unsigned long long)alloc_data,
                                   (unsigned long long)st_cur.call_count,
                                   (unsigned long long)t_pass_ms);
                     }
@@ -3021,9 +3046,9 @@ static void *afr_watcher_thread(void *arg) {
                     continue;
                 }
                 int init_low = afr_is_eboot_low(pid);
-                if (retry_ms < 20L || !synapse_is_proc_eboot_ready(pid, ready_err, sizeof(ready_err)) ||
+                if (!synapse_is_proc_eboot_ready(pid, ready_err, sizeof(ready_err)) ||
                     (!afr_is_eboot_got_ready(pid, init_low) && retry_ms < 600L)) {
-                    usleep(15000);
+                    usleep(5000);
                     continue;
                 }
 
