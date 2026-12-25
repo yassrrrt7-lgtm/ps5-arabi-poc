@@ -120,6 +120,56 @@ def analyze_compacted_font(payload: bytes) -> tuple[int, str, bool, dict]:
     return fid, fname, True, stats
 
 
+def is_arabic_codepoint(cp: int) -> bool:
+    """Return True for Arabic letters, presentation forms, and Arabic punctuation."""
+    return (
+        (0x0600 <= cp <= 0x06FF)
+        or (0x0750 <= cp <= 0x077F)
+        or (0x08A0 <= cp <= 0x08FF)
+        or (0xFB50 <= cp <= 0xFDFF)
+        or (0xFE70 <= cp <= 0xFEFC)
+    )
+
+
+def extract_compacted_font_spacers(payload: bytes, em_square: int = SWF_EM_SQUARE) -> dict[int, int]:
+    """Dynamically detect blank/invisible spacer glyphs in a Tag 1005 font.
+
+    Returns {codepoint: scaled_advance} for every glyph sharing the shape offset
+    of space glyphs (U+0020 / U+00A0 / U+200B / U+3000), excluding basic ASCII
+    alphanumerics (A-Z, a-z, 0-9). Zero hardcoded font names or game IDs.
+    """
+    nul = payload.find(b"\x00", 2)
+    if nul < 2 or nul + 19 > len(payload):
+        return {}
+    off = nul + 1
+    _flags, nom, _asc, _desc, _lead, ng, gsize = struct.unpack_from("<HHHHHII", payload, off)
+    gt = off + 18 + gsize
+    if ng == 0 or gt + ng * 8 > len(payload):
+        return {}
+
+    adv_scale = em_square / float(nom if nom > 0 else 256)
+    entries: list[tuple[int, int, int]] = []
+    space_offs: set[int] = set()
+    for i in range(ng):
+        code, adv, shape_off = struct.unpack_from("<HHI", payload, gt + i * 8)
+        entries.append((code, adv, shape_off))
+        if code in (0x0020, 0x00A0, 0x200B, 0x3000):
+            space_offs.add(shape_off)
+
+    if not space_offs:
+        return {}
+
+    spacers: dict[int, int] = {}
+    for code, adv, shape_off in entries:
+        if shape_off not in space_offs:
+            continue
+        if (0x30 <= code <= 0x39) or (0x41 <= code <= 0x5A) or (0x61 <= code <= 0x7A):
+            continue
+        scaled_adv = max(0, min(32767, int(round(adv * adv_scale))))
+        spacers[code] = scaled_adv
+    return spacers
+
+
 def load_glyphs_from_ttf(
     ttf_path: str,
     ranges: tuple[tuple[int, int], ...] = (
@@ -131,28 +181,53 @@ def load_glyphs_from_ttf(
         (0xFE70, 0xFEFC),
     ),
     em_square: int = SWF_EM_SQUARE,
+    arabic_scale: float = 1.0,
+    latin_scale: float = 1.0,
+    blank_codepoints: set[int] | None = None,
 ) -> tuple[dict[int, GlyphSpec], tuple[int, int, int]]:
-    """Extract engine-agnostic vector GlyphSpecs and scaled (ascent, descent, leading) from any TTF/OTF."""
+    """Extract engine-agnostic vector GlyphSpecs and scaled (ascent, descent, leading) from any TTF/OTF.
+
+    Supports independent optical scaling (`arabic_scale`, `latin_scale`) anchored to baseline Y=0
+    with automatic ascent/descent balancing to avoid clipping.
+    """
     from fontTools.pens.recordingPen import RecordingPen
     from fontTools.ttLib import TTFont
 
     tt = TTFont(ttf_path)
     upem = float(tt["head"].unitsPerEm)
-    scale = em_square / upem
+    base_scale = em_square / upem
     cmap = tt.getBestCmap() or {}
     hmtx = tt["hmtx"]
     gset = tt.getGlyphSet()
     hhea = tt["hhea"]
-    ascent = max(0, int(round(hhea.ascent * scale)))
-    descent = max(0, int(round(-hhea.descent * scale)))
-    leading = max(0, int(round(hhea.lineGap * scale)))
+    max_scale = max(float(arabic_scale), float(latin_scale), 0.1)
+    ascent = max(0, int(round(hhea.ascent * base_scale * max_scale)))
+    descent = max(0, int(round(-hhea.descent * base_scale * max_scale)))
+    leading = max(0, int(round(hhea.lineGap * base_scale * max_scale)))
+    force_blank = set(blank_codepoints or ())
 
+    max_asc_seen = ascent
+    max_desc_seen = descent
     glyphs: dict[int, GlyphSpec] = {}
     for lo, hi in ranges:
         for cp in range(lo, hi + 1):
             gname = cmap.get(cp)
             if not gname:
                 continue
+            g_mult = float(arabic_scale) if is_arabic_codepoint(cp) else float(latin_scale)
+            scale = base_scale * g_mult
+            adv_w, _ = hmtx[gname]
+            scaled_adv = max(0, min(32767, int(round(adv_w * scale))))
+
+            if cp in force_blank:
+                glyphs[cp] = GlyphSpec(
+                    codepoint=cp,
+                    advance=scaled_adv,
+                    bounds=(0, 0, 0, 0),
+                    contours=[],
+                )
+                continue
+
             rp = RecordingPen()
             gset[gname].draw(rp)
             contours: list[list[tuple[int, int, bool]]] = []
@@ -161,10 +236,14 @@ def load_glyphs_from_ttf(
             xmax = ymax = -10**9
             has_pts = False
 
+            def _clamp16(v: int) -> int:
+                return -32760 if v < -32760 else (32760 if v > 32760 else v)
+
             def _pt(p: tuple[float, float]) -> tuple[int, int]:
                 nonlocal xmin, xmax, ymin, ymax, has_pts
-                x = int(round(p[0] * scale))
-                y = int(round(-p[1] * scale))
+                x = _clamp16(int(round(p[0] * scale)))
+                # Baseline stays strictly anchored at Y=0 (TTF Y-up -> SWF Y-down)
+                y = _clamp16(int(round(-p[1] * scale)))
                 if not has_pts:
                     xmin = xmax = x
                     ymin = ymax = y
@@ -198,14 +277,24 @@ def load_glyphs_from_ttf(
                         cur = []
             if cur:
                 contours.append(cur)
-            adv_w, _ = hmtx[gname]
-            bounds = (xmin, xmax, ymin, ymax) if has_pts else (0, 0, 0, 0)
+            if has_pts:
+                bounds = (xmin, xmax, ymin, ymax)
+                if -ymin > max_asc_seen:
+                    max_asc_seen = -ymin
+                if ymax > max_desc_seen:
+                    max_desc_seen = ymax
+            else:
+                bounds = (0, 0, 0, 0)
             glyphs[cp] = GlyphSpec(
                 codepoint=cp,
-                advance=int(round(adv_w * scale)),
+                advance=scaled_adv,
                 bounds=bounds,
                 contours=contours,
             )
+
+    # Ensure balanced Ascent/Descent without clipping scaled glyphs (int16 safe)
+    ascent = min(32760, max(ascent, max_asc_seen))
+    descent = min(32760, max(descent, max_desc_seen))
     return glyphs, (ascent, descent, leading)
 
 
@@ -536,11 +625,14 @@ class ScaleformGFXPlugin(FontPlugin):
         glyphs: dict[int, GlyphSpec],
         codepoint_range: tuple[int, int] | list[tuple[int, int]] | tuple[tuple[int, int], ...] | None = None,
         metrics: tuple[int, int, int] = (17408, 5120, 2048),
+        blank_codepoints: set[int] | None = None,
     ) -> ScaleformGFXContainer:
         """Inject 2-byte UTF-16LE glyphs into DefineFont3 (75) or replace DefineCompactedFont (1005) in place.
 
         Preserves Tag 1000 (ExporterInfo), Tag 69 (FileAttributes), Tag 9 (SetBackgroundColor),
-        and all Tag 56 (ExportAssets) tags verbatim.
+        and all Tag 56 (ExportAssets) tags verbatim. Any blank/invisible spacer glyph detected
+        in the original Tag 1005 font (sharing space's shape offset) or listed in
+        `blank_codepoints` is emitted as a 0-contour transparent spacer preserving original advance.
         """
         if codepoint_range is None:
             ranges: tuple[tuple[int, int], ...] = self.DEFAULT_CODEPOINT_RANGES
@@ -561,11 +653,17 @@ class ScaleformGFXPlugin(FontPlugin):
         if not filtered:
             return container
 
+        forced_blank = set(blank_codepoints or ())
         has_df3 = any(t.code == TAG_DEFINE_FONT_3 for t in container.tags)
         self.last_patch_details: list[dict] = []
         for tag in container.tags:
             if tag.code == TAG_DEFINE_FONT_3:
-                tag.raw_payload = self._patch_define_font3(tag.raw_payload, filtered)
+                tag_glyphs = dict(filtered)
+                for bcp in forced_blank:
+                    if bcp in tag_glyphs:
+                        old_g = tag_glyphs[bcp]
+                        tag_glyphs[bcp] = GlyphSpec(codepoint=bcp, advance=old_g.advance, bounds=(0, 0, 0, 0), contours=[])
+                tag.raw_payload = self._patch_define_font3(tag.raw_payload, tag_glyphs)
                 tag.was_long = True
                 self.last_patch_details.append({"action": "patched_df3"})
             elif tag.code == TAG_DEFINE_COMPACTED_FONT and not has_df3:
@@ -579,13 +677,35 @@ class ScaleformGFXPlugin(FontPlugin):
                         **stats,
                     })
                     continue
+                spacer_map = extract_compacted_font_spacers(tag.raw_payload)
+                font_glyphs = dict(filtered)
+                spacers_preserved = 0
+                for cp in set(spacer_map.keys()) | forced_blank:
+                    if cp in font_glyphs:
+                        adv = spacer_map.get(cp, font_glyphs[cp].advance)
+                        font_glyphs[cp] = GlyphSpec(
+                            codepoint=cp,
+                            advance=adv,
+                            bounds=(0, 0, 0, 0),
+                            contours=[],
+                        )
+                        spacers_preserved += 1
+                    elif cp in spacer_map and any(lo <= cp <= hi for lo, hi in ranges):
+                        font_glyphs[cp] = GlyphSpec(
+                            codepoint=cp,
+                            advance=spacer_map[cp],
+                            bounds=(0, 0, 0, 0),
+                            contours=[],
+                        )
+                        spacers_preserved += 1
                 tag.code = TAG_DEFINE_FONT_3
-                tag.raw_payload = build_define_font3_payload(font_id, font_name, filtered, metrics=metrics)
+                tag.raw_payload = build_define_font3_payload(font_id, font_name, font_glyphs, metrics=metrics)
                 tag.was_long = True
                 self.last_patch_details.append({
                     "fid": font_id,
                     "name": font_name,
                     "action": "patched",
+                    "spacers_preserved": spacers_preserved,
                     **stats,
                 })
         return container

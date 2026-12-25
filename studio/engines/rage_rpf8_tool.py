@@ -1080,6 +1080,9 @@ def patch_rpf8_fonts(
     *,
     key_cache: Optional[dict] = None,
     compress: int = 1,
+    arabic_scale: float = 1.18,
+    latin_scale: float = 1.04,
+    blank_codepoints: Optional[set] = None,
 ) -> dict:
     """Universal RPF8 Scaleform font patcher (zero hardcoded Title IDs, names, or indices).
 
@@ -1103,13 +1106,20 @@ def patch_rpf8_fonts(
     codepoint_ranges = (
         (0x0020, 0x007E),
         (0x00A0, 0x00FF),
+        (0x03BC, 0x03BC),
         (0x0600, 0x077F),
         (0x2010, 0x2027),
         (0x2120, 0x2122),
         (0xFB50, 0xFDFF),
         (0xFE70, 0xFEFC),
     )
-    glyphs, metrics = load_glyphs_from_ttf(str(ttf_path), ranges=codepoint_ranges)
+    glyphs, metrics = load_glyphs_from_ttf(
+        str(ttf_path),
+        ranges=codepoint_ranges,
+        arabic_scale=arabic_scale,
+        latin_scale=latin_scale,
+        blank_codepoints=blank_codepoints,
+    )
 
     archive_bytes = orig_rpf_path.read_bytes()
     hdr = parse_rpf8_header(archive_bytes)
@@ -1185,7 +1195,13 @@ def patch_rpf8_fonts(
         exports = _parse_exports(cont)
 
         if n75 > 0 or n1005 > 0:
-            cont = plugin.inject_glyphs(cont, glyphs, codepoint_range=codepoint_ranges, metrics=metrics)
+            cont = plugin.inject_glyphs(
+                cont,
+                glyphs,
+                codepoint_range=codepoint_ranges,
+                metrics=metrics,
+                blank_codepoints=blank_codepoints,
+            )
             details = getattr(plugin, "last_patch_details", [])
             patched_list = [d for d in details if d.get("action") in ("patched", "patched_df3")]
             kept_list = [d for d in details if d.get("action") == "kept_orig"]
@@ -1280,6 +1296,8 @@ def patch_rpf8_fonts(
         "output_bytes": len(rebuilt),
         "output_sha256": hashlib.sha256(rebuilt).hexdigest(),
         "glyph_count": len(glyphs),
+        "arabic_scale": arabic_scale,
+        "latin_scale": latin_scale,
         "metrics": list(metrics),
         "entries_total": len(entries),
         "gfx_total": gfx_total,
@@ -1292,14 +1310,30 @@ def patch_rpf8_fonts(
     }
 
 
+def _parse_blank_codepoints(spec: str) -> set[int]:
+    out: set[int] = set()
+    for part in str(spec or "").split(","):
+        s = part.strip()
+        if not s:
+            continue
+        if s.upper().startswith("U+"):
+            s = "0x" + s[2:]
+        out.add(int(s, 0))
+    return out
+
+
 def _cmd_patch_fonts(args: argparse.Namespace) -> int:
     kc = load_tfit_cache(Path(args.key_cache)) if args.key_cache else None
+    blanks = _parse_blank_codepoints(args.blank_codepoints) if args.blank_codepoints else None
     rep = patch_rpf8_fonts(
         Path(args.rpf),
         Path(args.out),
         Path(args.ttf),
         key_cache=kc,
         compress=int(args.compress),
+        arabic_scale=float(args.arabic_scale),
+        latin_scale=float(args.latin_scale),
+        blank_codepoints=blanks,
     )
     print(json.dumps(rep, indent=2, ensure_ascii=False))
     return 0 if (rep["verify_ok"] and not rep["reopen_gfx_fail"]) else 1
@@ -1367,6 +1401,9 @@ def main() -> int:
     sp_pf.add_argument("--ttf", required=True, help="Source Arabic TTF/OTF font file")
     sp_pf.add_argument("--key-cache", default="", help="Path to TFIT key cache JSON (if input is encrypted)")
     sp_pf.add_argument("--compress", type=int, default=1, choices=(0, 1), help="0=store, 1=zlib deflate (-15)")
+    sp_pf.add_argument("--arabic-scale", type=float, default=1.18, help="Optical scale factor for Arabic glyphs (default: 1.18)")
+    sp_pf.add_argument("--latin-scale", type=float, default=1.04, help="Optical scale factor for Latin glyphs (default: 1.04)")
+    sp_pf.add_argument("--blank-codepoints", default="", help="Optional comma-separated codepoints forced to 0-contour blank spacers (e.g. 0x00B5,0x03BC)")
     sp_pf.set_defaults(func=_cmd_patch_fonts)
 
     args = ap.parse_args()

@@ -64,6 +64,7 @@ PLURAL_RE = re.compile(r"^\{([a-zA-Z0-9_]+):plural:([^|{}]+)\|([^{}]+)\}$")
 
 # Rich-text / invisible formatting tags (excluded from visible wrap width)
 INVISIBLE_TAG_RE = re.compile(r"<[^>]+>|~[^~\r\n]{1,120}~")
+INPUT_ICON_TAG_RE = re.compile(r"~INPUT(?:GROUP)?_[^~\r\n]+~")
 
 # Line break splitter: matches ~n~/~N~, <br>/<br/>/<BR ...>, CRLF, LF
 LINE_BREAK_RE = re.compile(r"(~[nN]~|<[bB][rR]\s*/?>|\r\n|\n)")
@@ -97,6 +98,8 @@ DEFAULT_PROFILE_CONFIG: Dict[str, Any] = {
     "strip_bidi": False,
     "convert_nl_to_br": False,
     "wrap_width": 0,
+    "arabic_scale": 1.0,
+    "line_break_token": "\n",
     "support_ligatures": True,
     "strip_diacritics": True,
     "fix_paired_tags": True,
@@ -190,6 +193,7 @@ ENGINE_PROFILES: Dict[str, Dict[str, Any]] = {
         "strip_bidi": False,
         "convert_nl_to_br": False,
         "wrap_width": 0,
+        "line_break_token": "~n~",
         "fix_paired_tags": True,
         "preserve_inline_prefixes": True,
         "cspace_mode": "off",
@@ -266,11 +270,53 @@ def _sentinel(idx: int) -> str:
     return "\u200F" + chr(0xE000 + idx) + "\u200F"
 
 
-def visible_length(text: str) -> int:
-    """Length of text excluding invisible rich-text / control tags (<...>, ~...~) and BiDi controls."""
+def visible_length(text: str, *, input_icon_width: int = 0) -> int:
+    """Length of text excluding invisible rich-text / control tags (<...>, ~...~) and BiDi controls.
+
+    When `input_icon_width > 0` (e.g. 3 for dialogue pre-wrap), button-icon tokens like
+    `~INPUT_...~` and `~INPUTGROUP_...~` count as `input_icon_width` visible characters.
+    """
     if not text:
         return 0
-    return len(BIDI_CTRL_RE.sub("", INVISIBLE_TAG_RE.sub("", text)))
+    s = text
+    extra = 0
+    if input_icon_width > 0:
+        icons = INPUT_ICON_TAG_RE.findall(s)
+        if icons:
+            extra = len(icons) * input_icon_width
+            s = INPUT_ICON_TAG_RE.sub("", s)
+    return len(BIDI_CTRL_RE.sub("", INVISIBLE_TAG_RE.sub("", s))) + extra
+
+
+def compute_safe_line_width(
+    source_texts: List[str],
+    *,
+    arabic_scale: float = 1.18,
+    percentile: float = 0.85,
+    directive_filter: Optional[str] = "~z~",
+    min_chars: int = 32,
+    max_chars: int = 56,
+) -> int:
+    """Dynamically compute a safe visible Arabic wrap width from source dialogue line lengths.
+
+    Zero hardcoded game IDs. Computes the requested percentile of visible segment lengths
+    (splitting on existing `~n~`, `~sl:...~`, newlines) and divides by `arabic_scale`.
+    """
+    lens: List[int] = []
+    for raw in source_texts:
+        s = str(raw or "")
+        if directive_filter and directive_filter not in s:
+            continue
+        for seg in re.split(r"~[nN]~|~sl:[^~\r\n]+~|\r\n|\n", s):
+            vl = visible_length(seg, input_icon_width=3)
+            if vl > 0:
+                lens.append(vl)
+    if not lens:
+        return max(min_chars, min(max_chars, int(round(52.0 / max(0.5, arabic_scale)))))
+    lens.sort()
+    idx = min(len(lens) - 1, max(0, int(len(lens) * percentile)))
+    raw_width = lens[idx] / max(0.5, float(arabic_scale))
+    return max(min_chars, min(max_chars, int(round(raw_width))))
 
 
 def strip_bidi_controls(text: str) -> str:
@@ -318,26 +364,48 @@ def _split_atomic_chunks(text: str) -> List[str]:
     return words
 
 
-def wrap_visible_words(line: str, wrap_width: int) -> List[str]:
+def wrap_visible_words(
+    line: str,
+    wrap_width: int,
+    *,
+    preserve_inline_prefixes: bool = False,
+    input_icon_width: int = 3,
+    balance_inline_colors: bool = True,
+) -> List[str]:
     """
-    Greedy word-wrap measured STRICTLY on visible characters (rich-text tags count as 0).
-    Never splits inside a protected token or mid-word.
+    Greedy word-wrap measured STRICTLY on visible characters (control/color tags count as 0;
+    `~INPUT_...~` button tags count as `input_icon_width`).
+    - Keeps leading inline directive prefix (e.g. `~z~`, `~m~`) on the FIRST line only.
+    - Never splits inside a protected token or mid-word.
+    - Balances split inline color pairs (`~o~...~s~`) across line breaks by closing `~s~` at the
+      end of the first line and reopening the active open tag at the start of the next line.
     """
     if not line:
         return [""]
-    if wrap_width <= 0 or visible_length(line) <= wrap_width:
+    if wrap_width <= 0:
         return [line]
 
-    words = _split_atomic_chunks(line.strip())
-    if not words:
-        return [""]
+    prefix = ""
+    body = line
+    if preserve_inline_prefixes:
+        pm = INLINE_PREFIX_RE.match(line)
+        if pm:
+            prefix = pm.group(0)
+            body = line[len(prefix):]
+
+    if visible_length(body, input_icon_width=input_icon_width) <= wrap_width:
+        return [line]
+
+    words = _split_atomic_chunks(body.strip())
+    if len(words) <= 1:
+        return [line]
 
     wrapped: List[str] = []
     cur_words: List[str] = []
     cur_len = 0
 
     for w in words:
-        w_len = visible_length(w)
+        w_len = visible_length(w, input_icon_width=input_icon_width)
         if not cur_words:
             cur_words.append(w)
             cur_len = w_len
@@ -350,6 +418,26 @@ def wrap_visible_words(line: str, wrap_width: int) -> List[str]:
             cur_len = w_len
     if cur_words:
         wrapped.append(" ".join(cur_words))
+
+    if len(wrapped) > 1 and balance_inline_colors:
+        balanced: List[str] = []
+        active_color_stack: List[str] = []
+        for idx, seg in enumerate(wrapped):
+            reopen_prefix = "".join(active_color_stack)
+            # Scan tokens in this segment to update open inline color stack
+            for m in TOKEN_RE.finditer(seg):
+                tok = m.group(0)
+                if tok == INLINE_COLOR_CLOSE_TAG:
+                    if active_color_stack:
+                        active_color_stack.pop()
+                elif INLINE_COLOR_OPEN_RE.match(tok):
+                    active_color_stack.append(tok)
+            close_suffix = (INLINE_COLOR_CLOSE_TAG * len(active_color_stack)) if (idx < len(wrapped) - 1) else ""
+            balanced.append(reopen_prefix + seg + close_suffix)
+        wrapped = balanced
+
+    if prefix and wrapped:
+        wrapped[0] = prefix + wrapped[0]
     return wrapped
 
 
@@ -549,6 +637,8 @@ def shape_arabic_text(
     *,
     nl_token: Optional[str] = None,
     wrap_width: Optional[int] = None,
+    max_line_chars: Optional[int] = None,
+    arabic_scale: Optional[float] = None,
     use_lro: Optional[bool] = None,
     base_dir: Optional[str] = None,
     cspace_mode: Optional[str] = None,
@@ -558,8 +648,10 @@ def shape_arabic_text(
     """
     Full multi-line Arabic shaping pipeline:
       1. Optionally unescape HTML entities.
-      2. Split on `\\r\\n`, `\\n`, `<br>`, `<br/>`, `~n~`, `~N~` BEFORE BiDi.
-      3. Wrap each logical segment strictly by visible character width (tags = 0).
+      2. Split on `\\r\\n`, `\\n`, `<br>`, `<br/>`, `~n~`, `~N~` (and `~sl:...~` when preserving
+         inline prefixes) BEFORE BiDi — never merging across existing breaks.
+      3. Pre-wrap each logical segment strictly by visible character width (tags = 0,
+         `~INPUT_...~` = 3), keeping leading `~z~` on line 1 only and balancing `~o~...~s~` pairs.
       4. Reshape + BiDi (`base_dir="R"`) with unlimited PUA token guards.
       5. Restore paired Rich Text tags so `<open>` stays LEFT of `</close>` for Unity TMP.
       6. Strip invisible BiDi control chars when `use_lro=False` & `strip_bidi=True`.
@@ -572,6 +664,7 @@ def shape_arabic_text(
         engine_profile=engine_profile,
         cfg=cfg,
         wrap_width=wrap_width,
+        arabic_scale=arabic_scale,
         use_lro=use_lro,
         base_dir=base_dir,
         cspace_mode=cspace_mode,
@@ -589,7 +682,33 @@ def shape_arabic_text(
     else:
         join_br = None
 
-    wrap_w = int(eff.get("wrap_width") or 0)
+    default_sep = str(eff.get("line_break_token") or "\n")
+    line_sep = join_br if join_br is not None else default_sep
+    preserve_pfx = bool(eff.get("preserve_inline_prefixes", False))
+
+    if max_line_chars is not None and max_line_chars > 0:
+        eff_scale = max(0.5, float(eff.get("arabic_scale") or 1.0))
+        wrap_w = max(16, int(round(max_line_chars / eff_scale))) if arabic_scale is not None else int(max_line_chars)
+    else:
+        raw_w = int(eff.get("wrap_width") or 0)
+        eff_scale = max(0.5, float(eff.get("arabic_scale") or 1.0))
+        wrap_w = max(16, int(round(raw_w / eff_scale))) if (raw_w > 0 and arabic_scale is not None) else raw_w
+
+    def _wrap_and_shape_chunk(chunk: str) -> str:
+        if not chunk or not HAS_ARABIC_LETTERS_RE.search(chunk):
+            return chunk
+        if wrap_w > 0 and visible_length(chunk, input_icon_width=3) > wrap_w:
+            wrapped = wrap_visible_words(
+                chunk,
+                wrap_w,
+                preserve_inline_prefixes=preserve_pfx,
+                input_icon_width=3,
+                balance_inline_colors=True,
+            )
+            if len(wrapped) > 1:
+                return line_sep.join(shape_line(wl, cfg=eff) for wl in wrapped)
+        return shape_line(chunk, cfg=eff)
+
     parts = LINE_BREAK_RE.split(text)
     out_parts: List[str] = []
 
@@ -600,13 +719,23 @@ def shape_arabic_text(
             out_parts.append(join_br if join_br is not None else part)
             continue
 
-        line_sep = join_br if join_br is not None else "\n"
-        if wrap_w > 0 and visible_length(part) > wrap_w:
-            wrapped = wrap_visible_words(part, wrap_w)
-            shaped_lines = [shape_line(wl, cfg=eff) for wl in wrapped]
-            out_parts.append(line_sep.join(shaped_lines))
+        # Never merge across existing ~sl:...~ timed segments when preserving inline prefixes
+        if preserve_pfx and "~sl:" in part:
+            pm = INLINE_PREFIX_RE.match(part)
+            lead_pfx = pm.group(0) if pm else ""
+            body = part[len(lead_pfx):] if lead_pfx else part
+            segs = INLINE_TIMING_SPLIT_RE.split(body)
+            shaped_segs: List[str] = []
+            for seg in segs:
+                if not seg:
+                    continue
+                if INLINE_TIMING_SPLIT_RE.fullmatch(seg):
+                    shaped_segs.append(seg)
+                else:
+                    shaped_segs.append(_wrap_and_shape_chunk(seg))
+            out_parts.append(lead_pfx + "".join(shaped_segs))
         else:
-            out_parts.append(shape_line(part, cfg=eff))
+            out_parts.append(_wrap_and_shape_chunk(part))
 
     result = "".join(out_parts)
     if eff.get("strip_bidi", False) and not eff.get("use_lro", False):
