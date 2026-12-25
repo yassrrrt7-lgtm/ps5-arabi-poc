@@ -918,6 +918,20 @@ def call_gemini_with_retry(
                 )
                 time.sleep(wait)
                 continue
+            if e.code in (500, 502, 503, 504):
+                fallbacks = state.get("fallback_models") or []
+                while fallbacks and fallbacks[0] == model:
+                    fallbacks.pop(0)
+                if fallbacks:
+                    old = f"{ep_id}/{model}"
+                    state["active_model"] = fallbacks.pop(0)
+                    transient_attempts = 0
+                    state["switched_models"].append((old, f"{ep_id}/{state['active_model']}", e.code))
+                    print(
+                        f"[fallback] HTTP {e.code} overload exhausted on {old}; switching to {ep_id}/{state['active_model']}...",
+                        flush=True,
+                    )
+                    continue
             raise RuntimeError(f"Gemini API HTTP {e.code} on {ep_id}/{model}: {safe_body[:400]}") from None
         except (urllib.error.URLError, json.JSONDecodeError, KeyError, IndexError, TimeoutError, RuntimeError) as e:
             safe_err = redact_secret(str(e), api_key)
