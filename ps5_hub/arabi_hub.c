@@ -1214,10 +1214,18 @@ static void afr_run_sandbox_probe(const char *tid, char *alt_root_out, size_t al
             }
         }
 
-        /* Priority (3): Universal Zero-Copy nullfs MNT_RDONLY into dedicated <sb_dir>/arabi_afr (NEVER app0) */
+        /* Priority (3): Universal Zero-Copy nullfs MNT_NOEXEC from /user/data (non-stacked, matching PS5 5.50)
+         * into dedicated <sb_dir>/arabi_afr (NEVER app0). Falls back to /data only if /user/data unavailable. */
         {
             chmod("/data/arabi_afr", 0755);
             afr_chmod_tree(tid_dir, 0);
+
+            char user_tid_dir[MAX_PATH_LEN];
+            snprintf(user_tid_dir, sizeof(user_tid_dir), "/user/data/arabi_afr/%s", tid);
+            struct stat ust;
+            const char *nullfs_src = (stat(user_tid_dir, &ust) == 0 && S_ISDIR(ust.st_mode))
+                                     ? user_tid_dir
+                                     : tid_dir;
 
             char sb_afr_dst[MAX_PATH_LEN];
             snprintf(sb_afr_dst, sizeof(sb_afr_dst), "%s/arabi_afr", sb_dir);
@@ -1236,14 +1244,14 @@ static void afr_run_sandbox_probe(const char *tid, char *alt_root_out, size_t al
             int mk_err = (mk_rc != 0) ? errno : 0;
             if (mk_rc == 0 || mk_err == EEXIST) {
                 chmod(sb_afr_dst, 0755);
-                int mstate = afr_check_nullfs_mounted(sb_afr_dst, tid_dir);
+                int mstate = afr_check_nullfs_mounted(sb_afr_dst, nullfs_src);
                 int mounted_now = 0;
                 int nm_rc = 0, nm_err = 0;
                 char nm_errmsg[256];
                 memset(nm_errmsg, 0, sizeof(nm_errmsg));
 
                 if (mstate == 1) {
-                    /* Already mounted as nullfs from tid_dir — reuse cleanly */
+                    /* Already mounted as nullfs from nullfs_src — reuse cleanly */
                     nm_rc = 0;
                 } else if (mstate == 0) {
                     struct iovec iov[8];
@@ -1257,14 +1265,14 @@ static void afr_run_sandbox_probe(const char *tid, char *alt_root_out, size_t al
                     iov[3].iov_len  = strlen(sb_afr_dst) + 1;
                     iov[4].iov_base = (void *)"target";
                     iov[4].iov_len  = sizeof("target");
-                    iov[5].iov_base = (void *)tid_dir;
-                    iov[5].iov_len  = strlen(tid_dir) + 1;
+                    iov[5].iov_base = (void *)nullfs_src;
+                    iov[5].iov_len  = strlen(nullfs_src) + 1;
                     iov[6].iov_base = (void *)"errmsg";
                     iov[6].iov_len  = sizeof("errmsg");
                     iov[7].iov_base = nm_errmsg;
                     iov[7].iov_len  = sizeof(nm_errmsg);
                     errno = 0;
-                    nm_rc = nmount(iov, 8, MNT_RDONLY);
+                    nm_rc = nmount(iov, 8, MNT_NOEXEC);
                     nm_err = (nm_rc != 0) ? errno : 0;
                     nm_errmsg[sizeof(nm_errmsg) - 1] = '\0';
                     if (nm_rc == 0) mounted_now = 1;
@@ -1275,8 +1283,26 @@ static void afr_run_sandbox_probe(const char *tid, char *alt_root_out, size_t al
                 }
 
                 if (nm_rc == 0) {
-                    int rd_ok = afr_verify_mounted_readable(sb_afr_dst, tid_dir);
+                    int rd_ok = afr_verify_mounted_readable(sb_afr_dst, nullfs_src);
                     if (rd_ok) {
+                        /* Concise uid/gid/mode diagnostic for source, av_contents, and mounted dst (#135) */
+                        struct stat st_src, st_av, st_dst;
+                        char av_path[MAX_PATH_LEN];
+                        snprintf(av_path, sizeof(av_path), "%s/av_contents", sb_dir);
+                        int has_src = (stat(nullfs_src, &st_src) == 0);
+                        int has_av  = (stat(av_path, &st_av) == 0);
+                        int has_dst = (stat(sb_afr_dst, &st_dst) == 0);
+                        afr_trace("nullfs_perm: src=%d:%d:0%o av=%d:%d:0%o dst=%d:%d:0%o",
+                                  has_src ? (int)st_src.st_uid : -1,
+                                  has_src ? (int)st_src.st_gid : -1,
+                                  has_src ? (unsigned int)(st_src.st_mode & 0777) : 0,
+                                  has_av  ? (int)st_av.st_uid  : -1,
+                                  has_av  ? (int)st_av.st_gid  : -1,
+                                  has_av  ? (unsigned int)(st_av.st_mode & 0777) : 0,
+                                  has_dst ? (int)st_dst.st_uid : -1,
+                                  has_dst ? (int)st_dst.st_gid : -1,
+                                  has_dst ? (unsigned int)(st_dst.st_mode & 0777) : 0);
+
                         pthread_mutex_lock(&g_afr_nullfs_lock);
                         snprintf(g_afr_nullfs_mount_path, sizeof(g_afr_nullfs_mount_path), "%s", sb_afr_dst);
                         pthread_mutex_unlock(&g_afr_nullfs_lock);
@@ -1287,11 +1313,11 @@ static void afr_run_sandbox_probe(const char *tid, char *alt_root_out, size_t al
                         snprintf(g_afr_sandbox_status, sizeof(g_afr_sandbox_status), "nullfs_ro");
                         snprintf(g_afr_sandbox_root, sizeof(g_afr_sandbox_root), "/arabi_afr");
                         snprintf(g_afr_sandbox_msg, sizeof(g_afr_sandbox_msg),
-                                 "Zero-Copy nullfs_ro active: %s -> %s (in-game /arabi_afr, reused=%d)",
-                                 tid_dir, sb_afr_dst, (mstate == 1) ? 1 : 0);
+                                 "Zero-Copy nullfs_ro active: %s -> %s (MNT_NOEXEC, in-game /arabi_afr, reused=%d)",
+                                 nullfs_src, sb_afr_dst, (mstate == 1) ? 1 : 0);
                         pthread_mutex_unlock(&g_afr_lock);
-                        afr_trace("sandbox: nullfs_ro %s -> %s (in-game /arabi_afr, reused=%d)",
-                                  tid_dir, sb_afr_dst, (mstate == 1) ? 1 : 0);
+                        afr_trace("sandbox: nullfs_ro %s -> %s (MNT_NOEXEC, in-game /arabi_afr, reused=%d)",
+                                  nullfs_src, sb_afr_dst, (mstate == 1) ? 1 : 0);
                         return;
                     } else {
                         afr_trace("sandbox: nullfs_ro verify read failed path=%s (mounted_now=%d)",
@@ -1304,8 +1330,8 @@ static void afr_run_sandbox_probe(const char *tid, char *alt_root_out, size_t al
                         }
                     }
                 } else {
-                    afr_trace("sandbox: nullfs_ro nmount failed dst=%s rc=%d errno=%d errmsg=%s",
-                              sb_afr_dst, nm_rc, nm_err, nm_errmsg);
+                    afr_trace("sandbox: nullfs_ro nmount failed src=%s dst=%s rc=%d errno=%d errmsg=%s",
+                              nullfs_src, sb_afr_dst, nm_rc, nm_err, nm_errmsg);
                 }
             } else {
                 afr_trace("sandbox: nullfs_ro mkdir failed dst=%s errno=%d", sb_afr_dst, mk_err);
@@ -3136,7 +3162,7 @@ static void *afr_watcher_thread(void *arg) {
                                 last_hooked_pid,
                                 cached_stub_code, cached_stub_size,
                                 cached_stub_data, cached_data_size,
-                                cached_orig_funcs, stage_low, 0, cur_total);
+                                cached_orig_funcs, stage_low, 1, cur_total);
                             if (added > 0) {
                                 pthread_mutex_lock(&g_afr_lock);
                                 g_afr_hooks_installed += added;
