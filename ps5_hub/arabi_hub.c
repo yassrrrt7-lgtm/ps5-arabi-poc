@@ -286,6 +286,8 @@ static char g_afr_sandbox_status[32] = "unknown"; /* "ok" | "mirrored" | "chroot
 static char g_afr_sandbox_root[128] = "";         /* verified in-game alt root (e.g. /data/arabi_afr/<TID> or /temp0/arabi_afr/<TID>) */
 static char g_afr_sandbox_msg[192] = "";
 static char g_afr_sandbox_dirs[512] = "";         /* diagnostic summary of /mnt/sandbox/<TID>_000/ entries */
+static char g_afr_wx_win_name[64] = "";           /* cached winning wx candidate symbol name (#132) */
+static uint64_t g_afr_wx_win_got = 0;             /* cached winning wx GOT addr (#132) */
 
 /* Standalone privilege self-check state (build #128; real write probe #131) */
 static volatile sig_atomic_t g_shutdown_req = 0;
@@ -1543,6 +1545,73 @@ static int afr_collect_mod_rx_ranges(
     return n_mods;
 }
 
+static int afr_is_module_data_vma_ex(
+    const struct kinfo_vmentry *kve,
+    const AfrModRange *mods,
+    int n_mods,
+    uint64_t code_base,
+    uint64_t code_end,
+    uint64_t data_base,
+    uint64_t data_end,
+    int low_addr_only,
+    int allow_anon,
+    uint64_t *seg_sz_out,
+    const char **skip_reason_out
+) {
+    if (skip_reason_out) *skip_reason_out = NULL;
+    int prot = kve->kve_protection;
+    if (!((prot & KVME_PROT_READ) && !(prot & KVME_PROT_EXEC))) return 0;
+    if (kve->kve_start >= 0x700000000000ULL) return 0; /* Exclude Stack */
+    if (low_addr_only && kve->kve_start >= 0x100000000ULL) return 0;
+    if (afr_is_system_module_path(kve->kve_path)) return 0;
+
+    int is_low_game = (kve->kve_start < 0x100000000ULL);
+    uint64_t seg_sz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
+    uint64_t max_seg_sz = is_low_game ? (96ULL * 1024 * 1024) : (16ULL * 1024 * 1024);
+    if (seg_sz == 0) return 0;
+    if (seg_sz > max_seg_sz) {
+        if (is_low_game && skip_reason_out) *skip_reason_out = "gt_96mb";
+        return 0;
+    }
+
+    /* Explicit exclusion: never scan stub_code or stub_data */
+    if (code_end > code_base && kve->kve_start < code_end && kve->kve_end > code_base) {
+        if (is_low_game && skip_reason_out) *skip_reason_out = "stub_code";
+        return 0;
+    }
+    if (data_end > data_base && kve->kve_start < data_end && kve->kve_end > data_base) {
+        if (is_low_game && skip_reason_out) *skip_reason_out = "stub_data";
+        return 0;
+    }
+
+    int is_mod_seg = (strstr(kve->kve_path, "eboot.bin") != NULL ||
+                      strstr(kve->kve_path, ".sprx") != NULL ||
+                      strstr(kve->kve_path, ".prx") != NULL);
+    if (!is_mod_seg && allow_anon && kve->kve_path[0] == '\0') {
+        /* Allow COW/anonymous data/RELRO segment after a loaded game module RX end.
+         * Widened safely to 256 MB for low_game (< 0x100000000ULL) to cover large IL2CPP/UE GOTs (#132). */
+        uint64_t max_gap = is_low_game ? (256ULL * 1024ULL * 1024ULL) : (64ULL * 1024ULL * 1024ULL);
+        for (int mi = 0; mi < n_mods; mi++) {
+            if (kve->kve_start >= mods[mi].rx_end &&
+                kve->kve_start <= mods[mi].rx_end + max_gap) {
+                is_mod_seg = 1;
+                break;
+            }
+        }
+        /* For low_game RO/RELRO anonymous segments only (prot==READ), also accept if below 4GB
+         * and not excluded as system/stack/stub so late-split GOT pages are never missed. */
+        if (!is_mod_seg && is_low_game && prot == KVME_PROT_READ && seg_sz <= (16ULL * 1024 * 1024)) {
+            is_mod_seg = 1;
+        }
+    }
+    if (!is_mod_seg) {
+        if (is_low_game && skip_reason_out) *skip_reason_out = "no_mod_match";
+        return 0; /* Reject Heap, system libs, and unknown regions */
+    }
+    if (seg_sz_out) *seg_sz_out = seg_sz;
+    return 1;
+}
+
 static int afr_is_module_data_vma(
     const struct kinfo_vmentry *kve,
     const AfrModRange *mods,
@@ -1555,35 +1624,9 @@ static int afr_is_module_data_vma(
     int allow_anon,
     uint64_t *seg_sz_out
 ) {
-    int prot = kve->kve_protection;
-    if (!((prot & KVME_PROT_READ) && !(prot & KVME_PROT_EXEC))) return 0;
-    if (kve->kve_start >= 0x700000000000ULL) return 0; /* Exclude Stack */
-    if (low_addr_only && kve->kve_start >= 0x100000000ULL) return 0;
-    if (afr_is_system_module_path(kve->kve_path)) return 0;
-
-    uint64_t seg_sz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
-    if (seg_sz == 0 || seg_sz > 16ULL * 1024 * 1024) return 0;
-
-    /* Explicit exclusion: never scan stub_code or stub_data */
-    if (code_end > code_base && kve->kve_start < code_end && kve->kve_end > code_base) return 0;
-    if (data_end > data_base && kve->kve_start < data_end && kve->kve_end > data_base) return 0;
-
-    int is_mod_seg = (strstr(kve->kve_path, "eboot.bin") != NULL ||
-                      strstr(kve->kve_path, ".sprx") != NULL ||
-                      strstr(kve->kve_path, ".prx") != NULL);
-    if (!is_mod_seg && allow_anon && kve->kve_path[0] == '\0') {
-        /* Allow COW/anonymous data/RELRO segment within 64 MB after a loaded game module RX end */
-        for (int mi = 0; mi < n_mods; mi++) {
-            if (kve->kve_start >= mods[mi].rx_end &&
-                kve->kve_start <= mods[mi].rx_end + (64ULL * 1024ULL * 1024ULL)) {
-                is_mod_seg = 1;
-                break;
-            }
-        }
-    }
-    if (!is_mod_seg) return 0; /* Reject Heap, system libs, and unknown regions */
-    if (seg_sz_out) *seg_sz_out = seg_sz;
-    return 1;
+    return afr_is_module_data_vma_ex(
+        kve, mods, n_mods, code_base, code_end, data_base, data_end,
+        low_addr_only, allow_anon, seg_sz_out, NULL);
 }
 
 static int afr_alloc_wx_pages(
@@ -1662,7 +1705,7 @@ static int afr_alloc_wx_pages(
 
     enum { NUM_HOT_NAMES = 8 };
     const char *hot_names[NUM_HOT_NAMES] = {
-        "sceKernelGetProcessTimeCounter", "sceKernelGetProcessTime", "sceKernelClockGettime",
+        "sceKernelClockGettime", "sceKernelGetProcessTimeCounter", "sceKernelGetProcessTime",
         "clock_gettime", "gettimeofday", "sceKernelUsleep", "usleep", "nanosleep"
     };
     uint64_t hot_addrs[NUM_HOT_NAMES] = {0};
@@ -1753,11 +1796,25 @@ static int afr_alloc_wx_pages(
     }
     free(io_buf);
 
-    /* Sort candidates by hot_names priority ASC, then address ASC (eboot.bin first) */
+    /* Sort candidates: cached winning symbol/GOT first (#132), then hot_names priority ASC, then address ASC */
+    char cached_wx_name[64] = "";
+    uint64_t cached_wx_got = 0;
+    pthread_mutex_lock(&g_afr_lock);
+    snprintf(cached_wx_name, sizeof(cached_wx_name), "%s", g_afr_wx_win_name);
+    cached_wx_got = g_afr_wx_win_got;
+    pthread_mutex_unlock(&g_afr_lock);
+
     for (int i = 0; i < n_cands; i++) {
         for (int j = i + 1; j < n_cands; j++) {
-            if (cands[j].prio < cands[i].prio ||
-                (cands[j].prio == cands[i].prio && cands[j].got_addr < cands[i].got_addr)) {
+            int igot = (cached_wx_got && cands[i].got_addr == cached_wx_got) ? 0 : 1;
+            int jgot = (cached_wx_got && cands[j].got_addr == cached_wx_got) ? 0 : 1;
+            int inm = (cached_wx_name[0] && strcmp(hot_names[cands[i].prio], cached_wx_name) == 0) ? 0 : 1;
+            int jnm = (cached_wx_name[0] && strcmp(hot_names[cands[j].prio], cached_wx_name) == 0) ? 0 : 1;
+            if (jgot < igot ||
+                (jgot == igot && jnm < inm) ||
+                (jgot == igot && jnm == inm &&
+                 (cands[j].prio < cands[i].prio ||
+                  (cands[j].prio == cands[i].prio && cands[j].got_addr < cands[i].got_addr)))) {
                 AfrHotCand sw = cands[i];
                 cands[i] = cands[j];
                 cands[j] = sw;
@@ -1854,8 +1911,8 @@ static int afr_alloc_wx_pages(
                 uint64_t orig_func_va = cands[ci].orig_addr;
                 const char *cand_name = hot_names[cands[ci].prio];
                 long max_wait_ms = (pass == 0)
-                                   ? ((round == 0) ? 12L : 40L)
-                                   : ((oi == 0 && win_idx >= 0) ? 40L : 18L);
+                                   ? ((round == 0) ? ((oi == 0 && cached_wx_name[0]) ? 18L : 6L) : 18L)
+                                   : ((oi == 0 && win_idx >= 0) ? 20L : 10L);
                 if (pass == 1 && wait_timeout_ms > 0 && wait_timeout_ms < max_wait_ms) {
                     max_wait_ms = (long)wait_timeout_ms;
                 }
@@ -1970,6 +2027,10 @@ static int afr_alloc_wx_pages(
                         alloc_code = st_cur.arena_base;
                         *code_va_out = alloc_code;
                         win_idx = ci;
+                        pthread_mutex_lock(&g_afr_lock);
+                        snprintf(g_afr_wx_win_name, sizeof(g_afr_wx_win_name), "%s", cand_name);
+                        g_afr_wx_win_got = got_slot_va;
+                        pthread_mutex_unlock(&g_afr_lock);
                         afr_trace("wx: pass=0 hit r=%d name=%s got=0x%llx arena=0x%llx calls=%llu t_ms=%llu",
                                   round, cand_name, (unsigned long long)got_slot_va,
                                   (unsigned long long)alloc_code,
@@ -1977,6 +2038,10 @@ static int afr_alloc_wx_pages(
                                   (unsigned long long)t_pass_ms);
                     } else {
                         alloc_data = st_cur.arena_base;
+                        pthread_mutex_lock(&g_afr_lock);
+                        snprintf(g_afr_wx_win_name, sizeof(g_afr_wx_win_name), "%s", cand_name);
+                        g_afr_wx_win_got = got_slot_va;
+                        pthread_mutex_unlock(&g_afr_lock);
                         afr_trace("wx: pass=1 wait_done name=%s state=2 arena=0x%llx calls=%llu restore_ok=1 t_ms=%llu",
                                   cand_name, (unsigned long long)alloc_data,
                                   (unsigned long long)st_cur.call_count,
@@ -2592,14 +2657,26 @@ static int afr_scan_and_patch_got(
         int n_mods = mods ? afr_collect_mod_rx_ranges(vmbuf, vmsz, code_base, code_end, mods, 256) : 0;
         n_mods_trace = n_mods;
 
-        /* Pass 2: Scan ONLY data/RELRO segments belonging to loaded modules */
+        /* Pass 2: Scan ONLY data/RELRO segments belonging to loaded modules (plus safe low_game anon #132) */
+        int skip_logged = 0;
         for (char *vp = (char *)vmbuf; mods && vp < (char *)vmbuf + vmsz && n_targets < max_new;) {
             struct kinfo_vmentry *kve = (struct kinfo_vmentry *)vp;
             if (kve->kve_structsize <= 0) break;
             vp += kve->kve_structsize;
             int prot = kve->kve_protection;
             uint64_t seg_sz = 0;
-            if (!afr_is_module_data_vma(kve, mods, n_mods, code_base, code_end, data_base, data_end, low_addr_only, allow_anon, &seg_sz)) continue;
+            const char *skip_reason = NULL;
+            if (!afr_is_module_data_vma_ex(kve, mods, n_mods, code_base, code_end, data_base, data_end, low_addr_only, allow_anon, &seg_sz, &skip_reason)) {
+                if (skip_reason && already_patched_count == 0 && skip_logged < 6) {
+                    uint64_t rsz = (kve->kve_end > kve->kve_start) ? (kve->kve_end - kve->kve_start) : 0;
+                    afr_trace("skip_low_vma: start=0x%llx sz=%lluMB prot=%d reason=%s",
+                              (unsigned long long)kve->kve_start,
+                              (unsigned long long)(rsz / (1024ULL * 1024ULL)),
+                              prot, skip_reason);
+                    skip_logged++;
+                }
+                continue;
+            }
             vma_scanned++;
 
             for (uint64_t off = 0; off < seg_sz && n_targets < max_new; off += CHUNK_BUF_SIZE) {
@@ -2767,7 +2844,11 @@ static int afr_install_hooks(
     pthread_mutex_unlock(&g_afr_lock);
 
     int wx_wait_ms = low_addr_only ? 3000 : 4000;
+    struct timespec t_wx0, t_wx1;
+    clock_gettime(CLOCK_MONOTONIC, &t_wx0);
     int wx_rc = afr_alloc_wx_pages(pid, tid, app0_hint, &stub_code, &stub_data, wx_wait_ms, err_out, err_sz);
+    clock_gettime(CLOCK_MONOTONIC, &t_wx1);
+    long wx_ms = (t_wx1.tv_sec - t_wx0.tv_sec) * 1000L + (t_wx1.tv_nsec - t_wx0.tv_nsec) / 1000000L;
     if (wx_rc != 0) {
         pthread_mutex_lock(&g_afr_lock);
         if (wx_rc == -2 && stub_code != 0) {
@@ -2875,7 +2956,8 @@ static int afr_install_hooks(
     );
     uint64_t hook_elapsed_ms = 0;
     synapse_note_seen_pid(pid, &hook_elapsed_ms);
-    afr_trace("hook: done patched=%d elapsed_ms=%llu", patched, (unsigned long long)hook_elapsed_ms);
+    afr_trace("hook: done patched=%d watch_ms=%llu wx_ms=%ld elapsed_ms=%llu",
+              patched, (unsigned long long)t_start_ms, wx_ms, (unsigned long long)hook_elapsed_ms);
 
     pthread_mutex_lock(&g_afr_lock);
     g_afr_hooked_pid = (patched > 0 || !low_addr_only) ? pid : -1;
@@ -3100,9 +3182,9 @@ static void *afr_watcher_thread(void *arg) {
                     continue;
                 }
                 int init_low = afr_is_eboot_low(pid);
-                if (retry_ms < 100L || !synapse_is_proc_eboot_ready(pid, ready_err, sizeof(ready_err)) ||
+                if (retry_ms < 20L || !synapse_is_proc_eboot_ready(pid, ready_err, sizeof(ready_err)) ||
                     (!afr_is_eboot_got_ready(pid, init_low) && retry_ms < 600L)) {
-                    usleep(35000);
+                    usleep(15000);
                     continue;
                 }
 
@@ -3232,8 +3314,8 @@ static void *afr_watcher_thread(void *arg) {
                 }
             }
         }
-        /* Idle poll relaxed to 250ms (#128); active early-boot attach window uses 35ms */
-        usleep((pid > 0 && !retry_exhausted) ? 35000 : 250000);
+        /* Fast 30ms poll whenever /data/arabi_afr/ has active files (#132); 250ms when truly idle */
+        usleep(((pid > 0 && !retry_exhausted) || afr_any_files_exist()) ? 30000 : 250000);
     }
     g_afr_exited = 1;
     return NULL;
