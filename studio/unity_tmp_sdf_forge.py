@@ -772,7 +772,7 @@ def patch_unity_tmp_fonts(
     font_path: Path = DEFAULT_FONT,
     em_size_override: Optional[int] = None,
     padding_override: Optional[int] = None,
-    packer: str = "lz4",
+    packer: str = "original",
     swizzle_mode: str = "auto",
     external_atlas_map: Optional[Dict[str, Any]] = None,
     emit_atlas_meta_path: Optional[str] = None,
@@ -987,7 +987,8 @@ def patch_unity_tmp_fonts(
                 ver_fonts += 1
         elif obj.type.name == "Texture2D":
             tex = obj.read()
-            _ = tex.image
+            if getattr(tex, "m_Width", 0) > 0 and getattr(tex, "m_Height", 0) > 0:
+                _ = tex.image
             ver_textures += 1
 
     return {
@@ -1008,7 +1009,7 @@ def sync_external_materials_only(
     asset_path: str,
     out_path: str,
     external_atlas_map: Dict[str, Any],
-    packer: str = "lz4",
+    packer: str = "original",
 ) -> Dict[str, Any]:
     """
     Sync `_TextureWidth`, `_TextureHeight`, and `_GradientScale` on TMP SDF Materials
@@ -1068,7 +1069,7 @@ def main() -> int:
     ap.add_argument("--font", default=str(DEFAULT_FONT), help="Source TTF font path")
     ap.add_argument("--size", type=int, default=None, help="Override SDF em size")
     ap.add_argument("--padding", type=int, default=None, help="Override SDF padding")
-    ap.add_argument("--packer", default="lz4", help="Unity bundle packer (default: lz4)")
+    ap.add_argument("--packer", default="original", help="Unity bundle packer (default: original)")
     ap.add_argument(
         "--swizzle",
         choices=["auto", "ps4", "none"],

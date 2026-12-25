@@ -411,7 +411,7 @@ def patch_catalog_crc_generic(
                 break
         if not replaced:
             raise RuntimeError(f"Failed to locate catalog TextAsset path_id={target_pid} in {src}")
-        saved_bytes = env.file.save(packer="lz4")
+        saved_bytes = env.file.save(packer="original")
         with open(dest, "wb") as f:
             f.write(saved_bytes)
         # Strict roundtrip verification via UnityPy.load
