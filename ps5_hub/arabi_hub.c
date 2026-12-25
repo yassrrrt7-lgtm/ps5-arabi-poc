@@ -8716,7 +8716,7 @@ static void *bridge_thread_fn(void *arg) {
                 } else {
                     char err[128] = "";
                     afr_trace_reset();
-                    int n = afr_install_hooks(gpid, found_tid, NULL, 0, NULL, err, sizeof(err));
+                    int n = afr_install_hooks(gpid, found_tid, NULL, 0, 0, "manual", NULL, err, sizeof(err));
                     char resp[384];
                     if (n >= 0) {
                         pthread_mutex_lock(&g_afr_lock);
