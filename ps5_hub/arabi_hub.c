@@ -2224,12 +2224,16 @@ static int afr_alloc_wx_pages(
                  (unsigned long long)boot_state_va, state_src, n_cands);
         return -2;
     }
-    /* Safe early-boot gate (#139): protects fast-booting titles (e.g. Unity 16+ cands)
-     * with zero impact on titles whose watch_ms is already >= 500ms. */
-    if (t_gate_ms < 500ULL) {
-        snprintf(err_out, err_sz, "wx early-boot wait (from_file=%d, cands=%d, t_ms=%llu)",
-                 from_file, n_cands, (unsigned long long)t_gate_ms);
-        return -2;
+    /* Safe early-boot gate (#144): in-place wait up to 250ms when n_cands > 0 so we don't
+     * discard bridge/vmmap work with return -2; keep return -2 when n_cands == 0 above.
+     * Titles whose watch_ms is already >= 250ms pass immediately with zero delay. */
+    while (t_gate_ms < 250ULL) {
+        if (kill(pid, 0) != 0) {
+            snprintf(err_out, err_sz, "process exited during early-boot wait (pid=%d)", (int)pid);
+            return -1;
+        }
+        usleep(10000);
+        synapse_note_seen_pid(pid, &t_gate_ms);
     }
     if (!synapse_verify_rw_state_va(pid, &boot_state_va, &boot_state_slack)) {
         snprintf(err_out, err_sz, "boot state_va outside RW vmmap (%s)", state_src);
@@ -2922,13 +2926,14 @@ static void afr_build_stub_v2(
      *  9..15   -> off_lookup[3] (rsi, stat_hits)
      *  16..20  -> off_lookup[4] (rdx, open_hits)
      *
-     * #143: Integer-returning rdi slots (0..6: open, _open, sceKernelOpen, stat,
-     * sceKernelStat, lstat, access) use a 16-byte ABI-aligned fallback wrapper:
-     *  - Miss fast-path: identical tail-jump jmp [OFF_SLOTS + i*8]
-     *  - Match: call [OFF_SLOTS + i*8], test eax, eax; jns .ok
-     *    On eax < 0: atomic fail_hits++, record last_fail_ret=eax & last_fail_slot=i,
-     *    zero eax, restore orig rdi/rsi/rdx/rcx/r8/r9, tail-jump to original path!
-     * fopen (slot 7 returns pointer, NOT int) keeps pure tail-jump. */
+     * #144: Slots 0..8 use a 16-byte ABI-aligned fallback wrapper + slot_hit_mask:
+     *  - Miss fast-path: identical tail-jump jmp [OFF_SLOTS + i*8] (zero overhead)
+     *  - Match: lock or dword ptr [stub_data+0x1C], (1u << i), call [OFF_SLOTS + i*8]
+     *    * 0..6 (open, _open, sceKernelOpen, stat, sceKernelStat, lstat, access): path in rdi, fail if eax < 0
+     *    * 7 (fopen): path in rdi, fail if rax == NULL (records last_fail_ret=0)
+     *    * 8 (openat): path in rsi (off_lookup[2]), fail if eax < 0
+     *    On failure: fail_hits++, record last_fail_ret & last_fail_slot=i, xor eax,eax,
+     *    restore orig arg regs (rdi/rsi/rdx/rcx/r8/r9), tail-jump to original path! */
     const int stub_disp[AFR_NUM_FUNCS] = {
         0, 0, 0, 1, 1, 1, 1, 0,
         2, 3, 3, 3, 3, 3, 3, 3,
@@ -2937,51 +2942,85 @@ static void afr_build_stub_v2(
     for (int i = 0; i < AFR_NUM_FUNCS; i++) {
         size_t p = (size_t)i * 0x20;
         int d = stub_disp[i];
-        if (i <= 6 && (c + 128 < code_size)) {
+        if (i <= 8 && (c + 160 < code_size)) {
+            int path_is_rsi = (i == 8) ? 1 : 0;
+            int is_ptr_ret  = (i == 7) ? 1 : 0;
+            uint32_t slot_bit = (uint32_t)(1U << i);
             size_t off_wrap = c;
+
             /* Entry stub: jmp off_wrap (5 bytes, preserves RSP % 16 == 8) */
             code_page[p + 0] = 0xE9;
             afr_emit_rel32_patch(code_page, p + 1, off_wrap);
 
-            /* push rdi (RSP % 16 == 0, [rsp] = orig_rdi) */
-            code_page[c++] = 0x57;
+            /* Save primary path reg (RSP % 16 == 0, [rsp] = orig_path) */
+            code_page[c++] = path_is_rsi ? 0x56 : 0x57; /* push rsi | push rdi */
             /* call off_lookup[d] */
             code_page[c++] = 0xE8;
             afr_emit_rel32_patch(code_page, c, off_lookup[d]); c += 4;
-            /* cmp rdi, [rsp] */
-            code_page[c++] = 0x48; code_page[c++] = 0x3B; code_page[c++] = 0x3C; code_page[c++] = 0x24;
+            /* cmp path_reg, [rsp] */
+            code_page[c++] = 0x48; code_page[c++] = 0x3B;
+            code_page[c++] = path_is_rsi ? 0x34 : 0x3C; /* rsi | rdi */
+            code_page[c++] = 0x24;
             /* jne .matched */
             code_page[c++] = 0x75;
             size_t jne_matched = c++;
-            /* Miss fast-path: pop rdi; jmp [OFF_SLOTS + i*8] */
-            code_page[c++] = 0x5F;
+            /* Miss fast-path: pop path_reg; jmp [OFF_SLOTS + i*8] */
+            code_page[c++] = path_is_rsi ? 0x5E : 0x5F; /* pop rsi | pop rdi */
             code_page[c++] = 0xFF; code_page[c++] = 0x25;
             afr_emit_rel32_patch(code_page, c, OFF_SLOTS + (size_t)i * 8); c += 4;
 
-            /* .matched: (RSP % 16 == 0, [rsp] = orig_rdi, rdi = alt_ptr) */
+            /* .matched: (RSP % 16 == 0, [rsp] = orig_path, path_reg = alt_ptr) */
             afr_emit_disp8_patch(code_page, jne_matched, c);
-            /* push rsi, rdx, rcx, r8, r9; sub rsp, 8 (total -48B -> RSP % 16 == 0) */
-            code_page[c++] = 0x56;
-            code_page[c++] = 0x52;
-            code_page[c++] = 0x51;
-            code_page[c++] = 0x41; code_page[c++] = 0x50;
-            code_page[c++] = 0x41; code_page[c++] = 0x51;
-            code_page[c++] = 0x48; code_page[c++] = 0x83; code_page[c++] = 0xEC; code_page[c++] = 0x08;
+            /* Save other 5 SysV arg regs + 8B pad (total -48B -> RSP % 16 == 0) */
+            code_page[c++] = path_is_rsi ? 0x57 : 0x56; /* push rdi | push rsi */
+            code_page[c++] = 0x52;                      /* push rdx */
+            code_page[c++] = 0x51;                      /* push rcx */
+            code_page[c++] = 0x41; code_page[c++] = 0x50; /* push r8 */
+            code_page[c++] = 0x41; code_page[c++] = 0x51; /* push r9 */
+            code_page[c++] = 0x48; code_page[c++] = 0x83; code_page[c++] = 0xEC; code_page[c++] = 0x08; /* sub rsp, 8 */
+
+            /* Record slot_hit_mask bit atomically in stub_data + 0x1C (r10 is SysV scratch) */
+            /* mov r10, [rip + OFF_STUB_DATA] */
+            code_page[c++] = 0x4C; code_page[c++] = 0x8B; code_page[c++] = 0x15;
+            afr_emit_rel32_patch(code_page, c, OFF_STUB_DATA); c += 4;
+            /* lock or dword ptr [r10 + 0x1C], (1u << i) */
+            code_page[c++] = 0xF0; code_page[c++] = 0x41; code_page[c++] = 0x81;
+            code_page[c++] = 0x4A; code_page[c++] = 0x1C;
+            memcpy(code_page + c, &slot_bit, 4);
+            c += 4;
+
             /* call [OFF_SLOTS + i*8] (callee enters with RSP % 16 == 8) */
             code_page[c++] = 0xFF; code_page[c++] = 0x15;
             afr_emit_rel32_patch(code_page, c, OFF_SLOTS + (size_t)i * 8); c += 4;
-            /* test eax, eax; jns .ok */
-            code_page[c++] = 0x85; code_page[c++] = 0xC0;
-            code_page[c++] = 0x79;
-            size_t jns_ok = c++;
+
+            size_t j_ok = 0;
+            if (is_ptr_ret) {
+                /* fopen (slot 7): test rax, rax; jnz .ok */
+                code_page[c++] = 0x48; code_page[c++] = 0x85; code_page[c++] = 0xC0;
+                code_page[c++] = 0x75;
+                j_ok = c++;
+            } else {
+                /* int-returning (slots 0..6, 8): test eax, eax; jns .ok */
+                code_page[c++] = 0x85; code_page[c++] = 0xC0;
+                code_page[c++] = 0x79;
+                j_ok = c++;
+            }
+
             /* Failure telemetry in stub_data header (+0x10 fail_hits, +0x14 last_fail_ret, +0x18 last_fail_slot) */
             /* mov r10, [rip + OFF_STUB_DATA] */
             code_page[c++] = 0x4C; code_page[c++] = 0x8B; code_page[c++] = 0x15;
             afr_emit_rel32_patch(code_page, c, OFF_STUB_DATA); c += 4;
             /* lock inc dword ptr [r10 + 0x10] */
             code_page[c++] = 0xF0; code_page[c++] = 0x41; code_page[c++] = 0xFF; code_page[c++] = 0x42; code_page[c++] = 0x10;
-            /* mov dword ptr [r10 + 0x14], eax */
-            code_page[c++] = 0x41; code_page[c++] = 0x89; code_page[c++] = 0x42; code_page[c++] = 0x14;
+            if (is_ptr_ret) {
+                /* mov dword ptr [r10 + 0x14], 0 (NULL) */
+                code_page[c++] = 0x41; code_page[c++] = 0xC7; code_page[c++] = 0x42; code_page[c++] = 0x14;
+                memset(code_page + c, 0, 4);
+                c += 4;
+            } else {
+                /* mov dword ptr [r10 + 0x14], eax */
+                code_page[c++] = 0x41; code_page[c++] = 0x89; code_page[c++] = 0x42; code_page[c++] = 0x14;
+            }
             /* mov dword ptr [r10 + 0x18], imm32(i) */
             code_page[c++] = 0x41; code_page[c++] = 0xC7; code_page[c++] = 0x42; code_page[c++] = 0x18;
             {
@@ -2989,21 +3028,21 @@ static void afr_build_stub_v2(
                 memcpy(code_page + c, &slot_u32, 4);
                 c += 4;
             }
-            /* xor eax, eax (safe al=0 for variadic open retry) */
+            /* xor eax, eax (safe al=0 for variadic open/openat/fopen retry) */
             code_page[c++] = 0x31; code_page[c++] = 0xC0;
-            /* Restore pad + r9, r8, rcx, rdx, rsi, orig_rdi -> RSP % 16 == 8 */
+            /* Restore pad + r9, r8, rcx, rdx, other_reg, orig_path_reg -> RSP % 16 == 8 */
             code_page[c++] = 0x48; code_page[c++] = 0x83; code_page[c++] = 0xC4; code_page[c++] = 0x08;
-            code_page[c++] = 0x41; code_page[c++] = 0x59;
-            code_page[c++] = 0x41; code_page[c++] = 0x58;
-            code_page[c++] = 0x59;
-            code_page[c++] = 0x5A;
-            code_page[c++] = 0x5E;
-            code_page[c++] = 0x5F;
+            code_page[c++] = 0x41; code_page[c++] = 0x59; /* pop r9 */
+            code_page[c++] = 0x41; code_page[c++] = 0x58; /* pop r8 */
+            code_page[c++] = 0x59;                      /* pop rcx */
+            code_page[c++] = 0x5A;                      /* pop rdx */
+            code_page[c++] = path_is_rsi ? 0x5F : 0x5E; /* pop rdi | pop rsi */
+            code_page[c++] = path_is_rsi ? 0x5E : 0x5F; /* pop rsi | pop rdi */
             /* Tail-jump fallback to original function with original path */
             code_page[c++] = 0xFF; code_page[c++] = 0x25;
             afr_emit_rel32_patch(code_page, c, OFF_SLOTS + (size_t)i * 8); c += 4;
             /* .ok: discard 0x38 bytes (pad + 6 regs) -> RSP % 16 == 8, return exact rax */
-            afr_emit_disp8_patch(code_page, jns_ok, c);
+            afr_emit_disp8_patch(code_page, j_ok, c);
             code_page[c++] = 0x48; code_page[c++] = 0x83; code_page[c++] = 0xC4; code_page[c++] = 0x38;
             code_page[c++] = 0xC3;
         } else {
@@ -8433,12 +8472,13 @@ static void *bridge_thread_fn(void *arg) {
                     int p_ok = (g_priv_euid == 0 && g_priv_data_ok && g_priv_kern_ok) ? 1 : 0;
                     pthread_mutex_unlock(&g_afr_lock);
 
-                    uint32_t fail_hits = 0, last_fail_ret = 0;
+                    uint32_t fail_hits = 0, last_fail_ret = 0, slot_hit_mask = 0;
                     int last_fail_slot = -1;
                     if (hpid > 0 && hpid == game_pid && hdata != 0) {
                         uint8_t s_hdr[32] = {0};
                         if (mdbg_copyout(hpid, (intptr_t)hdata, s_hdr, sizeof(s_hdr)) == 0) {
                             memcpy(&fail_hits, s_hdr + 0x10, 4);
+                            memcpy(&slot_hit_mask, s_hdr + 0x1C, 4);
                             if (fail_hits > 0) {
                                 memcpy(&last_fail_ret, s_hdr + 0x14, 4);
                                 uint32_t sf = 0;
@@ -8450,14 +8490,14 @@ static void *bridge_thread_fn(void *arg) {
                     snprintf(tmp, sizeof(tmp),
                              "\"afr_status\":{\"hooked_pid\":%d,\"hooked_tid\":\"%s\","
                              "\"hooks_installed\":%d,\"stub_page\":\"0x%llx\",\"stub_data\":\"0x%llx\","
-                             "\"fail_hits\":%u,\"last_fail_ret\":\"0x%x\",\"last_fail_slot\":%d,"
+                             "\"fail_hits\":%u,\"last_fail_ret\":\"0x%x\",\"last_fail_slot\":%d,\"slot_hit_mask\":\"0x%x\","
                              "\"sandbox_status\":\"%s\",\"sandbox_root\":\"%s\",\"sandbox_msg\":\"%s\",\"sandbox_dirs\":\"%s\","
                              "\"priv_ok\":%s,\"priv_diag\":\"%s\","
                              "\"quarantined\":%s,\"wd_diag\":\"%s\",\"last_error\":\"%s\",\"sandbox_mounts\":",
                              (int)hpid, h_tid,
                              h_installed, (unsigned long long)h_page,
                              (unsigned long long)hdata,
-                             fail_hits, last_fail_ret, last_fail_slot,
+                             fail_hits, last_fail_ret, last_fail_slot, slot_hit_mask,
                              sb_st_c, sb_rt_c, sb_msg_c, sb_dirs_c,
                              p_ok ? "true" : "false", priv_c,
                              wd_quarantined ? "true" : "false", wd_diag, lerr_c);
