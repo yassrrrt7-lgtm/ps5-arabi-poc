@@ -289,6 +289,7 @@ static char g_afr_sandbox_dirs[512] = "";         /* diagnostic summary of /mnt/
 static char g_afr_sandbox_mounts[1024] = "";      /* live read-only mount summary for /mnt/sandbox/<TID>_000/ (#140) */
 static pthread_mutex_t g_afr_bridge_lock = PTHREAD_MUTEX_INITIALIZER;
 static char g_afr_bridge_dir[MAX_PATH_LEN] = "";
+static int g_afr_bridge_isolated = 0; /* 1 when candidate is OS per-game isolated (e.g. content_tmp/<TID>) */
 static char g_afr_wx_win_name[64] = "";           /* cached winning wx candidate symbol name (#136) */
 static uint64_t g_afr_wx_win_got = 0;             /* cached winning wx GOT addr (#136) */
 static char g_afr_wx_win_tid[16] = "";            /* TID owning the cached wx winner (#136) */
@@ -1008,14 +1009,27 @@ static void afr_rm_tree(const char *path, int depth) {
 
 static void afr_cleanup_bridge_dir(const char *reason) {
     char bdir[MAX_PATH_LEN] = "";
+    int keep_cached = 0;
+    int is_exit = (reason && (strcmp(reason, "game_exit") == 0 || strcmp(reason, "retry_pid_exit") == 0));
     pthread_mutex_lock(&g_afr_bridge_lock);
     if (!g_afr_bridge_dir[0]) {
         pthread_mutex_unlock(&g_afr_bridge_lock);
         return;
     }
-    snprintf(bdir, sizeof(bdir), "%s", g_afr_bridge_dir);
-    g_afr_bridge_dir[0] = '\0';
+    if (is_exit && g_afr_bridge_isolated) {
+        snprintf(bdir, sizeof(bdir), "%s", g_afr_bridge_dir);
+        keep_cached = 1;
+    } else {
+        snprintf(bdir, sizeof(bdir), "%s", g_afr_bridge_dir);
+        g_afr_bridge_dir[0] = '\0';
+        g_afr_bridge_isolated = 0;
+    }
     pthread_mutex_unlock(&g_afr_bridge_lock);
+
+    if (keep_cached) {
+        afr_trace("bridge: keep_cached reason=%s dir=%s", reason, bdir);
+        return;
+    }
 
     afr_rm_tree(bdir, 0);
     /* Try removing shared parent arabi_afr dir only if completely empty (ENOTEMPTY is expected otherwise) */
@@ -1039,7 +1053,12 @@ static int afr_copy_file_bytes(const char *src, const char *dst) {
         errno = e;
         return -1;
     }
-    uint8_t *buf = (uint8_t *)malloc(65536);
+    size_t buf_sz = 1024U * 1024U;
+    uint8_t *buf = (uint8_t *)malloc(buf_sz);
+    if (!buf) {
+        buf_sz = 65536U;
+        buf = (uint8_t *)malloc(buf_sz);
+    }
     if (!buf) {
         close(sfd);
         close(dfd);
@@ -1048,7 +1067,7 @@ static int afr_copy_file_bytes(const char *src, const char *dst) {
     }
     int rc = 0;
     ssize_t nr;
-    while ((nr = read(sfd, buf, 65536)) > 0) {
+    while ((nr = read(sfd, buf, buf_sz)) > 0) {
         size_t off = 0;
         while (off < (size_t)nr) {
             ssize_t nw = write(dfd, buf + off, (size_t)nr - off);
@@ -1070,18 +1089,50 @@ static int afr_copy_file_bytes(const char *src, const char *dst) {
     return rc;
 }
 
+static void afr_bridge_prune_stale(const char *src_dir, const char *dst_dir, int depth) {
+    if (!src_dir || !dst_dir || depth > 16) return;
+    DIR *d = opendir(dst_dir);
+    if (!d) return;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0) continue;
+        if (depth == 0 && strcmp(ent->d_name, ".probe") == 0) continue;
+        char sfull[MAX_PATH_LEN], dfull[MAX_PATH_LEN];
+        int sn = snprintf(sfull, sizeof(sfull), "%s/%s", src_dir, ent->d_name);
+        int dn = snprintf(dfull, sizeof(dfull), "%s/%s", dst_dir, ent->d_name);
+        if (sn <= 0 || (size_t)sn >= sizeof(sfull) || dn <= 0 || (size_t)dn >= sizeof(dfull)) continue;
+
+        struct stat slst, dlst;
+        if (lstat(dfull, &dlst) != 0) continue;
+        if (lstat(sfull, &slst) != 0) {
+            afr_rm_tree(dfull, 0);
+            continue;
+        }
+        if (S_ISDIR(dlst.st_mode) && S_ISDIR(slst.st_mode)) {
+            afr_bridge_prune_stale(sfull, dfull, depth + 1);
+        } else if (S_ISDIR(dlst.st_mode) != S_ISDIR(slst.st_mode)) {
+            afr_rm_tree(dfull, 0);
+        }
+    }
+    closedir(d);
+}
+
 static void afr_bridge_sync_tree(
     const char *src_dir, const char *dst_dir,
-    int *hl_cnt, int *cp_cnt, int *fail_cnt, int *first_errno,
-    int *link_err_out, unsigned long long *src_dev_out, unsigned long long *dst_dev_out,
+    int *hl_cnt, int *cp_cnt, int *sk_cnt, int *fail_cnt, int *first_errno,
+    int *link_err_out, long long *src_dev_out, long long *dst_dev_out,
+    int *has_sdev, int *has_ddev,
     int depth
 ) {
     if (!src_dir || !dst_dir || depth > 16) return;
     afr_mkdir_p_0755(dst_dir);
     chmod(dst_dir, 0755);
-    if (dst_dev_out && *dst_dev_out == 0) {
+    if (dst_dev_out && has_ddev && !(*has_ddev)) {
         struct stat dst_st;
-        if (stat(dst_dir, &dst_st) == 0) *dst_dev_out = (unsigned long long)dst_st.st_dev;
+        if (stat(dst_dir, &dst_st) == 0) {
+            *dst_dev_out = (long long)dst_st.st_dev;
+            *has_ddev = 1;
+        }
     }
     DIR *d = opendir(src_dir);
     if (!d) {
@@ -1098,20 +1149,27 @@ static void afr_bridge_sync_tree(
         if (sn <= 0 || (size_t)sn >= sizeof(sfull) || dn <= 0 || (size_t)dn >= sizeof(dfull)) continue;
 
         struct stat slst;
-        if (lstat(sfull, &slst) != 0 || S_ISLNK(slst.st_mode)) continue;
+        if (stat(sfull, &slst) != 0) continue;
         if (S_ISDIR(slst.st_mode)) {
-            afr_bridge_sync_tree(sfull, dfull, hl_cnt, cp_cnt, fail_cnt, first_errno,
-                                 link_err_out, src_dev_out, dst_dev_out, depth + 1);
+            afr_bridge_sync_tree(sfull, dfull, hl_cnt, cp_cnt, sk_cnt, fail_cnt, first_errno,
+                                 link_err_out, src_dev_out, dst_dev_out, has_sdev, has_ddev, depth + 1);
         } else if (S_ISREG(slst.st_mode)) {
-            if (src_dev_out && *src_dev_out == 0) *src_dev_out = (unsigned long long)slst.st_dev;
-            chmod(sfull, 0644);
-            struct stat dlst;
-            if (lstat(dfull, &dlst) == 0 && S_ISREG(dlst.st_mode) &&
-                dlst.st_dev == slst.st_dev && dlst.st_ino == slst.st_ino) {
-                chmod(dfull, 0644);
-                if (hl_cnt) (*hl_cnt)++;
-                continue;
+            if (src_dev_out && has_sdev && !(*has_sdev)) {
+                *src_dev_out = (long long)slst.st_dev;
+                *has_sdev = 1;
             }
+            struct stat dlst;
+            if (stat(dfull, &dlst) == 0 && S_ISREG(dlst.st_mode)) {
+                if (dlst.st_dev == slst.st_dev && dlst.st_ino == slst.st_ino) {
+                    if (hl_cnt) (*hl_cnt)++;
+                    continue;
+                }
+                if (dlst.st_size == slst.st_size && dlst.st_mtime >= slst.st_mtime) {
+                    if (sk_cnt) (*sk_cnt)++;
+                    continue;
+                }
+            }
+            chmod(sfull, 0644);
             unlink(dfull);
             errno = 0;
             if (link(sfull, dfull) == 0) {
@@ -1119,8 +1177,8 @@ static void afr_bridge_sync_tree(
                 if (hl_cnt) (*hl_cnt)++;
             } else {
                 int lerr = errno;
-                if (link_err_out && *link_err_out == 0) *link_err_out = lerr ? lerr : -1;
-                /* Fall back cleanly to byte copy when EXDEV or link() is unsupported */
+                if (link_err_out && *link_err_out == -999) *link_err_out = lerr;
+                /* Fall back cleanly to fast 1MB buffered copy when link() fails */
                 if (afr_copy_file_bytes(sfull, dfull) == 0) {
                     if (cp_cnt) (*cp_cnt)++;
                 } else {
@@ -1511,7 +1569,9 @@ static void afr_run_sandbox_probe(const char *tid, char *alt_root_out, size_t al
                     afr_cleanup_bridge_dir("switch_tid");
                 }
 
-                /* Fast 16-byte .probe verification BEFORE transferring AFR files */
+                /* Fast 16-byte .probe check (skip write if cached .probe is already readable) */
+                struct timespec bt0, bt1;
+                clock_gettime(CLOCK_MONOTONIC, &bt0);
                 errno = 0;
                 afr_mkdir_p_0755(host_dir);
                 struct stat st_hd;
@@ -1526,44 +1586,57 @@ static void afr_run_sandbox_probe(const char *tid, char *alt_root_out, size_t al
                 char sb_probe[MAX_PATH_LEN];
                 snprintf(host_probe, sizeof(host_probe), "%s/.probe", host_dir);
                 snprintf(sb_probe, sizeof(sb_probe), "%s/.probe", sb_check_dir);
-                errno = 0;
-                int pwr = open(host_probe, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-                ssize_t pn = -1;
-                int pwerr = errno;
-                if (pwr >= 0) {
-                    const char *pm = "ARABI_AFR_PROBE\n";
-                    errno = 0;
-                    pn = write(pwr, pm, 16);
-                    pwerr = (pn == 16) ? 0 : errno;
-                    close(pwr);
-                    chmod(host_probe, 0644);
-                }
-                if (pn != 16) {
-                    afr_trace("bridge_skip rel=%s why=probe_wr err=%d", cands[ci].rel_on, pwerr);
-                    afr_rm_tree(host_dir, 0);
-                    (void)rmdir(host_parent);
-                    continue;
-                }
-                errno = 0;
                 if (!afr_probe_file_readable(sb_probe)) {
-                    int perr = errno;
-                    afr_trace("bridge_skip rel=%s why=probe_rd err=%d fl=0x%llx",
-                              cands[ci].rel_on, perr, cands[ci].flags);
-                    afr_rm_tree(host_dir, 0);
-                    (void)rmdir(host_parent);
-                    continue;
+                    errno = 0;
+                    int pwr = open(host_probe, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+                    ssize_t pn = -1;
+                    int pwerr = errno;
+                    if (pwr >= 0) {
+                        const char *pm = "ARABI_AFR_PROBE\n";
+                        errno = 0;
+                        pn = write(pwr, pm, 16);
+                        pwerr = (pn == 16) ? 0 : errno;
+                        close(pwr);
+                        chmod(host_probe, 0644);
+                    }
+                    if (pn != 16) {
+                        afr_trace("bridge_skip rel=%s why=probe_wr err=%d", cands[ci].rel_on, pwerr);
+                        afr_rm_tree(host_dir, 0);
+                        (void)rmdir(host_parent);
+                        continue;
+                    }
+                    errno = 0;
+                    if (!afr_probe_file_readable(sb_probe)) {
+                        int perr = errno;
+                        afr_trace("bridge_skip rel=%s why=probe_rd err=%d fl=0x%llx",
+                                  cands[ci].rel_on, perr, cands[ci].flags);
+                        afr_rm_tree(host_dir, 0);
+                        (void)rmdir(host_parent);
+                        continue;
+                    }
                 }
 
-                int hl_cnt = 0, cp_cnt = 0, fail_cnt = 0, first_err = 0, link_err = 0;
-                unsigned long long src_dev = 0, dst_dev = 0;
-                afr_bridge_sync_tree(bridge_src, host_dir, &hl_cnt, &cp_cnt, &fail_cnt, &first_err,
-                                     &link_err, &src_dev, &dst_dev, 0);
+                afr_bridge_prune_stale(bridge_src, host_dir, 0);
 
-                int probe_ok = (fail_cnt == 0 && (hl_cnt + cp_cnt) > 0 && afr_probe_file_readable(sb_probe));
+                int hl_cnt = 0, cp_cnt = 0, sk_cnt = 0, fail_cnt = 0, first_err = 0, link_err = -999;
+                long long src_dev = -1, dst_dev = -1;
+                int has_sdev = 0, has_ddev = 0;
+                afr_bridge_sync_tree(bridge_src, host_dir, &hl_cnt, &cp_cnt, &sk_cnt, &fail_cnt,
+                                     &first_err, &link_err, &src_dev, &dst_dev,
+                                     &has_sdev, &has_ddev, 0);
+                clock_gettime(CLOCK_MONOTONIC, &bt1);
+                long bridge_ms = (bt1.tv_sec - bt0.tv_sec) * 1000L +
+                                 (bt1.tv_nsec - bt0.tv_nsec) / 1000000L;
+
+                int probe_ok = (fail_cnt == 0 && (hl_cnt + cp_cnt + sk_cnt) > 0 && afr_probe_file_readable(sb_probe));
                 if (probe_ok) {
+                    char tid_sfx[32];
+                    snprintf(tid_sfx, sizeof(tid_sfx), "/%s", tid);
+                    int is_isolated = (cands[ci].prio == 0 && afr_ends_with(cands[ci].host_base, tid_sfx)) ? 1 : 0;
                     unsigned long long free_mb = (unsigned long long)(free_h / (1024ULL * 1024ULL));
                     pthread_mutex_lock(&g_afr_bridge_lock);
                     snprintf(g_afr_bridge_dir, sizeof(g_afr_bridge_dir), "%s", host_dir);
+                    g_afr_bridge_isolated = is_isolated;
                     pthread_mutex_unlock(&g_afr_bridge_lock);
                     if (alt_root_out && alt_root_sz > 0) {
                         snprintf(alt_root_out, alt_root_sz, "%s", ingame_root);
@@ -1572,16 +1645,16 @@ static void afr_run_sandbox_probe(const char *tid, char *alt_root_out, size_t al
                     snprintf(g_afr_sandbox_status, sizeof(g_afr_sandbox_status), "av_bridge");
                     snprintf(g_afr_sandbox_root, sizeof(g_afr_sandbox_root), "%s", ingame_root);
                     snprintf(g_afr_sandbox_msg, sizeof(g_afr_sandbox_msg),
-                             "av_bridge %s -> %s (src=%s hl=%d cp=%d fail=%d lerr=%d sdev=%llu ddev=%llu free=%lluMB)",
-                             host_dir, ingame_root, bridge_src, hl_cnt, cp_cnt, fail_cnt, link_err,
-                             src_dev, dst_dev, free_mb);
+                             "av_bridge %s -> %s (bridge_ms=%ld src=%s hl=%d cp=%d sk=%d fail=%d lerr=%d sdev=%lld ddev=%lld iso=%d free=%lluMB)",
+                             host_dir, ingame_root, bridge_ms, bridge_src, hl_cnt, cp_cnt, sk_cnt,
+                             fail_cnt, link_err, src_dev, dst_dev, is_isolated, free_mb);
                     pthread_mutex_unlock(&g_afr_lock);
-                    afr_trace("sandbox: av_bridge OK dst=%s -> %s src=%s hl=%d cp=%d lerr=%d free=%lluMB",
-                              host_dir, ingame_root, bridge_src, hl_cnt, cp_cnt, link_err, free_mb);
+                    afr_trace("sandbox: av_bridge OK bridge_ms=%ld hl=%d cp=%d sk=%d fail=%d lerr=%d iso=%d sdev=%lld ddev=%lld",
+                              bridge_ms, hl_cnt, cp_cnt, sk_cnt, fail_cnt, link_err, is_isolated, src_dev, dst_dev);
                     return;
                 } else {
-                    afr_trace("bridge_skip rel=%s why=sync_fail hl=%d cp=%d fail=%d err=%d lerr=%d",
-                              cands[ci].rel_on, hl_cnt, cp_cnt, fail_cnt, first_err, link_err);
+                    afr_trace("bridge_skip rel=%s why=sync_fail bridge_ms=%ld hl=%d cp=%d sk=%d fail=%d err=%d lerr=%d",
+                              cands[ci].rel_on, bridge_ms, hl_cnt, cp_cnt, sk_cnt, fail_cnt, first_err, link_err);
                     afr_rm_tree(host_dir, 0);
                     (void)rmdir(host_parent);
                 }
