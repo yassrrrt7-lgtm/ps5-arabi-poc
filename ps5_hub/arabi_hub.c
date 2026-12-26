@@ -1165,6 +1165,7 @@ static void afr_bridge_sync_tree(
                     continue;
                 }
                 if (dlst.st_size == slst.st_size && dlst.st_mtime >= slst.st_mtime) {
+                    if ((dlst.st_mode & 0777) != 0644) chmod(dfull, 0644);
                     if (sk_cnt) (*sk_cnt)++;
                     continue;
                 }
@@ -1199,7 +1200,7 @@ typedef struct {
     char rel_on[256];
     unsigned long long free_mb;
     unsigned long long flags;
-    int prio; /* 0 = content_tmp, 1 = common_temp, 2 = playready, 3 = other writable /user/ */
+    int prio; /* 0 = common_temp, 1 = playready, 2 = content_tmp, 3 = other writable /user/ */
 } AfrBridgeCand;
 
 static int afr_ends_with(const char *s, const char *suffix) {
@@ -1294,8 +1295,8 @@ static int afr_collect_sandbox_mounts_and_cands(
     int user_mnt_cnt = 0;
     int rdonly_cnt = 0;
     int n_cands = 0;
-    char user_list[768] = "";
-    size_t ulen = 0;
+    char ro_list[512] = "";
+    size_t rlen = 0;
     char other_list[768] = "";
     size_t olen = 0;
     int other_emitted = 0;
@@ -1312,12 +1313,10 @@ static int afr_collect_sandbox_mounts_and_cands(
         if (strncmp(from, "/user/", 6) == 0) {
             int is_ro = (mnts[i].f_flags & MNT_RDONLY) ? 1 : 0;
             user_mnt_cnt++;
-            snprintf(entry, sizeof(entry), "%s%s->%s%s",
-                     (ulen > 0) ? "," : "", from, rel, is_ro ? "(ro)" : "");
-            afr_append_trunc(user_list, sizeof(user_list), &ulen, entry);
-
             if (is_ro) {
                 rdonly_cnt++;
+                snprintf(entry, sizeof(entry), "%s%s->%s(ro)", (rlen > 0) ? "," : "", from, rel);
+                afr_append_trunc(ro_list, sizeof(ro_list), &rlen, entry);
             } else if (n_cands < max_cands) {
                 int dup = 0;
                 for (int j = 0; j < n_cands; j++) {
@@ -1333,14 +1332,14 @@ static int afr_collect_sandbox_mounts_and_cands(
                     snprintf(c->sb_on, sizeof(c->sb_on), "%s", on);
                     snprintf(c->rel_on, sizeof(c->rel_on), "%s", rel);
                     c->flags = (unsigned long long)mnts[i].f_flags;
-                    if (afr_ends_with(rel, "/content_tmp") || strcmp(rel, "content_tmp") == 0 ||
-                        afr_ends_with(from, "/content_tmp")) {
+                    if (afr_ends_with(rel, "/common_temp") || strcmp(rel, "common_temp") == 0 ||
+                        afr_ends_with(from, "/common_temp")) {
                         c->prio = 0;
-                    } else if (afr_ends_with(rel, "/common_temp") || strcmp(rel, "common_temp") == 0 ||
-                               afr_ends_with(from, "/common_temp")) {
-                        c->prio = 1;
                     } else if (afr_ends_with(rel, "/playready") || strcmp(rel, "playready") == 0 ||
                                afr_ends_with(from, "/playready")) {
+                        c->prio = 1;
+                    } else if (afr_ends_with(rel, "/content_tmp") || strcmp(rel, "content_tmp") == 0 ||
+                               afr_ends_with(from, "/content_tmp")) {
                         c->prio = 2;
                     } else {
                         c->prio = 3;
@@ -1362,7 +1361,9 @@ static int afr_collect_sandbox_mounts_and_cands(
         free(dyn_buf);
     }
 
-    /* Enrich free_mb outside any getmntinfo lock (statvfs on host_base only) */
+    /* Enrich free_mb & (uid:gid:0mode) outside any getmntinfo lock (statvfs/stat on host_base only) */
+    char user_list[768] = "";
+    size_t ulen = 0;
     for (int i = 0; i < n_cands; i++) {
         struct statvfs sv;
         if (statvfs(cands[i].host_base, &sv) == 0) {
@@ -1371,6 +1372,23 @@ static int afr_collect_sandbox_mounts_and_cands(
     }
     if (n_cands > 1) {
         qsort(cands, (size_t)n_cands, sizeof(AfrBridgeCand), afr_cmp_bridge_cand);
+    }
+    for (int i = 0; i < n_cands; i++) {
+        struct stat ust;
+        char entry[384];
+        if (stat(cands[i].host_base, &ust) == 0) {
+            snprintf(entry, sizeof(entry), "%s%s->%s(%u:%u:0%o)",
+                     (ulen > 0) ? "," : "", cands[i].host_base, cands[i].rel_on,
+                     (unsigned int)ust.st_uid, (unsigned int)ust.st_gid, (unsigned int)(ust.st_mode & 0777));
+        } else {
+            snprintf(entry, sizeof(entry), "%s%s->%s(stat_err=%d)",
+                     (ulen > 0) ? "," : "", cands[i].host_base, cands[i].rel_on, errno);
+        }
+        afr_append_trunc(user_list, sizeof(user_list), &ulen, entry);
+    }
+    if (rlen > 0) {
+        if (ulen > 0) afr_append_trunc(user_list, sizeof(user_list), &ulen, ",");
+        afr_append_trunc(user_list, sizeof(user_list), &ulen, ro_list);
     }
 
     if (sb_mnts_out) *sb_mnts_out = sb_mnt_cnt;
@@ -1630,9 +1648,21 @@ static void afr_run_sandbox_probe(const char *tid, char *alt_root_out, size_t al
 
                 int probe_ok = (fail_cnt == 0 && (hl_cnt + cp_cnt + sk_cnt) > 0 && afr_probe_file_readable(sb_probe));
                 if (probe_ok) {
-                    char tid_sfx[32];
-                    snprintf(tid_sfx, sizeof(tid_sfx), "/%s", tid);
-                    int is_isolated = (cands[ci].prio == 0 && afr_ends_with(cands[ci].host_base, tid_sfx)) ? 1 : 0;
+                    /* Remove any stale bridge cache from other candidates (e.g. old content_tmp) */
+                    for (int oj = 0; oj < n_cands; oj++) {
+                        if (oj == ci) continue;
+                        char oparent[MAX_PATH_LEN], odir[MAX_PATH_LEN];
+                        snprintf(oparent, sizeof(oparent), "%s/arabi_afr", cands[oj].host_base);
+                        snprintf(odir, sizeof(odir), "%s/%s", oparent, tid);
+                        if (strcmp(odir, host_dir) == 0) continue;
+                        struct stat ost;
+                        if (stat(odir, &ost) == 0 && S_ISDIR(ost.st_mode)) {
+                            afr_rm_tree(odir, 0);
+                            (void)rmdir(oparent);
+                            afr_trace("bridge: cleanup_old_cand dir=%s", odir);
+                        }
+                    }
+                    int is_isolated = 1; /* Keep <host_from>/arabi_afr/<TID> cached across game_exit; clean on switch_tid/self_update/shutdown */
                     unsigned long long free_mb = (unsigned long long)(free_h / (1024ULL * 1024ULL));
                     pthread_mutex_lock(&g_afr_bridge_lock);
                     snprintf(g_afr_bridge_dir, sizeof(g_afr_bridge_dir), "%s", host_dir);
@@ -2890,7 +2920,15 @@ static void afr_build_stub_v2(
      *  3,4,5,6 -> off_lookup[1] (rdi, stat_hits)
      *  8       -> off_lookup[2] (rsi, open_hits)
      *  9..15   -> off_lookup[3] (rsi, stat_hits)
-     *  16..20  -> off_lookup[4] (rdx, open_hits) */
+     *  16..20  -> off_lookup[4] (rdx, open_hits)
+     *
+     * #143: Integer-returning rdi slots (0..6: open, _open, sceKernelOpen, stat,
+     * sceKernelStat, lstat, access) use a 16-byte ABI-aligned fallback wrapper:
+     *  - Miss fast-path: identical tail-jump jmp [OFF_SLOTS + i*8]
+     *  - Match: call [OFF_SLOTS + i*8], test eax, eax; jns .ok
+     *    On eax < 0: atomic fail_hits++, record last_fail_ret=eax & last_fail_slot=i,
+     *    zero eax, restore orig rdi/rsi/rdx/rcx/r8/r9, tail-jump to original path!
+     * fopen (slot 7 returns pointer, NOT int) keeps pure tail-jump. */
     const int stub_disp[AFR_NUM_FUNCS] = {
         0, 0, 0, 1, 1, 1, 1, 0,
         2, 3, 3, 3, 3, 3, 3, 3,
@@ -2899,11 +2937,82 @@ static void afr_build_stub_v2(
     for (int i = 0; i < AFR_NUM_FUNCS; i++) {
         size_t p = (size_t)i * 0x20;
         int d = stub_disp[i];
-        code_page[p + 0] = 0xE8;
-        afr_emit_rel32_patch(code_page, p + 1, off_lookup[d]);
-        code_page[p + 5] = 0xFF;
-        code_page[p + 6] = 0x25;
-        afr_emit_rel32_patch(code_page, p + 7, OFF_SLOTS + (size_t)i * 8);
+        if (i <= 6 && (c + 128 < code_size)) {
+            size_t off_wrap = c;
+            /* Entry stub: jmp off_wrap (5 bytes, preserves RSP % 16 == 8) */
+            code_page[p + 0] = 0xE9;
+            afr_emit_rel32_patch(code_page, p + 1, off_wrap);
+
+            /* push rdi (RSP % 16 == 0, [rsp] = orig_rdi) */
+            code_page[c++] = 0x57;
+            /* call off_lookup[d] */
+            code_page[c++] = 0xE8;
+            afr_emit_rel32_patch(code_page, c, off_lookup[d]); c += 4;
+            /* cmp rdi, [rsp] */
+            code_page[c++] = 0x48; code_page[c++] = 0x3B; code_page[c++] = 0x3C; code_page[c++] = 0x24;
+            /* jne .matched */
+            code_page[c++] = 0x75;
+            size_t jne_matched = c++;
+            /* Miss fast-path: pop rdi; jmp [OFF_SLOTS + i*8] */
+            code_page[c++] = 0x5F;
+            code_page[c++] = 0xFF; code_page[c++] = 0x25;
+            afr_emit_rel32_patch(code_page, c, OFF_SLOTS + (size_t)i * 8); c += 4;
+
+            /* .matched: (RSP % 16 == 0, [rsp] = orig_rdi, rdi = alt_ptr) */
+            afr_emit_disp8_patch(code_page, jne_matched, c);
+            /* push rsi, rdx, rcx, r8, r9; sub rsp, 8 (total -48B -> RSP % 16 == 0) */
+            code_page[c++] = 0x56;
+            code_page[c++] = 0x52;
+            code_page[c++] = 0x51;
+            code_page[c++] = 0x41; code_page[c++] = 0x50;
+            code_page[c++] = 0x41; code_page[c++] = 0x51;
+            code_page[c++] = 0x48; code_page[c++] = 0x83; code_page[c++] = 0xEC; code_page[c++] = 0x08;
+            /* call [OFF_SLOTS + i*8] (callee enters with RSP % 16 == 8) */
+            code_page[c++] = 0xFF; code_page[c++] = 0x15;
+            afr_emit_rel32_patch(code_page, c, OFF_SLOTS + (size_t)i * 8); c += 4;
+            /* test eax, eax; jns .ok */
+            code_page[c++] = 0x85; code_page[c++] = 0xC0;
+            code_page[c++] = 0x79;
+            size_t jns_ok = c++;
+            /* Failure telemetry in stub_data header (+0x10 fail_hits, +0x14 last_fail_ret, +0x18 last_fail_slot) */
+            /* mov r10, [rip + OFF_STUB_DATA] */
+            code_page[c++] = 0x4C; code_page[c++] = 0x8B; code_page[c++] = 0x15;
+            afr_emit_rel32_patch(code_page, c, OFF_STUB_DATA); c += 4;
+            /* lock inc dword ptr [r10 + 0x10] */
+            code_page[c++] = 0xF0; code_page[c++] = 0x41; code_page[c++] = 0xFF; code_page[c++] = 0x42; code_page[c++] = 0x10;
+            /* mov dword ptr [r10 + 0x14], eax */
+            code_page[c++] = 0x41; code_page[c++] = 0x89; code_page[c++] = 0x42; code_page[c++] = 0x14;
+            /* mov dword ptr [r10 + 0x18], imm32(i) */
+            code_page[c++] = 0x41; code_page[c++] = 0xC7; code_page[c++] = 0x42; code_page[c++] = 0x18;
+            {
+                uint32_t slot_u32 = (uint32_t)i;
+                memcpy(code_page + c, &slot_u32, 4);
+                c += 4;
+            }
+            /* xor eax, eax (safe al=0 for variadic open retry) */
+            code_page[c++] = 0x31; code_page[c++] = 0xC0;
+            /* Restore pad + r9, r8, rcx, rdx, rsi, orig_rdi -> RSP % 16 == 8 */
+            code_page[c++] = 0x48; code_page[c++] = 0x83; code_page[c++] = 0xC4; code_page[c++] = 0x08;
+            code_page[c++] = 0x41; code_page[c++] = 0x59;
+            code_page[c++] = 0x41; code_page[c++] = 0x58;
+            code_page[c++] = 0x59;
+            code_page[c++] = 0x5A;
+            code_page[c++] = 0x5E;
+            code_page[c++] = 0x5F;
+            /* Tail-jump fallback to original function with original path */
+            code_page[c++] = 0xFF; code_page[c++] = 0x25;
+            afr_emit_rel32_patch(code_page, c, OFF_SLOTS + (size_t)i * 8); c += 4;
+            /* .ok: discard 0x38 bytes (pad + 6 regs) -> RSP % 16 == 8, return exact rax */
+            afr_emit_disp8_patch(code_page, jns_ok, c);
+            code_page[c++] = 0x48; code_page[c++] = 0x83; code_page[c++] = 0xC4; code_page[c++] = 0x38;
+            code_page[c++] = 0xC3;
+        } else {
+            code_page[p + 0] = 0xE8;
+            afr_emit_rel32_patch(code_page, p + 1, off_lookup[d]);
+            code_page[p + 5] = 0xFF;
+            code_page[p + 6] = 0x25;
+            afr_emit_rel32_patch(code_page, p + 7, OFF_SLOTS + (size_t)i * 8);
+        }
     }
 }
 
@@ -8309,21 +8418,49 @@ static void *bridge_thread_fn(void *arg) {
                     pthread_mutex_lock(&g_afr_lock);
                     pid_t hpid = g_afr_hooked_pid;
                     uint64_t hdata = g_afr_stub_data;
-                    char sb_mnts_copy[1024];
+                    int h_installed = g_afr_hooks_installed;
+                    uint64_t h_page = g_afr_stub_page;
+                    char h_tid[16];
+                    snprintf(h_tid, sizeof(h_tid), "%s", g_afr_hooked_tid);
+                    char sb_st_c[32], sb_rt_c[128], sb_msg_c[512], sb_dirs_c[512], sb_mnts_copy[1024], priv_c[192], lerr_c[128];
+                    snprintf(sb_st_c, sizeof(sb_st_c), "%s", g_afr_sandbox_status);
+                    snprintf(sb_rt_c, sizeof(sb_rt_c), "%s", g_afr_sandbox_root);
+                    snprintf(sb_msg_c, sizeof(sb_msg_c), "%s", g_afr_sandbox_msg);
+                    snprintf(sb_dirs_c, sizeof(sb_dirs_c), "%s", g_afr_sandbox_dirs);
                     snprintf(sb_mnts_copy, sizeof(sb_mnts_copy), "%s", g_afr_sandbox_mounts);
+                    snprintf(priv_c, sizeof(priv_c), "%s", g_priv_summary);
+                    snprintf(lerr_c, sizeof(lerr_c), "%s", g_afr_last_error);
+                    int p_ok = (g_priv_euid == 0 && g_priv_data_ok && g_priv_kern_ok) ? 1 : 0;
+                    pthread_mutex_unlock(&g_afr_lock);
+
+                    uint32_t fail_hits = 0, last_fail_ret = 0;
+                    int last_fail_slot = -1;
+                    if (hpid > 0 && hpid == game_pid && hdata != 0) {
+                        uint8_t s_hdr[32] = {0};
+                        if (mdbg_copyout(hpid, (intptr_t)hdata, s_hdr, sizeof(s_hdr)) == 0) {
+                            memcpy(&fail_hits, s_hdr + 0x10, 4);
+                            if (fail_hits > 0) {
+                                memcpy(&last_fail_ret, s_hdr + 0x14, 4);
+                                uint32_t sf = 0;
+                                memcpy(&sf, s_hdr + 0x18, 4);
+                                last_fail_slot = (int)sf;
+                            }
+                        }
+                    }
                     snprintf(tmp, sizeof(tmp),
                              "\"afr_status\":{\"hooked_pid\":%d,\"hooked_tid\":\"%s\","
                              "\"hooks_installed\":%d,\"stub_page\":\"0x%llx\",\"stub_data\":\"0x%llx\","
+                             "\"fail_hits\":%u,\"last_fail_ret\":\"0x%x\",\"last_fail_slot\":%d,"
                              "\"sandbox_status\":\"%s\",\"sandbox_root\":\"%s\",\"sandbox_msg\":\"%s\",\"sandbox_dirs\":\"%s\","
                              "\"priv_ok\":%s,\"priv_diag\":\"%s\","
                              "\"quarantined\":%s,\"wd_diag\":\"%s\",\"last_error\":\"%s\",\"sandbox_mounts\":",
-                             (int)g_afr_hooked_pid, g_afr_hooked_tid,
-                             g_afr_hooks_installed, (unsigned long long)g_afr_stub_page,
-                             (unsigned long long)g_afr_stub_data,
-                             g_afr_sandbox_status, g_afr_sandbox_root, g_afr_sandbox_msg, g_afr_sandbox_dirs,
-                             (g_priv_euid == 0 && g_priv_data_ok && g_priv_kern_ok) ? "true" : "false", g_priv_summary,
-                             wd_quarantined ? "true" : "false", wd_diag, g_afr_last_error);
-                    pthread_mutex_unlock(&g_afr_lock);
+                             (int)hpid, h_tid,
+                             h_installed, (unsigned long long)h_page,
+                             (unsigned long long)hdata,
+                             fail_hits, last_fail_ret, last_fail_slot,
+                             sb_st_c, sb_rt_c, sb_msg_c, sb_dirs_c,
+                             p_ok ? "true" : "false", priv_c,
+                             wd_quarantined ? "true" : "false", wd_diag, lerr_c);
                     sb_append(&sb, tmp);
                     sb_append_json_escaped(&sb, sb_mnts_copy);
                     sb_append(&sb, ",\"files\":[");
