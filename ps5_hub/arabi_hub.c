@@ -2926,12 +2926,16 @@ static void afr_build_stub_v2(
      *  9..15   -> off_lookup[3] (rsi, stat_hits)
      *  16..20  -> off_lookup[4] (rdx, open_hits)
      *
-     * #144: Slots 0..8 use a 16-byte ABI-aligned fallback wrapper + slot_hit_mask:
+     * #145: ALL slots 0..20 use a 16-byte ABI-aligned fallback wrapper + slot_hit_mask:
      *  - Miss fast-path: identical tail-jump jmp [OFF_SLOTS + i*8] (zero overhead)
      *  - Match: lock or dword ptr [stub_data+0x1C], (1u << i), call [OFF_SLOTS + i*8]
-     *    * 0..6 (open, _open, sceKernelOpen, stat, sceKernelStat, lstat, access): path in rdi, fail if eax < 0
-     *    * 7 (fopen): path in rdi, fail if rax == NULL (records last_fail_ret=0)
-     *    * 8 (openat): path in rsi (off_lookup[2]), fail if eax < 0
+     *    * 0..6  (open/_open/sceKernelOpen/stat/sceKernelStat/lstat/access): rdi, int32 (test eax,eax; jns)
+     *    * 7     (fopen):                                                    rdi, ptr   (test rax,rax; jnz; ret=0)
+     *    * 8     (openat):                                                   rsi, int32 (test eax,eax; jns)
+     *    * 9     (sceFiosFileExistsSync):                                    rsi, bool  (test al,al;   jnz; ret=0)
+     *    * 11    (sceFiosFileGetSizeSync):                                   rsi, int64 (test rax,rax; jns)
+     *    * 10,12..15 (Fios2 stat/resolve):                                   rsi, int32 (test eax,eax; jns)
+     *    * 16..20    (Fios2 FHOpen/DHOpen):                                  rdx, int32 (test eax,eax; jns)
      *    On failure: fail_hits++, record last_fail_ret & last_fail_slot=i, xor eax,eax,
      *    restore orig arg regs (rdi/rsi/rdx/rcx/r8/r9), tail-jump to original path! */
     const int stub_disp[AFR_NUM_FUNCS] = {
@@ -2942,9 +2946,18 @@ static void afr_build_stub_v2(
     for (int i = 0; i < AFR_NUM_FUNCS; i++) {
         size_t p = (size_t)i * 0x20;
         int d = stub_disp[i];
-        if (i <= 8 && (c + 160 < code_size)) {
-            int path_is_rsi = (i == 8) ? 1 : 0;
-            int is_ptr_ret  = (i == 7) ? 1 : 0;
+        if (i <= 20 && (c + 160 < code_size)) {
+            /* path_kind: 0=rdi (0..7), 1=rsi (8..15), 2=rdx (16..20) */
+            int path_kind = (i >= 16) ? 2 : ((i >= 8) ? 1 : 0);
+            /* ret_kind: 0=int32, 1=ptr(fopen=7), 2=bool(ExistsSync=9), 3=int64(GetSizeSync=11) */
+            int ret_kind = (i == 7) ? 1 : ((i == 9) ? 2 : ((i == 11) ? 3 : 0));
+            const uint8_t push_path[3]  = {0x57, 0x56, 0x52}; /* rdi, rsi, rdx */
+            const uint8_t pop_path[3]   = {0x5F, 0x5E, 0x5A}; /* rdi, rsi, rdx */
+            const uint8_t cmp_modrm[3]  = {0x3C, 0x34, 0x14}; /* cmp rdi|rsi|rdx, [rsp] */
+            const uint8_t push_oth1[3]  = {0x56, 0x57, 0x57}; /* rsi, rdi, rdi */
+            const uint8_t pop_oth1[3]   = {0x5E, 0x5F, 0x5F};
+            const uint8_t push_oth2[3]  = {0x52, 0x52, 0x56}; /* rdx, rdx, rsi */
+            const uint8_t pop_oth2[3]   = {0x5A, 0x5A, 0x5E};
             uint32_t slot_bit = (uint32_t)(1U << i);
             size_t off_wrap = c;
 
@@ -2953,37 +2966,35 @@ static void afr_build_stub_v2(
             afr_emit_rel32_patch(code_page, p + 1, off_wrap);
 
             /* Save primary path reg (RSP % 16 == 0, [rsp] = orig_path) */
-            code_page[c++] = path_is_rsi ? 0x56 : 0x57; /* push rsi | push rdi */
+            code_page[c++] = push_path[path_kind];
             /* call off_lookup[d] */
             code_page[c++] = 0xE8;
             afr_emit_rel32_patch(code_page, c, off_lookup[d]); c += 4;
             /* cmp path_reg, [rsp] */
             code_page[c++] = 0x48; code_page[c++] = 0x3B;
-            code_page[c++] = path_is_rsi ? 0x34 : 0x3C; /* rsi | rdi */
+            code_page[c++] = cmp_modrm[path_kind];
             code_page[c++] = 0x24;
             /* jne .matched */
             code_page[c++] = 0x75;
             size_t jne_matched = c++;
             /* Miss fast-path: pop path_reg; jmp [OFF_SLOTS + i*8] */
-            code_page[c++] = path_is_rsi ? 0x5E : 0x5F; /* pop rsi | pop rdi */
+            code_page[c++] = pop_path[path_kind];
             code_page[c++] = 0xFF; code_page[c++] = 0x25;
             afr_emit_rel32_patch(code_page, c, OFF_SLOTS + (size_t)i * 8); c += 4;
 
             /* .matched: (RSP % 16 == 0, [rsp] = orig_path, path_reg = alt_ptr) */
             afr_emit_disp8_patch(code_page, jne_matched, c);
             /* Save other 5 SysV arg regs + 8B pad (total -48B -> RSP % 16 == 0) */
-            code_page[c++] = path_is_rsi ? 0x57 : 0x56; /* push rdi | push rsi */
-            code_page[c++] = 0x52;                      /* push rdx */
+            code_page[c++] = push_oth1[path_kind];
+            code_page[c++] = push_oth2[path_kind];
             code_page[c++] = 0x51;                      /* push rcx */
             code_page[c++] = 0x41; code_page[c++] = 0x50; /* push r8 */
             code_page[c++] = 0x41; code_page[c++] = 0x51; /* push r9 */
             code_page[c++] = 0x48; code_page[c++] = 0x83; code_page[c++] = 0xEC; code_page[c++] = 0x08; /* sub rsp, 8 */
 
             /* Record slot_hit_mask bit atomically in stub_data + 0x1C (r10 is SysV scratch) */
-            /* mov r10, [rip + OFF_STUB_DATA] */
             code_page[c++] = 0x4C; code_page[c++] = 0x8B; code_page[c++] = 0x15;
             afr_emit_rel32_patch(code_page, c, OFF_STUB_DATA); c += 4;
-            /* lock or dword ptr [r10 + 0x1C], (1u << i) */
             code_page[c++] = 0xF0; code_page[c++] = 0x41; code_page[c++] = 0x81;
             code_page[c++] = 0x4A; code_page[c++] = 0x1C;
             memcpy(code_page + c, &slot_bit, 4);
@@ -2994,26 +3005,34 @@ static void afr_build_stub_v2(
             afr_emit_rel32_patch(code_page, c, OFF_SLOTS + (size_t)i * 8); c += 4;
 
             size_t j_ok = 0;
-            if (is_ptr_ret) {
-                /* fopen (slot 7): test rax, rax; jnz .ok */
+            if (ret_kind == 1) {
+                /* ptr (fopen=7): test rax, rax; jnz .ok */
                 code_page[c++] = 0x48; code_page[c++] = 0x85; code_page[c++] = 0xC0;
                 code_page[c++] = 0x75;
                 j_ok = c++;
+            } else if (ret_kind == 2) {
+                /* bool (sceFiosFileExistsSync=9): test al, al; jnz .ok */
+                code_page[c++] = 0x84; code_page[c++] = 0xC0;
+                code_page[c++] = 0x75;
+                j_ok = c++;
+            } else if (ret_kind == 3) {
+                /* int64_t (sceFiosFileGetSizeSync=11): test rax, rax; jns .ok */
+                code_page[c++] = 0x48; code_page[c++] = 0x85; code_page[c++] = 0xC0;
+                code_page[c++] = 0x79;
+                j_ok = c++;
             } else {
-                /* int-returning (slots 0..6, 8): test eax, eax; jns .ok */
+                /* int32_t / SceFiosOp: test eax, eax; jns .ok */
                 code_page[c++] = 0x85; code_page[c++] = 0xC0;
                 code_page[c++] = 0x79;
                 j_ok = c++;
             }
 
             /* Failure telemetry in stub_data header (+0x10 fail_hits, +0x14 last_fail_ret, +0x18 last_fail_slot) */
-            /* mov r10, [rip + OFF_STUB_DATA] */
             code_page[c++] = 0x4C; code_page[c++] = 0x8B; code_page[c++] = 0x15;
             afr_emit_rel32_patch(code_page, c, OFF_STUB_DATA); c += 4;
-            /* lock inc dword ptr [r10 + 0x10] */
             code_page[c++] = 0xF0; code_page[c++] = 0x41; code_page[c++] = 0xFF; code_page[c++] = 0x42; code_page[c++] = 0x10;
-            if (is_ptr_ret) {
-                /* mov dword ptr [r10 + 0x14], 0 (NULL) */
+            if (ret_kind == 1 || ret_kind == 2) {
+                /* mov dword ptr [r10 + 0x14], 0 (NULL / false) */
                 code_page[c++] = 0x41; code_page[c++] = 0xC7; code_page[c++] = 0x42; code_page[c++] = 0x14;
                 memset(code_page + c, 0, 4);
                 c += 4;
@@ -3028,16 +3047,16 @@ static void afr_build_stub_v2(
                 memcpy(code_page + c, &slot_u32, 4);
                 c += 4;
             }
-            /* xor eax, eax (safe al=0 for variadic open/openat/fopen retry) */
+            /* xor eax, eax (safe al=0 for variadic retry) */
             code_page[c++] = 0x31; code_page[c++] = 0xC0;
-            /* Restore pad + r9, r8, rcx, rdx, other_reg, orig_path_reg -> RSP % 16 == 8 */
+            /* Restore pad + r9, r8, rcx, oth2, oth1, orig_path_reg -> RSP % 16 == 8 */
             code_page[c++] = 0x48; code_page[c++] = 0x83; code_page[c++] = 0xC4; code_page[c++] = 0x08;
             code_page[c++] = 0x41; code_page[c++] = 0x59; /* pop r9 */
             code_page[c++] = 0x41; code_page[c++] = 0x58; /* pop r8 */
             code_page[c++] = 0x59;                      /* pop rcx */
-            code_page[c++] = 0x5A;                      /* pop rdx */
-            code_page[c++] = path_is_rsi ? 0x5F : 0x5E; /* pop rdi | pop rsi */
-            code_page[c++] = path_is_rsi ? 0x5E : 0x5F; /* pop rsi | pop rdi */
+            code_page[c++] = pop_oth2[path_kind];
+            code_page[c++] = pop_oth1[path_kind];
+            code_page[c++] = pop_path[path_kind];
             /* Tail-jump fallback to original function with original path */
             code_page[c++] = 0xFF; code_page[c++] = 0x25;
             afr_emit_rel32_patch(code_page, c, OFF_SLOTS + (size_t)i * 8); c += 4;
