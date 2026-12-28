@@ -20,8 +20,8 @@
 #define PS4_SV_TABLE_OFF        0x1a9c60ULL
 #define SV_STRIDE               0x30ULL
 #define SY_CALL_OFF             0x08ULL
-#define SYS_OPENAT_IDX          499ULL
-#define EXPECTED_SY_CALL_OFF    0x2a2708ULL
+#define SYS_OPENAT_IDX          5ULL
+#define EXPECTED_SY_CALL_OFF    0x2a1850ULL
 
 #define HOOK_PAGE_SIZE          0x4000ULL
 #define HOOK_CODE_OFF           0x00ULL
