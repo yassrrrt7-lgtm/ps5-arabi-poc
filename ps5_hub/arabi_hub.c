@@ -2224,10 +2224,10 @@ static int afr_alloc_wx_pages(
                  (unsigned long long)boot_state_va, state_src, n_cands);
         return -2;
     }
-    /* Safe early-boot gate (#144): in-place wait up to 250ms when n_cands > 0 so we don't
+    /* Safe early-boot gate (#146): in-place wait up to 500ms when n_cands > 0 so we don't
      * discard bridge/vmmap work with return -2; keep return -2 when n_cands == 0 above.
-     * Titles whose watch_ms is already >= 250ms pass immediately with zero delay. */
-    while (t_gate_ms < 250ULL) {
+     * Titles whose watch_ms is already >= 500ms pass immediately with zero delay. */
+    while (t_gate_ms < 500ULL) {
         if (kill(pid, 0) != 0) {
             snprintf(err_out, err_sz, "process exited during early-boot wait (pid=%d)", (int)pid);
             return -1;
@@ -2557,7 +2557,8 @@ static void afr_build_stub_v2(
     uint8_t *code_page, size_t code_size,
     uint8_t *data_page, size_t data_size, uint64_t remote_data_base,
     const uint64_t orig_funcs[AFR_NUM_FUNCS],
-    const AfrPair *pairs, int num_pairs
+    const AfrPair *pairs, int num_pairs,
+    size_t *code_len_out, size_t *str_end_out
 ) {
     if (!code_page || !data_page || !orig_funcs || (!pairs && num_pairs > 0)) return;
     if (code_size < 0x1000 || data_size < (size_t)AFR_STR_POOL_OFF) return;
@@ -3072,6 +3073,20 @@ static void afr_build_stub_v2(
             afr_emit_rel32_patch(code_page, p + 7, OFF_SLOTS + (size_t)i * 8);
         }
     }
+
+    if (code_len_out) {
+        size_t used_end = c;
+        if (used_end < OFF_STUB_DATA + 8) used_end = OFF_STUB_DATA + 8;
+        size_t rounded = (used_end + 63ULL) & ~63ULL;
+        if (rounded > code_size) rounded = code_size;
+        *code_len_out = rounded;
+    }
+    if (str_end_out) {
+        size_t s_end = str_cur;
+        if (s_end < (size_t)AFR_STR_POOL_OFF) s_end = (size_t)AFR_STR_POOL_OFF;
+        if (s_end > data_size) s_end = data_size;
+        *str_end_out = s_end;
+    }
 }
 
 static void afr_resolve_orig_funcs(pid_t pid, uint64_t orig_funcs[AFR_NUM_FUNCS], char *err_out, size_t err_sz) {
@@ -3488,17 +3503,94 @@ static int afr_install_hooks(
         return -1;
     }
 
+    size_t code_copy_len = (size_t)AFR_STUB_CODE_SIZE;
+    size_t str_end_off = (size_t)AFR_STR_POOL_OFF;
     afr_trace("hook: build_stub_v2");
     afr_build_stub_v2(
         local_code, (size_t)AFR_STUB_CODE_SIZE,
         local_data, (size_t)AFR_STUB_DATA_SIZE, stub_data,
-        orig_funcs, pairs, num_pairs
+        orig_funcs, pairs, num_pairs,
+        &code_copy_len, &str_end_off
     );
     free(pairs);
 
     afr_trace("hook: copyin stub_data/code");
-    int wr_ok = (mdbg_copyin(pid, local_data, (intptr_t)stub_data, (size_t)AFR_STUB_DATA_SIZE) == 0 &&
-                 mdbg_copyin(pid, local_code, (intptr_t)stub_code, (size_t)AFR_STUB_CODE_SIZE) == 0);
+    /* #146: Copy only used portions (MAP_ANON remote pages are kernel-zeroed):
+     *  - stub_data header [0 .. AFR_DATA_HDR_SIZE)
+     *  - occupied AfrHashSlot entries (contiguous runs if <= 64 runs, else [AFR_HASH_TABLE_OFF .. (max_slot+1)*32))
+     *  - used string pool [AFR_STR_POOL_OFF .. str_end_off) rounded to 64B
+     *  - stub_code [0 .. code_copy_len) where code_copy_len is rounded to 64B */
+    size_t data_copy_bytes = 0;
+    int data_runs_copied = 0;
+    int wr_ok = (mdbg_copyin(pid, local_data, (intptr_t)stub_data, (size_t)AFR_DATA_HDR_SIZE) == 0);
+    if (wr_ok) {
+        data_copy_bytes += (size_t)AFR_DATA_HDR_SIZE;
+        data_runs_copied++;
+    }
+    if (wr_ok) {
+        const AfrHashSlot *slots = (const AfrHashSlot *)(local_data + AFR_HASH_TABLE_OFF);
+        int max_slot = -1;
+        int n_runs = 0;
+        int in_run = 0;
+        for (int bi = 0; bi < AFR_HASH_BUCKETS; bi++) {
+            if (slots[bi].hash != 0) {
+                max_slot = bi;
+                if (!in_run) {
+                    n_runs++;
+                    in_run = 1;
+                }
+            } else {
+                in_run = 0;
+            }
+        }
+        if (max_slot >= 0) {
+            if (n_runs <= 64) {
+                int bi = 0;
+                while (wr_ok && bi < AFR_HASH_BUCKETS) {
+                    if (slots[bi].hash == 0) {
+                        bi++;
+                        continue;
+                    }
+                    int r_start = bi;
+                    while (bi < AFR_HASH_BUCKETS && slots[bi].hash != 0) bi++;
+                    size_t off = (size_t)AFR_HASH_TABLE_OFF + (size_t)r_start * sizeof(AfrHashSlot);
+                    size_t len = (size_t)(bi - r_start) * sizeof(AfrHashSlot);
+                    wr_ok = (mdbg_copyin(pid, local_data + off, (intptr_t)(stub_data + off), len) == 0);
+                    if (wr_ok) {
+                        data_copy_bytes += len;
+                        data_runs_copied++;
+                    }
+                }
+            } else {
+                size_t len = (size_t)(max_slot + 1) * sizeof(AfrHashSlot);
+                wr_ok = (mdbg_copyin(pid, local_data + AFR_HASH_TABLE_OFF,
+                                     (intptr_t)(stub_data + AFR_HASH_TABLE_OFF), len) == 0);
+                if (wr_ok) {
+                    data_copy_bytes += len;
+                    data_runs_copied++;
+                }
+            }
+        }
+    }
+    if (wr_ok && str_end_off > (size_t)AFR_STR_POOL_OFF) {
+        size_t str_len = str_end_off - (size_t)AFR_STR_POOL_OFF;
+        size_t str_len_aligned = (str_len + 63ULL) & ~63ULL;
+        if ((size_t)AFR_STR_POOL_OFF + str_len_aligned > (size_t)AFR_STUB_DATA_SIZE) {
+            str_len_aligned = (size_t)AFR_STUB_DATA_SIZE - (size_t)AFR_STR_POOL_OFF;
+        }
+        wr_ok = (mdbg_copyin(pid, local_data + AFR_STR_POOL_OFF,
+                             (intptr_t)(stub_data + AFR_STR_POOL_OFF), str_len_aligned) == 0);
+        if (wr_ok) {
+            data_copy_bytes += str_len_aligned;
+            data_runs_copied++;
+        }
+    }
+    if (wr_ok) {
+        wr_ok = (mdbg_copyin(pid, local_code, (intptr_t)stub_code, code_copy_len) == 0);
+    }
+    afr_trace("hook: copyin done ok=%d data=%zu/%zu(runs=%d) code=%zu/%zu",
+              wr_ok, data_copy_bytes, (size_t)AFR_STUB_DATA_SIZE, data_runs_copied,
+              code_copy_len, (size_t)AFR_STUB_CODE_SIZE);
     free(local_code);
     free(local_data);
 
