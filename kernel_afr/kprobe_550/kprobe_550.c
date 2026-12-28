@@ -9,6 +9,7 @@
  *  3. Outputs full report to stdout and /user/data/kprobe_550.txt.
  */
 
+#include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -86,6 +87,8 @@ typedef struct {
 static FILE *g_report_fp = NULL;
 static uint64_t g_ktext_base = 0;
 static uint64_t g_kdata_base = 0;
+static int32_t g_last_kread_rc = 0;
+static int g_last_kread_errno = 0;
 
 static void rlog(const char *fmt, ...) {
     va_list ap, ap2;
@@ -112,17 +115,61 @@ static int overlaps_ktext(uint64_t addr, size_t len) {
     return (addr < g_kdata_base && end > g_ktext_base);
 }
 
-/* Strictly read-only, XOM-safe kernel memory read wrapper */
+/* Strictly read-only, XOM-safe kernel memory read wrapper.
+ * Allows canonical kernel addresses (>= 0xffff800000000000ULL), including
+ * heap/DMAP (e.g. 0xffffe633...), while strictly blocking [TEXT_BASE, DATA_BASE). */
 static int safe_kread(uint64_t addr, void *buf, size_t len) {
-    if (!buf || len == 0) return -1;
-    if (!is_canonical_kernel(addr)) return -1;
-    if (addr + (uint64_t)len < addr) return -1;
-    if (overlaps_ktext(addr, len)) return -1;
-    return (kernel_copyout((intptr_t)addr, buf, len) == 0) ? 0 : -1;
+    g_last_kread_rc = -1;
+    g_last_kread_errno = 0;
+    if (!buf || len == 0) {
+        g_last_kread_errno = EINVAL;
+        return -1;
+    }
+    if (!is_canonical_kernel(addr)) {
+        g_last_kread_errno = EFAULT;
+        return -1;
+    }
+    if (addr + (uint64_t)len < addr) {
+        g_last_kread_errno = EOVERFLOW;
+        return -1;
+    }
+    if (overlaps_ktext(addr, len)) {
+        g_last_kread_errno = EACCES;
+        return -1;
+    }
+    errno = 0;
+    int32_t rc = kernel_copyout((intptr_t)addr, buf, len);
+    g_last_kread_rc = rc;
+    g_last_kread_errno = errno;
+    return (rc == 0) ? 0 : -1;
 }
 
+static size_t safe_kread_chunked(uint64_t addr, uint8_t *buf, size_t total_len,
+                                 size_t chunk_sz, int *err_out) {
+    size_t done = 0;
+    if (err_out) *err_out = 0;
+    memset(buf, 0, total_len);
+    while (done < total_len) {
+        size_t step = total_len - done;
+        if (step > chunk_sz) step = chunk_sz;
+        if (safe_kread(addr + (uint64_t)done, buf + done, step) != 0) {
+            if (err_out) *err_out = 1;
+            break;
+        }
+        done += step;
+    }
+    return done;
+}
+
+/* Accepts any canonical non-.text kernel RW pointer (static .data, heap, DMAP) */
 static int is_kdata_ptr(uint64_t addr) {
-    return is_canonical_kernel(addr) && addr >= g_kdata_base && !overlaps_ktext(addr, 8);
+    return is_canonical_kernel(addr) && !overlaps_ktext(addr, 8);
+}
+
+static const char *kregion_label(uint64_t addr) {
+    if (g_kdata_base != 0 && addr >= g_kdata_base) return ".data";
+    if (is_kdata_ptr(addr)) return "heap/dmap";
+    return "invalid";
 }
 
 static int is_ktext_ptr_val(uint64_t addr) {
@@ -265,8 +312,9 @@ static int is_valid_sysentvec(uint64_t cand, int32_t *sv_size_out, uint64_t *sv_
 }
 
 static void inspect_sv_table_pte(uint64_t sv_table, uint32_t fw_ver) {
-    if (fw_ver != 0x5500000U) {
-        rlog("  [PTE] skipped (fw=0x%x != 0x5500000); sv_table is in .data (>= DATA_BASE)\n", fw_ver);
+    if ((fw_ver >> 16) != 0x550U) {
+        rlog("  [PTE] skipped (fw=0x%x, major_minor=0x%x != 0x550); sv_table region=%s\n",
+             fw_ver, fw_ver >> 16, kregion_label(sv_table));
         return;
     }
     uint64_t pmap_addr = g_kdata_base + KPMAP_STORE_OFF_550;
@@ -388,11 +436,14 @@ int main(void) {
     }
 
     uint64_t cur = 0;
-    if (safe_kread((uint64_t)KERNEL_ADDRESS_ALLPROC, &cur, sizeof(cur)) != 0 || !is_kdata_ptr(cur)) {
-        rlog("FATAL: failed reading ALLPROC head (cur=0x%llx)\n", (unsigned long long)cur);
+    int allproc_rc = safe_kread((uint64_t)KERNEL_ADDRESS_ALLPROC, &cur, sizeof(cur));
+    if (allproc_rc != 0 || !is_kdata_ptr(cur)) {
+        rlog("FATAL: failed reading ALLPROC head (cur=0x%llx rc=%d krc=%d errno=%d)\n",
+             (unsigned long long)cur, allproc_rc, g_last_kread_rc, g_last_kread_errno);
         if (g_report_fp) fclose(g_report_fp);
         return 1;
     }
+    rlog("*(ALLPROC)         : 0x%llx (%s)\n", (unsigned long long)cur, kregion_label(cur));
 
     static const char *known_comms[] = {
         "SceShellCore",
@@ -438,28 +489,36 @@ int main(void) {
         }
         seen[n_procs++] = cur;
 
-        if (safe_kread(cur, pbuf, sizeof(pbuf)) != 0) {
-            rlog("[STOP] safe_kread(proc=0x%llx) failed at idx=%d\n", (unsigned long long)cur, n_procs - 1);
+        int chunk_err = 0;
+        size_t pread = safe_kread_chunked(cur, pbuf, sizeof(pbuf), 0x100, &chunk_err);
+        if (chunk_err) {
+            rlog("[WARN] partial proc read proc=0x%llx idx=%d read=0x%zx/0x%zx (krc=%d errno=%d)\n",
+                 (unsigned long long)cur, n_procs - 1, pread, sizeof(pbuf),
+                 g_last_kread_rc, g_last_kread_errno);
+        }
+        if (pread < 0x100) {
+            rlog("[STOP] cannot read first 0x100 bytes of proc=0x%llx at idx=%d\n",
+                 (unsigned long long)cur, n_procs - 1);
             break;
         }
 
         uint64_t next = 0, p_ucred = 0, p_fd = 0;
         int32_t p_pid = -1;
         memcpy(&next, pbuf + 0x00, 8);
-        memcpy(&p_ucred, pbuf + OFF_PROC_P_UCRED, 8);
-        memcpy(&p_fd, pbuf + OFF_PROC_P_FD, 8);
-        memcpy(&p_pid, pbuf + OFF_PROC_P_PID, 4);
+        if (pread >= OFF_PROC_P_UCRED + 8) memcpy(&p_ucred, pbuf + OFF_PROC_P_UCRED, 8);
+        if (pread >= OFF_PROC_P_FD + 8) memcpy(&p_fd, pbuf + OFF_PROC_P_FD, 8);
+        if (pread >= OFF_PROC_P_PID + 4) memcpy(&p_pid, pbuf + OFF_PROC_P_PID, 4);
 
         char found_comm[32] = "";
         for (size_t ci = 0; ci < sizeof(known_comms) / sizeof(known_comms[0]); ci++) {
             const char *needle = known_comms[ci];
             size_t nlen = strlen(needle);
-            for (size_t off = 0; off + nlen + 1 <= sizeof(pbuf); off++) {
+            for (size_t off = 0; off + nlen + 1 <= pread; off++) {
                 if (memcmp(pbuf + off, needle, nlen) == 0 &&
                     (pbuf[off + nlen] == '\0' || pbuf[off + nlen] == '.')) {
                     record_off_stat(comm_stats, &n_comm_stats, MAX_COMM_HITS, off, needle);
                     if (!found_comm[0]) {
-                        extract_printable_token(pbuf, sizeof(pbuf), off, found_comm, sizeof(found_comm));
+                        extract_printable_token(pbuf, pread, off, found_comm, sizeof(found_comm));
                     }
                     break;
                 }
@@ -469,11 +528,16 @@ int main(void) {
         uint64_t cr_sceAuthId = 0, cr_prison = 0;
         uint32_t cr_uid = 0;
         int have_ucred = 0;
-        if (is_kdata_ptr(p_ucred) && safe_kread(p_ucred, ubuf, sizeof(ubuf)) == 0) {
-            have_ucred = 1;
-            memcpy(&cr_uid, ubuf + OFF_UCRED_CR_UID, 4);
-            memcpy(&cr_prison, ubuf + OFF_UCRED_CR_PRISON, 8);
-            memcpy(&cr_sceAuthId, ubuf + OFF_UCRED_CR_SCEAUTHID, 8);
+        size_t uread = 0;
+        if (is_kdata_ptr(p_ucred)) {
+            int uerr = 0;
+            uread = safe_kread_chunked(p_ucred, ubuf, sizeof(ubuf), 0x100, &uerr);
+            if (uread >= 0x60) {
+                have_ucred = 1;
+                memcpy(&cr_uid, ubuf + OFF_UCRED_CR_UID, 4);
+                memcpy(&cr_prison, ubuf + OFF_UCRED_CR_PRISON, 8);
+                memcpy(&cr_sceAuthId, ubuf + OFF_UCRED_CR_SCEAUTHID, 8);
+            }
         }
 
         uint64_t fd_rdir = 0, fd_jdir = 0;
@@ -483,7 +547,7 @@ int main(void) {
         }
 
         /* Scan for p_sysent candidates inside struct proc */
-        for (size_t off = 0; off + 8 <= sizeof(pbuf); off += 8) {
+        for (size_t off = 0; off + 8 <= pread; off += 8) {
             uint64_t cand = 0;
             memcpy(&cand, pbuf + off, 8);
             if (!is_kdata_ptr(cand) || (cand & 0x7ULL) != 0) continue;
@@ -519,20 +583,25 @@ int main(void) {
 
         /* Scan for CUSA / PPSA / NPXS inside proc, ucred, cr_prison */
         int proc_has_tid = 0;
-        for (size_t i = 0; i + 9 <= sizeof(pbuf); i++) {
-            if (is_tid_match(pbuf, sizeof(pbuf), i)) { proc_has_tid = 1; break; }
+        for (size_t i = 0; i + 9 <= pread; i++) {
+            if (is_tid_match(pbuf, pread, i)) { proc_has_tid = 1; break; }
         }
         int ucred_has_tid = 0;
         if (have_ucred) {
-            for (size_t i = 0; i + 9 <= sizeof(ubuf); i++) {
-                if (is_tid_match(ubuf, sizeof(ubuf), i)) { ucred_has_tid = 1; break; }
+            for (size_t i = 0; i + 9 <= uread; i++) {
+                if (is_tid_match(ubuf, uread, i)) { ucred_has_tid = 1; break; }
             }
         }
         int have_prison = 0, prison_has_tid = 0;
-        if (have_ucred && is_kdata_ptr(cr_prison) && safe_kread(cr_prison, prbuf, sizeof(prbuf)) == 0) {
-            have_prison = 1;
-            for (size_t i = 0; i + 9 <= sizeof(prbuf); i++) {
-                if (is_tid_match(prbuf, sizeof(prbuf), i)) { prison_has_tid = 1; break; }
+        size_t prread = 0;
+        if (have_ucred && is_kdata_ptr(cr_prison)) {
+            int prerr = 0;
+            prread = safe_kread_chunked(cr_prison, prbuf, sizeof(prbuf), 0x100, &prerr);
+            if (prread > 0) {
+                have_prison = 1;
+                for (size_t i = 0; i + 9 <= prread; i++) {
+                    if (is_tid_match(prbuf, prread, i)) { prison_has_tid = 1; break; }
+                }
             }
         }
 
@@ -548,9 +617,9 @@ int main(void) {
                  (unsigned long long)fd_rdir,
                  (unsigned long long)fd_jdir);
         }
-        if (proc_has_tid) scan_tid_hits(pbuf, sizeof(pbuf), "proc", p_pid, found_comm, &tid_hits_printed);
-        if (ucred_has_tid) scan_tid_hits(ubuf, sizeof(ubuf), "ucred", p_pid, found_comm, &tid_hits_printed);
-        if (have_prison && prison_has_tid) scan_tid_hits(prbuf, sizeof(prbuf), "prison", p_pid, found_comm, &tid_hits_printed);
+        if (proc_has_tid) scan_tid_hits(pbuf, pread, "proc", p_pid, found_comm, &tid_hits_printed);
+        if (ucred_has_tid) scan_tid_hits(ubuf, uread, "ucred", p_pid, found_comm, &tid_hits_printed);
+        if (have_prison && prison_has_tid) scan_tid_hits(prbuf, prread, "prison", p_pid, found_comm, &tid_hits_printed);
 
         cur = next;
     }
@@ -580,9 +649,10 @@ int main(void) {
     rlog("\n--- UNIQUE SYSENTVECS DISCOVERED: %d ---\n", n_svs);
     for (int i = 0; i < n_svs; i++) {
         DiscoveredSv *s = &svs[i];
-        rlog("\n[SV #%d] addr=0x%llx (DATA_BASE + 0x%llx) seen=%d first_pid=%d comm=\"%s\" p_sysent_off=0x%llx\n",
+        rlog("\n[SV #%d] addr=0x%llx (%s, DATA_BASE + 0x%llx) seen=%d first_pid=%d comm=\"%s\" p_sysent_off=0x%llx\n",
              i,
              (unsigned long long)s->sv_addr,
+             kregion_label(s->sv_addr),
              (unsigned long long)(s->sv_addr - g_kdata_base),
              s->seen_count,
              s->first_pid,
@@ -590,8 +660,9 @@ int main(void) {
              (unsigned long long)s->p_sysent_off);
         rlog("  sv_size=%d sv_mask=0x%x sv_name=\"%s\"\n",
              s->sv_size, s->sv_mask, s->sv_name);
-        rlog("  sv_table=0x%llx (DATA_BASE + 0x%llx)\n",
+        rlog("  sv_table=0x%llx (%s, DATA_BASE + 0x%llx)\n",
              (unsigned long long)s->sv_table,
+             kregion_label(s->sv_table),
              (unsigned long long)(s->sv_table - g_kdata_base));
 
         /* Verify struct sysent stride across standard candidates */
