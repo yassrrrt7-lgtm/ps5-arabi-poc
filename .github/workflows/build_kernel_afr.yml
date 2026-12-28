@@ -1,0 +1,41 @@
+name: Build Kernel AFR Probe (kprobe_550.elf)
+
+on:
+  push:
+    paths:
+      - "kernel_afr/**"
+      - ".github/workflows/build_kernel_afr.yml"
+  workflow_dispatch:
+
+jobs:
+  build-kprobe-550:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang & lld
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
+
+      - name: Download ps5-payload-sdk (Authenticated)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/ps5sdk
+          SDK_URL=$(curl -s -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/ps5-payload-dev/sdk/releases/latest \
+            | python3 -c "import sys,json; assets=json.load(sys.stdin)['assets']; print(next(a['browser_download_url'] for a in assets if a['name'].endswith('.tar.gz') or a['name'].endswith('.zip')))")
+          curl -L "$SDK_URL" -o /tmp/sdk_pkg
+          tar -xzf /tmp/sdk_pkg -C /tmp/ps5sdk --strip-components=1 || unzip -o /tmp/sdk_pkg -d /tmp/ps5sdk
+
+      - name: Compile kprobe_550.elf for PS5 5.50
+        run: |
+          SDK_DIR=$(dirname $(dirname $(find /tmp/ps5sdk -name prospero.mk | head -n 1)))
+          echo "SDK_DIR=$SDK_DIR"
+          make -C kernel_afr/kprobe_550 PS5_PAYLOAD_SDK="$SDK_DIR"
+          ls -lh kernel_afr/kprobe_550/kprobe_550.elf
+          sha256sum kernel_afr/kprobe_550/kprobe_550.elf
+
+      - name: Upload kprobe_550.elf Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: kprobe-550-elf
+          path: kernel_afr/kprobe_550/kprobe_550.elf

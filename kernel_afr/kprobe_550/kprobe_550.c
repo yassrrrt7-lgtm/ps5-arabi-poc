@@ -1,0 +1,664 @@
+/*
+ * kprobe_550.c — Strictly Read-Only Kernel Discovery Probe for PS5 FW 5.50
+ *
+ * SAFETY GUARANTEES:
+ *  1. ZERO kernel writes (no kernel_copyin, no kernel_set*).
+ *  2. ZERO kernel .text reads (XOM-safe: safe_kread rejects any range
+ *     overlapping [KERNEL_ADDRESS_TEXT_BASE, KERNEL_ADDRESS_DATA_BASE)
+ *     or below canonical kernel space 0xffff800000000000ULL).
+ *  3. Outputs full report to stdout and /user/data/kprobe_550.txt.
+ */
+
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <ctype.h>
+
+#include <ps5/kernel.h>
+
+#define REPORT_PATH                 "/user/data/kprobe_550.txt"
+#define CANONICAL_KERN_MIN          0xffff800000000000ULL
+#define MAX_PROCS                   512
+#define MAX_UNIQUE_SV               16
+#define MAX_COMM_HITS               64
+#define MAX_SYSENT_OFF_HITS         16
+#define PROC_DUMP_SIZE              0x800
+#define UCRED_DUMP_SIZE             0x200
+#define PRISON_DUMP_SIZE            0x200
+#define FD_DUMP_SIZE                0x40
+#define MAX_PHYS_ADDR_SANITY        (64ULL * 1024ULL * 1024ULL * 1024ULL)
+
+/* Verified from buzzer-re/PS5_kldload/include/kprim.h for fw = 0x550 */
+#define KPMAP_STORE_OFF_550         0x3394a88ULL
+
+/* Standard ps5-payload-sdk struct offsets */
+#define OFF_PROC_P_UCRED            0x40
+#define OFF_PROC_P_FD               0x48
+#define OFF_PROC_P_PID              0xBC
+#define OFF_PROC_P_VMSPACE          0x200
+
+#define OFF_UCRED_CR_UID            0x04
+#define OFF_UCRED_CR_PRISON         0x30
+#define OFF_UCRED_CR_SCEAUTHID      0x58
+
+#define OFF_FD_RDIR                 0x10
+#define OFF_FD_JDIR                 0x18
+
+#define KPTE_PRESENT                (1ULL << 0)
+#define KPTE_RW                     (1ULL << 1)
+#define KPTE_US                     (1ULL << 2)
+#define KPTE_PS                     (1ULL << 7)
+#define KPTE_XO                     (1ULL << 58)
+#define KPTE_NX                     (1ULL << 63)
+#define KPTE_ADDR_MASK              0x000FFFFFFFFFF000ULL
+#define KPTE_PAGE_MASK              0xFFFULL
+
+typedef struct {
+    uint64_t mtx_name_ptr;
+    uint64_t mtx_flags;
+    uint64_t mtx_data;
+    uint64_t mtx_lock;
+    uint64_t pm_pml4;
+    uint64_t pm_cr3;
+} FlatPmap;
+
+typedef struct {
+    uint64_t sv_addr;
+    int32_t  sv_size;
+    uint64_t sv_table;
+    uint32_t sv_mask;
+    char     sv_name[64];
+    int      seen_count;
+    int      first_pid;
+    uint64_t p_sysent_off;
+    char     first_comm[32];
+} DiscoveredSv;
+
+typedef struct {
+    size_t offset;
+    int    count;
+    char   sample[32];
+} OffStat;
+
+static FILE *g_report_fp = NULL;
+static uint64_t g_ktext_base = 0;
+static uint64_t g_kdata_base = 0;
+
+static void rlog(const char *fmt, ...) {
+    va_list ap, ap2;
+    va_start(ap, fmt);
+    va_copy(ap2, ap);
+    vprintf(fmt, ap);
+    if (g_report_fp) {
+        vfprintf(g_report_fp, fmt, ap2);
+    }
+    va_end(ap2);
+    va_end(ap);
+}
+
+static int is_canonical_kernel(uint64_t addr) {
+    return (addr >= CANONICAL_KERN_MIN);
+}
+
+static int overlaps_ktext(uint64_t addr, size_t len) {
+    if (g_ktext_base == 0 || g_kdata_base == 0 || g_kdata_base <= g_ktext_base) {
+        return 1; /* fail closed */
+    }
+    uint64_t end = addr + (uint64_t)len;
+    if (end < addr) return 1;
+    return (addr < g_kdata_base && end > g_ktext_base);
+}
+
+/* Strictly read-only, XOM-safe kernel memory read wrapper */
+static int safe_kread(uint64_t addr, void *buf, size_t len) {
+    if (!buf || len == 0) return -1;
+    if (!is_canonical_kernel(addr)) return -1;
+    if (addr + (uint64_t)len < addr) return -1;
+    if (overlaps_ktext(addr, len)) return -1;
+    return (kernel_copyout((intptr_t)addr, buf, len) == 0) ? 0 : -1;
+}
+
+static int is_kdata_ptr(uint64_t addr) {
+    return is_canonical_kernel(addr) && addr >= g_kdata_base && !overlaps_ktext(addr, 8);
+}
+
+static int is_ktext_ptr_val(uint64_t addr) {
+    return (g_ktext_base != 0 && g_kdata_base > g_ktext_base &&
+            addr >= g_ktext_base && addr < g_kdata_base);
+}
+
+static int safe_read_cstr(uint64_t addr, char *out, size_t out_sz) {
+    if (!out || out_sz == 0) return -1;
+    out[0] = '\0';
+    if (!is_kdata_ptr(addr)) return -1;
+    char tmp[64];
+    size_t want = (out_sz < sizeof(tmp)) ? out_sz : sizeof(tmp);
+    if (safe_kread(addr, tmp, want) != 0) return -1;
+    size_t i;
+    for (i = 0; i < want - 1; i++) {
+        unsigned char c = (unsigned char)tmp[i];
+        if (c == '\0') break;
+        if (c < 0x20 || c > 0x7E) return -1;
+        out[i] = (char)c;
+    }
+    out[i] = '\0';
+    return (i > 0) ? 0 : -1;
+}
+
+static void record_off_stat(OffStat *stats, int *n_stats, int max_stats, size_t off, const char *sample) {
+    for (int i = 0; i < *n_stats; i++) {
+        if (stats[i].offset == off) {
+            stats[i].count++;
+            return;
+        }
+    }
+    if (*n_stats < max_stats) {
+        stats[*n_stats].offset = off;
+        stats[*n_stats].count = 1;
+        snprintf(stats[*n_stats].sample, sizeof(stats[*n_stats].sample), "%s", sample ? sample : "");
+        (*n_stats)++;
+    }
+}
+
+static void extract_printable_token(const uint8_t *buf, size_t buf_sz, size_t off, char *out, size_t out_sz) {
+    size_t n = 0;
+    for (size_t i = off; i < buf_sz && n + 1 < out_sz; i++) {
+        unsigned char c = buf[i];
+        if (c < 0x20 || c > 0x7E) break;
+        out[n++] = (char)c;
+    }
+    out[n] = '\0';
+}
+
+static int is_tid_match(const uint8_t *buf, size_t sz, size_t pos) {
+    if (pos + 9 > sz) return 0;
+    if (memcmp(buf + pos, "CUSA", 4) != 0 &&
+        memcmp(buf + pos, "PPSA", 4) != 0 &&
+        memcmp(buf + pos, "NPXS", 4) != 0) {
+        return 0;
+    }
+    for (int i = 4; i < 9; i++) {
+        if (!isdigit((unsigned char)buf[pos + i])) return 0;
+    }
+    return 1;
+}
+
+static void scan_tid_hits(const uint8_t *buf, size_t sz, const char *region_name,
+                          int pid, const char *comm, int *printed_count) {
+    for (size_t i = 0; i + 9 <= sz; i++) {
+        if (is_tid_match(buf, sz, i)) {
+            if (*printed_count < 8) {
+                char tok[48];
+                extract_printable_token(buf, sz, i, tok, sizeof(tok));
+                rlog("  [TID_HIT] pid=%-4d comm=%-18s region=%-8s off=0x%03zx val=\"%s\"\n",
+                     pid, comm[0] ? comm : "?", region_name, i, tok);
+                (*printed_count)++;
+            }
+            i += 8;
+        }
+    }
+}
+
+static int check_sysent_stride(uint64_t sv_table, int32_t sv_size, size_t stride, int *score_out) {
+    static const struct {
+        int num;
+        int narg;
+    } fixed_calls[] = {
+        { 1, 1 }, /* exit */
+        { 3, 3 }, /* read */
+        { 4, 3 }, /* write */
+        { 5, 3 }, /* open */
+        { 6, 1 }, /* close */
+    };
+    int score = 0;
+    for (size_t i = 0; i < sizeof(fixed_calls) / sizeof(fixed_calls[0]); i++) {
+        int num = fixed_calls[i].num;
+        if (num >= sv_size) continue;
+        uint64_t ent_addr = sv_table + (uint64_t)num * (uint64_t)stride;
+        uint8_t ent[0x10];
+        if (safe_kread(ent_addr, ent, sizeof(ent)) != 0) return -1;
+        int32_t sy_narg = 0;
+        uint64_t sy_call = 0;
+        memcpy(&sy_narg, ent + 0x00, 4);
+        memcpy(&sy_call, ent + 0x08, 8);
+        if (sy_narg == fixed_calls[i].narg && is_ktext_ptr_val(sy_call)) {
+            score++;
+        }
+    }
+    if (score_out) *score_out = score;
+    return 0;
+}
+
+static int is_valid_sysentvec(uint64_t cand, int32_t *sv_size_out, uint64_t *sv_table_out,
+                              uint32_t *sv_mask_out, char *sv_name_out, size_t sv_name_sz) {
+    if (!is_kdata_ptr(cand) || (cand & 0x7ULL) != 0) return 0;
+    uint8_t sv_hdr[0x70];
+    if (safe_kread(cand, sv_hdr, sizeof(sv_hdr)) != 0) return 0;
+    int32_t sv_size = 0;
+    uint64_t sv_table = 0;
+    uint32_t sv_mask = 0;
+    uint64_t sv_name_ptr = 0;
+    memcpy(&sv_size, sv_hdr + 0x00, 4);
+    memcpy(&sv_table, sv_hdr + 0x08, 8);
+    memcpy(&sv_mask, sv_hdr + 0x10, 4);
+    memcpy(&sv_name_ptr, sv_hdr + 0x60, 8);
+
+    if (sv_size < 400 || sv_size > 1000) return 0;
+    if (!is_kdata_ptr(sv_table) || (sv_table & 0x7ULL) != 0) return 0;
+
+    int score = 0;
+    if (check_sysent_stride(sv_table, sv_size, 0x30, &score) != 0 || score < 4) {
+        return 0;
+    }
+
+    if (sv_size_out) *sv_size_out = sv_size;
+    if (sv_table_out) *sv_table_out = sv_table;
+    if (sv_mask_out) *sv_mask_out = sv_mask;
+    if (sv_name_out && sv_name_sz > 0) {
+        sv_name_out[0] = '\0';
+        (void)safe_read_cstr(sv_name_ptr, sv_name_out, sv_name_sz);
+    }
+    return 1;
+}
+
+static void inspect_sv_table_pte(uint64_t sv_table, uint32_t fw_ver) {
+    if (fw_ver != 0x5500000U) {
+        rlog("  [PTE] skipped (fw=0x%x != 0x5500000); sv_table is in .data (>= DATA_BASE)\n", fw_ver);
+        return;
+    }
+    uint64_t pmap_addr = g_kdata_base + KPMAP_STORE_OFF_550;
+    FlatPmap pmap;
+    memset(&pmap, 0, sizeof(pmap));
+    if (safe_kread(pmap_addr, &pmap, sizeof(pmap)) != 0) {
+        rlog("  [PTE] safe_kread(kernel_pmap_store=0x%llx) failed; sv_table confirmed in .data\n",
+             (unsigned long long)pmap_addr);
+        return;
+    }
+    if (pmap.pm_pml4 == 0 || pmap.pm_cr3 == 0 || pmap.pm_pml4 <= pmap.pm_cr3) {
+        rlog("  [PTE] invalid pmap (pml4=0x%llx cr3=0x%llx); sv_table confirmed in .data\n",
+             (unsigned long long)pmap.pm_pml4, (unsigned long long)pmap.pm_cr3);
+        return;
+    }
+    uint64_t dmap_base = pmap.pm_pml4 - pmap.pm_cr3;
+    if (!is_canonical_kernel(dmap_base) || overlaps_ktext(dmap_base, 8) ||
+        (dmap_base & KPTE_PAGE_MASK) != 0 ||
+        (pmap.pm_cr3 & KPTE_PAGE_MASK) != 0 || pmap.pm_cr3 >= MAX_PHYS_ADDR_SANITY) {
+        rlog("  [PTE] pmap sanity rejected (dmap=0x%llx cr3=0x%llx); sv_table confirmed in .data\n",
+             (unsigned long long)dmap_base, (unsigned long long)pmap.pm_cr3);
+        return;
+    }
+
+    rlog("  [PTE] kernel_pmap_store=0x%llx pml4=0x%llx cr3=0x%llx dmap=0x%llx\n",
+         (unsigned long long)pmap_addr,
+         (unsigned long long)pmap.pm_pml4,
+         (unsigned long long)pmap.pm_cr3,
+         (unsigned long long)dmap_base);
+
+    uint64_t table_phys = pmap.pm_cr3;
+    for (int level = 0; level < 4; level++) {
+        int shift = 39 - (level * 9);
+        uint64_t idx = (sv_table >> shift) & 0x1FFULL;
+        if (table_phys >= MAX_PHYS_ADDR_SANITY) {
+            rlog("  [PTE] level %d table_phys out of sanity range (0x%llx)\n",
+                 level, (unsigned long long)table_phys);
+            return;
+        }
+        uint64_t pte_addr = dmap_base + (table_phys & KPTE_ADDR_MASK) + idx * 8ULL;
+        uint64_t entry = 0;
+        if ((pte_addr & 0x7ULL) != 0 || safe_kread(pte_addr, &entry, sizeof(entry)) != 0) {
+            rlog("  [PTE] level %d safe_kread(0x%llx) failed\n", level, (unsigned long long)pte_addr);
+            return;
+        }
+        int is_leaf = ((level == 1 || level == 2) && (entry & KPTE_PS)) || (level == 3);
+        rlog("  [PTE] L%d idx=%3llu addr=0x%llx entry=0x%016llx P=%d RW=%d US=%d PS=%d XO=%d NX=%d%s\n",
+             level,
+             (unsigned long long)idx,
+             (unsigned long long)pte_addr,
+             (unsigned long long)entry,
+             (int)((entry & KPTE_PRESENT) ? 1 : 0),
+             (int)((entry & KPTE_RW) ? 1 : 0),
+             (int)((entry & KPTE_US) ? 1 : 0),
+             (int)((entry & KPTE_PS) ? 1 : 0),
+             (int)((entry & KPTE_XO) ? 1 : 0),
+             (int)((entry & KPTE_NX) ? 1 : 0),
+             is_leaf ? " [LEAF]" : "");
+        if (!(entry & KPTE_PRESENT)) {
+            rlog("  [PTE] entry not present at level %d\n", level);
+            return;
+        }
+        if (is_leaf) {
+            uint64_t page_sz = (level == 1) ? (1ULL << 30) : ((level == 2) ? (1ULL << 21) : (1ULL << 12));
+            uint64_t pa = (entry & KPTE_ADDR_MASK) | (sv_table & (page_sz - 1ULL));
+            rlog("  [PTE] RESULT: phys=0x%llx page_sz=0x%llx P=%d RW=%d NX=%d XO=%d\n",
+                 (unsigned long long)pa,
+                 (unsigned long long)page_sz,
+                 (int)((entry & KPTE_PRESENT) ? 1 : 0),
+                 (int)((entry & KPTE_RW) ? 1 : 0),
+                 (int)((entry & KPTE_NX) ? 1 : 0),
+                 (int)((entry & KPTE_XO) ? 1 : 0));
+            return;
+        }
+        table_phys = entry & KPTE_ADDR_MASK;
+    }
+}
+
+int main(void) {
+    g_report_fp = fopen(REPORT_PATH, "w");
+
+    uint32_t fw_ver = kernel_get_fw_version();
+    g_kdata_base = (uint64_t)KERNEL_ADDRESS_DATA_BASE;
+    g_ktext_base = (uint64_t)KERNEL_ADDRESS_TEXT_BASE;
+
+    rlog("=== kprobe_550 (READ-ONLY, ZERO WRITES, XOM-SAFE) ===\n");
+    rlog("fw_ver             : 0x%x\n", fw_ver);
+    rlog("DATA_BASE          : 0x%llx\n", (unsigned long long)g_kdata_base);
+    rlog("TEXT_BASE          : 0x%llx (DATA_BASE - 0x%llx)\n",
+         (unsigned long long)g_ktext_base,
+         (unsigned long long)(g_kdata_base >= g_ktext_base ? g_kdata_base - g_ktext_base : 0));
+    rlog("ALLPROC            : 0x%llx (DATA_BASE + 0x%llx)\n",
+         (unsigned long long)KERNEL_ADDRESS_ALLPROC,
+         (unsigned long long)((uint64_t)KERNEL_ADDRESS_ALLPROC - g_kdata_base));
+    rlog("ROOTVNODE          : 0x%llx (DATA_BASE + 0x%llx)\n",
+         (unsigned long long)KERNEL_ADDRESS_ROOTVNODE,
+         (unsigned long long)((uint64_t)KERNEL_ADDRESS_ROOTVNODE - g_kdata_base));
+    rlog("SECURITY_FLAGS     : 0x%llx (DATA_BASE + 0x%llx)\n",
+         (unsigned long long)KERNEL_ADDRESS_SECURITY_FLAGS,
+         (unsigned long long)((uint64_t)KERNEL_ADDRESS_SECURITY_FLAGS - g_kdata_base));
+    rlog("BUS_DATA_DEVICES   : 0x%llx (DATA_BASE + 0x%llx)\n",
+         (unsigned long long)KERNEL_ADDRESS_BUS_DATA_DEVICES,
+         (unsigned long long)((uint64_t)KERNEL_ADDRESS_BUS_DATA_DEVICES - g_kdata_base));
+    rlog("OFF_VMSPACE_PMAP   : 0x%llx\n", (unsigned long long)KERNEL_OFFSET_VMSPACE_VM_PMAP);
+    rlog("OFF_PROC (ucred/fd/pid/vmspace): 0x%x / 0x%x / 0x%x / 0x%x\n",
+         OFF_PROC_P_UCRED, OFF_PROC_P_FD, OFF_PROC_P_PID, OFF_PROC_P_VMSPACE);
+    rlog("OFF_FILEDESC (rdir/jdir)       : 0x%x / 0x%x\n", OFF_FD_RDIR, OFF_FD_JDIR);
+    rlog("===================================================\n");
+
+    if (!is_canonical_kernel(g_kdata_base) || g_kdata_base <= g_ktext_base) {
+        rlog("FATAL: invalid kernel bases; aborting safely.\n");
+        if (g_report_fp) fclose(g_report_fp);
+        return 1;
+    }
+
+    uint64_t rootvnode_val = 0;
+    if (safe_kread((uint64_t)KERNEL_ADDRESS_ROOTVNODE, &rootvnode_val, 8) == 0) {
+        rlog("*(ROOTVNODE)       : 0x%llx\n", (unsigned long long)rootvnode_val);
+    }
+
+    uint64_t cur = 0;
+    if (safe_kread((uint64_t)KERNEL_ADDRESS_ALLPROC, &cur, sizeof(cur)) != 0 || !is_kdata_ptr(cur)) {
+        rlog("FATAL: failed reading ALLPROC head (cur=0x%llx)\n", (unsigned long long)cur);
+        if (g_report_fp) fclose(g_report_fp);
+        return 1;
+    }
+
+    static const char *known_comms[] = {
+        "SceShellCore",
+        "SceShellUI",
+        "SceSysCore",
+        "arabi_hub",
+        "kprobe_550",
+        "eboot.bin",
+        "elfldr",
+    };
+
+    uint64_t seen[MAX_PROCS];
+    int n_procs = 0;
+    DiscoveredSv svs[MAX_UNIQUE_SV];
+    int n_svs = 0;
+    OffStat comm_stats[MAX_COMM_HITS];
+    int n_comm_stats = 0;
+    OffStat sysent_off_stats[MAX_SYSENT_OFF_HITS];
+    int n_sysent_off_stats = 0;
+    int tid_hits_printed = 0;
+
+    uint8_t pbuf[PROC_DUMP_SIZE];
+    uint8_t ubuf[UCRED_DUMP_SIZE];
+    uint8_t fbuf[FD_DUMP_SIZE];
+    uint8_t prbuf[PRISON_DUMP_SIZE];
+
+    rlog("\n--- PROCESS WALK (max %d, cycle-guarded) ---\n", MAX_PROCS);
+    while (cur != 0 && n_procs < MAX_PROCS) {
+        if (!is_kdata_ptr(cur)) {
+            rlog("[STOP] non-data proc ptr 0x%llx at idx=%d\n", (unsigned long long)cur, n_procs);
+            break;
+        }
+        int cycle = 0;
+        for (int s = 0; s < n_procs; s++) {
+            if (seen[s] == cur) {
+                cycle = 1;
+                break;
+            }
+        }
+        if (cycle) {
+            rlog("[STOP] cycle detected at proc=0x%llx (idx=%d)\n", (unsigned long long)cur, n_procs);
+            break;
+        }
+        seen[n_procs++] = cur;
+
+        if (safe_kread(cur, pbuf, sizeof(pbuf)) != 0) {
+            rlog("[STOP] safe_kread(proc=0x%llx) failed at idx=%d\n", (unsigned long long)cur, n_procs - 1);
+            break;
+        }
+
+        uint64_t next = 0, p_ucred = 0, p_fd = 0;
+        int32_t p_pid = -1;
+        memcpy(&next, pbuf + 0x00, 8);
+        memcpy(&p_ucred, pbuf + OFF_PROC_P_UCRED, 8);
+        memcpy(&p_fd, pbuf + OFF_PROC_P_FD, 8);
+        memcpy(&p_pid, pbuf + OFF_PROC_P_PID, 4);
+
+        char found_comm[32] = "";
+        for (size_t ci = 0; ci < sizeof(known_comms) / sizeof(known_comms[0]); ci++) {
+            const char *needle = known_comms[ci];
+            size_t nlen = strlen(needle);
+            for (size_t off = 0; off + nlen + 1 <= sizeof(pbuf); off++) {
+                if (memcmp(pbuf + off, needle, nlen) == 0 &&
+                    (pbuf[off + nlen] == '\0' || pbuf[off + nlen] == '.')) {
+                    record_off_stat(comm_stats, &n_comm_stats, MAX_COMM_HITS, off, needle);
+                    if (!found_comm[0]) {
+                        extract_printable_token(pbuf, sizeof(pbuf), off, found_comm, sizeof(found_comm));
+                    }
+                    break;
+                }
+            }
+        }
+
+        uint64_t cr_sceAuthId = 0, cr_prison = 0;
+        uint32_t cr_uid = 0;
+        int have_ucred = 0;
+        if (is_kdata_ptr(p_ucred) && safe_kread(p_ucred, ubuf, sizeof(ubuf)) == 0) {
+            have_ucred = 1;
+            memcpy(&cr_uid, ubuf + OFF_UCRED_CR_UID, 4);
+            memcpy(&cr_prison, ubuf + OFF_UCRED_CR_PRISON, 8);
+            memcpy(&cr_sceAuthId, ubuf + OFF_UCRED_CR_SCEAUTHID, 8);
+        }
+
+        uint64_t fd_rdir = 0, fd_jdir = 0;
+        if (is_kdata_ptr(p_fd) && safe_kread(p_fd, fbuf, sizeof(fbuf)) == 0) {
+            memcpy(&fd_rdir, fbuf + OFF_FD_RDIR, 8);
+            memcpy(&fd_jdir, fbuf + OFF_FD_JDIR, 8);
+        }
+
+        /* Scan for p_sysent candidates inside struct proc */
+        for (size_t off = 0; off + 8 <= sizeof(pbuf); off += 8) {
+            uint64_t cand = 0;
+            memcpy(&cand, pbuf + off, 8);
+            if (!is_kdata_ptr(cand) || (cand & 0x7ULL) != 0) continue;
+            int32_t sv_size = 0;
+            uint64_t sv_table = 0;
+            uint32_t sv_mask = 0;
+            char sv_name[64];
+            if (!is_valid_sysentvec(cand, &sv_size, &sv_table, &sv_mask, sv_name, sizeof(sv_name))) {
+                continue;
+            }
+            record_off_stat(sysent_off_stats, &n_sysent_off_stats, MAX_SYSENT_OFF_HITS, off, sv_name);
+            int found_sv = 0;
+            for (int si = 0; si < n_svs; si++) {
+                if (svs[si].sv_addr == cand) {
+                    svs[si].seen_count++;
+                    found_sv = 1;
+                    break;
+                }
+            }
+            if (!found_sv && n_svs < MAX_UNIQUE_SV) {
+                svs[n_svs].sv_addr = cand;
+                svs[n_svs].sv_size = sv_size;
+                svs[n_svs].sv_table = sv_table;
+                svs[n_svs].sv_mask = sv_mask;
+                snprintf(svs[n_svs].sv_name, sizeof(svs[n_svs].sv_name), "%s", sv_name);
+                svs[n_svs].seen_count = 1;
+                svs[n_svs].first_pid = p_pid;
+                svs[n_svs].p_sysent_off = (uint64_t)off;
+                snprintf(svs[n_svs].first_comm, sizeof(svs[n_svs].first_comm), "%s", found_comm);
+                n_svs++;
+            }
+        }
+
+        /* Scan for CUSA / PPSA / NPXS inside proc, ucred, cr_prison */
+        int proc_has_tid = 0;
+        for (size_t i = 0; i + 9 <= sizeof(pbuf); i++) {
+            if (is_tid_match(pbuf, sizeof(pbuf), i)) { proc_has_tid = 1; break; }
+        }
+        int ucred_has_tid = 0;
+        if (have_ucred) {
+            for (size_t i = 0; i + 9 <= sizeof(ubuf); i++) {
+                if (is_tid_match(ubuf, sizeof(ubuf), i)) { ucred_has_tid = 1; break; }
+            }
+        }
+        int have_prison = 0, prison_has_tid = 0;
+        if (have_ucred && is_kdata_ptr(cr_prison) && safe_kread(cr_prison, prbuf, sizeof(prbuf)) == 0) {
+            have_prison = 1;
+            for (size_t i = 0; i + 9 <= sizeof(prbuf); i++) {
+                if (is_tid_match(prbuf, sizeof(prbuf), i)) { prison_has_tid = 1; break; }
+            }
+        }
+
+        int interesting = (found_comm[0] != '\0') || proc_has_tid || ucred_has_tid || prison_has_tid;
+        if (interesting) {
+            rlog("pid=%-4d comm=%-18s ucred=0x%llx uid=%u auth=0x%016llx fd=0x%llx rdir=0x%llx jdir=0x%llx\n",
+                 p_pid,
+                 found_comm[0] ? found_comm : "(tid_match)",
+                 (unsigned long long)p_ucred,
+                 cr_uid,
+                 (unsigned long long)cr_sceAuthId,
+                 (unsigned long long)p_fd,
+                 (unsigned long long)fd_rdir,
+                 (unsigned long long)fd_jdir);
+        }
+        if (proc_has_tid) scan_tid_hits(pbuf, sizeof(pbuf), "proc", p_pid, found_comm, &tid_hits_printed);
+        if (ucred_has_tid) scan_tid_hits(ubuf, sizeof(ubuf), "ucred", p_pid, found_comm, &tid_hits_printed);
+        if (have_prison && prison_has_tid) scan_tid_hits(prbuf, sizeof(prbuf), "prison", p_pid, found_comm, &tid_hits_printed);
+
+        cur = next;
+    }
+
+    rlog("\nTotal processes walked: %d\n", n_procs);
+
+    rlog("\n--- AUTO-DISCOVERED p_comm OFFSETS ---\n");
+    if (n_comm_stats == 0) {
+        rlog("  (none matched known names)\n");
+    } else {
+        for (int i = 0; i < n_comm_stats; i++) {
+            rlog("  off=0x%03zx count=%-3d sample=\"%s\"\n",
+                 comm_stats[i].offset, comm_stats[i].count, comm_stats[i].sample);
+        }
+    }
+
+    rlog("\n--- AUTO-DISCOVERED p_sysent OFFSETS ---\n");
+    if (n_sysent_off_stats == 0) {
+        rlog("  (none discovered)\n");
+    } else {
+        for (int i = 0; i < n_sysent_off_stats; i++) {
+            rlog("  off=0x%03zx count=%-3d sample_sv_name=\"%s\"\n",
+                 sysent_off_stats[i].offset, sysent_off_stats[i].count, sysent_off_stats[i].sample);
+        }
+    }
+
+    rlog("\n--- UNIQUE SYSENTVECS DISCOVERED: %d ---\n", n_svs);
+    for (int i = 0; i < n_svs; i++) {
+        DiscoveredSv *s = &svs[i];
+        rlog("\n[SV #%d] addr=0x%llx (DATA_BASE + 0x%llx) seen=%d first_pid=%d comm=\"%s\" p_sysent_off=0x%llx\n",
+             i,
+             (unsigned long long)s->sv_addr,
+             (unsigned long long)(s->sv_addr - g_kdata_base),
+             s->seen_count,
+             s->first_pid,
+             s->first_comm,
+             (unsigned long long)s->p_sysent_off);
+        rlog("  sv_size=%d sv_mask=0x%x sv_name=\"%s\"\n",
+             s->sv_size, s->sv_mask, s->sv_name);
+        rlog("  sv_table=0x%llx (DATA_BASE + 0x%llx)\n",
+             (unsigned long long)s->sv_table,
+             (unsigned long long)(s->sv_table - g_kdata_base));
+
+        /* Verify struct sysent stride across standard candidates */
+        static const size_t cand_strides[] = { 0x30, 0x28, 0x38, 0x40 };
+        size_t best_stride = 0x30;
+        int best_score = -1;
+        for (size_t k = 0; k < sizeof(cand_strides) / sizeof(cand_strides[0]); k++) {
+            int sc = 0;
+            if (check_sysent_stride(s->sv_table, s->sv_size, cand_strides[k], &sc) == 0) {
+                rlog("  stride_check stride=0x%zx score=%d/5\n", cand_strides[k], sc);
+                if (sc > best_score) {
+                    best_score = sc;
+                    best_stride = cand_strides[k];
+                }
+            }
+        }
+        rlog("  selected_stride=0x%zx (score=%d/5)\n", best_stride, best_score);
+
+        /* Print sy_narg & sy_call (NEVER dereference sy_call!) for key syscalls */
+        static const struct {
+            int num;
+            const char *name;
+        } key_calls[] = {
+            { 1,   "SYS_exit"    },
+            { 3,   "SYS_read"    },
+            { 4,   "SYS_write"   },
+            { 5,   "SYS_open"    },
+            { 6,   "SYS_close"   },
+            { 188, "SYS_stat"    },
+            { 493, "SYS_fstatat" },
+            { 499, "SYS_openat"  },
+        };
+        for (size_t k = 0; k < sizeof(key_calls) / sizeof(key_calls[0]); k++) {
+            int num = key_calls[k].num;
+            if (num >= s->sv_size) continue;
+            uint64_t ent_addr = s->sv_table + (uint64_t)num * (uint64_t)best_stride;
+            uint8_t ent[0x30];
+            memset(ent, 0, sizeof(ent));
+            if (safe_kread(ent_addr, ent, sizeof(ent)) == 0) {
+                int32_t sy_narg = 0;
+                uint64_t sy_call = 0;
+                uint32_t sy_flags = 0;
+                uint32_t sy_thrcnt = 0;
+                memcpy(&sy_narg, ent + 0x00, 4);
+                memcpy(&sy_call, ent + 0x08, 8);
+                memcpy(&sy_flags, ent + 0x28, 4);
+                memcpy(&sy_thrcnt, ent + 0x2C, 4);
+                int64_t text_off = is_ktext_ptr_val(sy_call) ? (int64_t)(sy_call - g_ktext_base) : -1;
+                rlog("  [%3d] %-12s narg=%d sy_call=0x%llx (TEXT_BASE + 0x%llx) flags=0x%x thrcnt=%u\n",
+                     num, key_calls[k].name, sy_narg,
+                     (unsigned long long)sy_call,
+                     (unsigned long long)(text_off >= 0 ? (uint64_t)text_off : 0ULL),
+                     sy_flags, sy_thrcnt);
+            } else {
+                rlog("  [%3d] %-12s safe_kread(0x%llx) FAILED\n",
+                     num, key_calls[k].name, (unsigned long long)ent_addr);
+            }
+        }
+
+        inspect_sv_table_pte(s->sv_table, fw_ver);
+    }
+
+    rlog("\n=== kprobe_550 DONE (report saved to %s) ===\n", REPORT_PATH);
+    if (g_report_fp) {
+        fflush(g_report_fp);
+        fclose(g_report_fp);
+        g_report_fp = NULL;
+    }
+    return 0;
+}
