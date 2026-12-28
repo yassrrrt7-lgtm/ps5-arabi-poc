@@ -1,5 +1,5 @@
-/* stage2_hook_test.c - PS5 FW 5.50 (0x550) kstuff-compatible read-only hook test
- * Hooks PS4 SELF sv_table[499] (SYS_openat), counts hits for 5s, restores.
+/* stage2_hook_test.c - PS5 FW 5.50 (0x550) kstuff-compatible hook verification
+ * Hooks Native SELF sv_table[5] (SYS_open), triggers syscall(5) for 5s, restores.
  * No game files are modified.
  */
 
@@ -10,6 +10,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <time.h>
+#include <sys/syscall.h>
 
 #include <ps5/kernel.h>
 #include "kprim.h"
@@ -17,10 +18,10 @@
 
 /* Confirmed FW 5.50 offsets */
 #define TEXT_BASE_DELTA         0xc40000ULL
-#define PS4_SV_TABLE_OFF        0x1a9c60ULL
+#define NATIVE_SV_TABLE_OFF     0x1b2210ULL
 #define SV_STRIDE               0x30ULL
 #define SY_CALL_OFF             0x08ULL
-#define SYS_OPENAT_IDX          5ULL
+#define SYS_OPEN_IDX            5ULL
 #define EXPECTED_SY_CALL_OFF    0x2a1850ULL
 
 #define HOOK_PAGE_SIZE          0x4000ULL
@@ -66,7 +67,7 @@ int main(void)
     int lfd = open("/user/data/stage2_test.txt", O_WRONLY | O_CREAT | O_TRUNC, 0644);
     if (lfd >= 0) close(lfd);
 
-    log_both("[stage2] start (FW 0x550)\n");
+    log_both("[stage2] start (FW 0x550, NATIVE SYS_open #5)\n");
 
     /* 1) Init kprim for FW 5.50 */
     if (kprim_init(&g_kp, 0x550) != 0) {
@@ -135,9 +136,9 @@ int main(void)
              (unsigned long long)hook_va, (unsigned long long)hook_phys);
     log_both(buf);
 
-    /* 4) Resolve sv_table[499].sy_call physical address */
-    uint64_t sy_call_va = data_base + PS4_SV_TABLE_OFF
-                        + (SYS_OPENAT_IDX * SV_STRIDE) + SY_CALL_OFF;
+    /* 4) Resolve native sv_table[5].sy_call physical address */
+    uint64_t sy_call_va = data_base + NATIVE_SV_TABLE_OFF
+                        + (SYS_OPEN_IDX * SV_STRIDE) + SY_CALL_OFF;
     uint64_t sy_call_phys = page_vtophys(dmap_base, kernel_cr3, sy_call_va);
     if (!sy_call_phys) {
         log_both("[stage2] FAIL: page_vtophys(sy_call)\n");
@@ -194,9 +195,11 @@ int main(void)
     }
     log_both("[stage2] hook installed, counting 5s...\n");
 
-    /* 6) Sleep 5s and print hit_count every second */
+    /* 6) Trigger syscall(5) every second and log hit_count */
     for (int i = 1; i <= 5; i++) {
         sleep_1s();
+        int tfd = (int)syscall(SYS_open, "/user/data/stage2_test.txt", O_RDONLY);
+        if (tfd >= 0) close(tfd);
         uint64_t hits = 0;
         kernel_copyout(hook_page + HOOK_HITS_OFF, &hits, sizeof(hits));
         snprintf(buf, sizeof(buf), "[stage2] t=%ds hit_count=%llu\n",
