@@ -183,6 +183,15 @@ static int is_kstatic_data_ptr(uint64_t addr) {
     return (addr >= g_kdata_base && addr < g_kdata_base + KSTATIC_DATA_SPAN);
 }
 
+/* Normalizes non-canonical tagged kernel data pointers (e.g. 0xdeb7ffff...) */
+static uint64_t canonicalize_kptr(uint64_t raw) {
+    if ((raw >> 48) != 0xFFFFULL) {
+        uint64_t cand = raw | 0xFFFF000000000000ULL;
+        if (is_kstatic_data_ptr(cand)) return cand;
+    }
+    return raw;
+}
+
 static const char *kregion_label(uint64_t addr) {
     if (g_kdata_base != 0 && addr >= g_kdata_base) return ".data";
     if (is_kdata_ptr(addr)) return "heap/dmap";
@@ -609,6 +618,67 @@ static void run_differential_sysent_finder(
     }
 }
 
+static void inspect_known_550_sysentvecs(uint32_t fw_ver) {
+    static const struct {
+        const char *label;
+        uint64_t sv_off;
+        uint64_t expected_tbl_off;
+    } known_svs[] = {
+        { "Native SELF (PS5)", 0xe00be8ULL, 0x1b2210ULL },
+        { "PS4 SELF (PS4)",    0xe00d60ULL, 0x1a9c60ULL },
+    };
+
+    rlog("\n--- KNOWN FW 5.50 SYSENTVEC & CANONICAL sv_table CHECK ---\n");
+    if ((fw_ver >> 16) != 0x550U) {
+        rlog("  skipped (fw=0x%x != 0x550xxxx)\n", fw_ver);
+        return;
+    }
+
+    for (size_t i = 0; i < sizeof(known_svs) / sizeof(known_svs[0]); i++) {
+        uint64_t sv_addr = g_kdata_base + known_svs[i].sv_off;
+        uint8_t hdr[0x70];
+        memset(hdr, 0, sizeof(hdr));
+        rlog("\n[550_SV #%zu] %s @ 0x%llx (DATA_BASE + 0x%llx)\n",
+             i, known_svs[i].label,
+             (unsigned long long)sv_addr,
+             (unsigned long long)known_svs[i].sv_off);
+        if (safe_kread(sv_addr, hdr, sizeof(hdr)) != 0) {
+            rlog("  safe_kread(sv_addr) FAILED (krc=%d errno=%d)\n",
+                 g_last_kread_rc, g_last_kread_errno);
+            continue;
+        }
+        int32_t sv_size = 0;
+        uint64_t raw_tbl = 0;
+        uint64_t sv_name_ptr = 0;
+        memcpy(&sv_size, hdr + 0x00, 4);
+        memcpy(&raw_tbl, hdr + 0x08, 8);
+        memcpy(&sv_name_ptr, hdr + 0x60, 8);
+        uint64_t canon_tbl = canonicalize_kptr(raw_tbl);
+        uint16_t tag = (uint16_t)(raw_tbl >> 48);
+        char sv_name[64];
+        sv_name[0] = '\0';
+        (void)safe_read_cstr(canonicalize_kptr(sv_name_ptr), sv_name, sizeof(sv_name));
+        rlog("  sv_size=0x%x (%d) sv_name=\"%s\"\n", sv_size, sv_size, sv_name);
+        rlog("  raw_sv_table=0x%016llx (tag=0x%04x) -> canonical=0x%016llx (DATA_BASE + 0x%llx, expected +0x%llx)\n",
+             (unsigned long long)raw_tbl,
+             (unsigned)tag,
+             (unsigned long long)canon_tbl,
+             (unsigned long long)(canon_tbl >= g_kdata_base ? canon_tbl - g_kdata_base : 0ULL),
+             (unsigned long long)known_svs[i].expected_tbl_off);
+
+        if (sv_size >= 200 && sv_size <= 2000 && is_kstatic_data_ptr(canon_tbl) && (canon_tbl & 0x7ULL) == 0) {
+            dump_sysent_candidate_table(canon_tbl, sv_size, fw_ver);
+        } else {
+            rlog("  [WARN] canonical sv_table failed sanity check\n");
+        }
+    }
+
+    uint64_t ref_data_addr = g_kdata_base + 0xe00be8ULL;
+    rlog("\n[PTE_REF] Writable .data reference page @ 0x%llx (DATA_BASE + 0xe00be8)\n",
+         (unsigned long long)ref_data_addr);
+    inspect_sv_table_pte(ref_data_addr, fw_ver);
+}
+
 int main(void) {
     g_report_fp = fopen(REPORT_PATH, "w");
 
@@ -989,6 +1059,7 @@ int main(void) {
     }
 
     run_differential_sysent_finder(&snap_shellcore, &snap_syscore, &snap_cusa, &snap_ppsa, fw_ver);
+    inspect_known_550_sysentvecs(fw_ver);
 
     rlog("\n=== kprobe_550 DONE (report saved to %s) ===\n", REPORT_PATH);
     if (g_report_fp) {
