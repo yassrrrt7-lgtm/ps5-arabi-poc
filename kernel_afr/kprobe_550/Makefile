@@ -9,9 +9,7 @@ EXTRA_CFLAGS ?=
 all: $(TARGET)
 
 $(TARGET): $(SRCS)
-	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) -O2 -Wall -Wextra -Werror -c $(SRCS) -o kprobe_550.o
-	$(LD) -o $@ kprobe_550.o $(PS5_SYSROOT)/lib/crt1.o -L$(PS5_SYSROOT)/lib -lc -lkernel_web $(LDFLAGS)
-	rm -f kprobe_550.o
+	$(CC) $(CFLAGS) $(EXTRA_CFLAGS) -O2 -Wall -Wextra -Werror -o $@ $(SRCS) $(LDFLAGS)
 
 clean:
 	rm -f $(TARGET) kprobe_550.o
