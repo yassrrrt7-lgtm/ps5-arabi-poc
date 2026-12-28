@@ -8,6 +8,25 @@ on:
   workflow_dispatch:
 
 jobs:
+  test-afr-path:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Verify freestanding C99 compilation of afr_path.c
+        run: |
+          gcc -std=c99 -ffreestanding -fno-builtin -O2 -Wall -Wextra -Werror \
+            -c kernel_afr/common/afr_path.c -o /tmp/afr_path_freestanding.o
+          rm -f /tmp/afr_path_freestanding.o
+
+      - name: Build and run afr_path unit tests
+        run: |
+          gcc -std=c99 -O2 -Wall -Wextra -Werror -pthread \
+            kernel_afr/common/afr_path.c kernel_afr/common/test_afr_path.c \
+            -o /tmp/test_afr_path
+          /tmp/test_afr_path
+          rm -f /tmp/test_afr_path
+
   build-kprobe-550:
     runs-on: ubuntu-latest
     steps:
