@@ -24,12 +24,15 @@
 #define CANONICAL_KERN_MIN          0xffff800000000000ULL
 #define MAX_PROCS                   512
 #define MAX_UNIQUE_SV               16
+#define MAX_DIFF_PTRS               16
 #define MAX_COMM_HITS               64
 #define MAX_SYSENT_OFF_HITS         16
-#define PROC_DUMP_SIZE              0x800
+#define PROC_DUMP_SIZE              0x1000
 #define UCRED_DUMP_SIZE             0x200
 #define PRISON_DUMP_SIZE            0x200
 #define FD_DUMP_SIZE                0x40
+#define KSTATIC_DATA_SPAN           0x8000000ULL
+#define OFF_PROC_TITLE_ID           0x470
 #define MAX_PHYS_ADDR_SANITY        (64ULL * 1024ULL * 1024ULL * 1024ULL)
 
 /* Verified from buzzer-re/PS5_kldload/include/kprim.h for fw = 0x550 */
@@ -83,6 +86,15 @@ typedef struct {
     int    count;
     char   sample[32];
 } OffStat;
+
+typedef struct {
+    int      valid;
+    int32_t  pid;
+    char     comm[32];
+    char     tid[16];
+    size_t   read_len;
+    uint8_t  buf[PROC_DUMP_SIZE];
+} ProcSnap;
 
 static FILE *g_report_fp = NULL;
 static uint64_t g_ktext_base = 0;
@@ -164,6 +176,11 @@ static size_t safe_kread_chunked(uint64_t addr, uint8_t *buf, size_t total_len,
 /* Accepts any canonical non-.text kernel RW pointer (static .data, heap, DMAP) */
 static int is_kdata_ptr(uint64_t addr) {
     return is_canonical_kernel(addr) && !overlaps_ktext(addr, 8);
+}
+
+static int is_kstatic_data_ptr(uint64_t addr) {
+    if (g_kdata_base == 0 || !is_canonical_kernel(addr)) return 0;
+    return (addr >= g_kdata_base && addr < g_kdata_base + KSTATIC_DATA_SPAN);
 }
 
 static const char *kregion_label(uint64_t addr) {
@@ -393,6 +410,205 @@ static void inspect_sv_table_pte(uint64_t sv_table, uint32_t fw_ver) {
     }
 }
 
+static void dump_sysent_candidate_table(uint64_t sv_table, int32_t sv_size, uint32_t fw_ver) {
+    static const size_t cand_strides[] = { 0x30, 0x38, 0x28, 0x40 };
+    size_t best_stride = 0x30;
+    int best_score = -1;
+    for (size_t k = 0; k < sizeof(cand_strides) / sizeof(cand_strides[0]); k++) {
+        int sc = 0;
+        if (check_sysent_stride(sv_table, sv_size, cand_strides[k], &sc) == 0) {
+            rlog("  stride_check stride=0x%zx score=%d/5\n", cand_strides[k], sc);
+            if (sc > best_score) {
+                best_score = sc;
+                best_stride = cand_strides[k];
+            }
+        }
+    }
+    rlog("  selected_stride=0x%zx (score=%d/5)\n", best_stride, best_score);
+    if (best_score < 2) return;
+
+    static const struct {
+        int num;
+        const char *name;
+    } key_calls[] = {
+        { 1,   "SYS_exit"    },
+        { 3,   "SYS_read"    },
+        { 4,   "SYS_write"   },
+        { 5,   "SYS_open"    },
+        { 6,   "SYS_close"   },
+        { 188, "SYS_stat"    },
+        { 493, "SYS_fstatat" },
+        { 499, "SYS_openat"  },
+    };
+    for (size_t k = 0; k < sizeof(key_calls) / sizeof(key_calls[0]); k++) {
+        int num = key_calls[k].num;
+        if (num >= sv_size) continue;
+        uint64_t ent_addr = sv_table + (uint64_t)num * (uint64_t)best_stride;
+        uint8_t ent[0x30];
+        memset(ent, 0, sizeof(ent));
+        if (safe_kread(ent_addr, ent, sizeof(ent)) == 0) {
+            int32_t sy_narg = 0;
+            uint64_t sy_call = 0;
+            uint32_t sy_flags = 0;
+            uint32_t sy_thrcnt = 0;
+            memcpy(&sy_narg, ent + 0x00, 4);
+            memcpy(&sy_call, ent + 0x08, 8);
+            memcpy(&sy_flags, ent + 0x28, 4);
+            memcpy(&sy_thrcnt, ent + 0x2C, 4);
+            int64_t text_off = is_ktext_ptr_val(sy_call) ? (int64_t)(sy_call - g_ktext_base) : -1;
+            rlog("  [%3d] %-12s narg=%d sy_call=0x%llx (TEXT_BASE + 0x%llx) flags=0x%x thrcnt=%u\n",
+                 num, key_calls[k].name, sy_narg,
+                 (unsigned long long)sy_call,
+                 (unsigned long long)(text_off >= 0 ? (uint64_t)text_off : 0ULL),
+                 sy_flags, sy_thrcnt);
+        } else {
+            rlog("  [%3d] %-12s safe_kread(0x%llx) FAILED\n",
+                 num, key_calls[k].name, (unsigned long long)ent_addr);
+        }
+    }
+
+    inspect_sv_table_pte(sv_table, fw_ver);
+}
+
+static void add_unique_ptr(uint64_t *arr, int *cnt, int max_cnt, uint64_t ptr) {
+    if (!ptr) return;
+    for (int i = 0; i < *cnt; i++) {
+        if (arr[i] == ptr) return;
+    }
+    if (*cnt < max_cnt) {
+        arr[(*cnt)++] = ptr;
+    }
+}
+
+static void run_differential_sysent_finder(
+    const ProcSnap *shellcore,
+    const ProcSnap *syscore,
+    const ProcSnap *cusa,
+    const ProcSnap *ppsa,
+    uint32_t fw_ver
+) {
+    rlog("\n--- DIFFERENTIAL p_sysent FINDER ---\n");
+    rlog("  snap SceShellCore : valid=%d pid=%d read=0x%zx comm=\"%s\" tid=\"%s\"\n",
+         shellcore->valid, shellcore->pid, shellcore->read_len, shellcore->comm, shellcore->tid);
+    rlog("  snap SceSysCore   : valid=%d pid=%d read=0x%zx comm=\"%s\" tid=\"%s\"\n",
+         syscore->valid, syscore->pid, syscore->read_len, syscore->comm, syscore->tid);
+    rlog("  snap CUSA* game   : valid=%d pid=%d read=0x%zx comm=\"%s\" tid=\"%s\"\n",
+         cusa->valid, cusa->pid, cusa->read_len, cusa->comm, cusa->tid);
+    rlog("  snap PPSA* game   : valid=%d pid=%d read=0x%zx comm=\"%s\" tid=\"%s\"\n",
+         ppsa->valid, ppsa->pid, ppsa->read_len, ppsa->comm, ppsa->tid);
+
+    if (!shellcore->valid || !syscore->valid) {
+        rlog("  [WARN] missing SceShellCore or SceSysCore snapshot; cannot run full diff.\n");
+        return;
+    }
+
+    const ProcSnap *game = cusa->valid ? cusa : (ppsa->valid ? ppsa : NULL);
+    size_t min_len = shellcore->read_len;
+    if (syscore->read_len < min_len) min_len = syscore->read_len;
+    if (game && game->read_len < min_len) min_len = game->read_len;
+
+    uint64_t uniq_ptrs[MAX_DIFF_PTRS];
+    int n_uniq = 0;
+
+    for (size_t off = 0; off + 8 <= min_len; off += 8) {
+        uint64_t p_sc = 0, p_sy = 0, p_gm = 0, p_pp = 0;
+        memcpy(&p_sc, shellcore->buf + off, 8);
+        memcpy(&p_sy, syscore->buf + off, 8);
+        if (game) memcpy(&p_gm, game->buf + off, 8);
+        if (ppsa->valid && off + 8 <= ppsa->read_len) memcpy(&p_pp, ppsa->buf + off, 8);
+
+        int sc_s = is_kstatic_data_ptr(p_sc);
+        int sy_s = is_kstatic_data_ptr(p_sy);
+        int gm_s = game ? is_kstatic_data_ptr(p_gm) : 0;
+        int pp_s = (ppsa->valid && off + 8 <= ppsa->read_len) ? is_kstatic_data_ptr(p_pp) : 0;
+        if (!sc_s && !sy_s && !gm_s && !pp_s) continue;
+
+        int diff_match = (sc_s && sy_s && p_sc == p_sy && game && gm_s && p_sc != p_gm);
+        if (diff_match) {
+            rlog("  [DIFF_MATCH] off=0x%03zx SC=0x%llx(+0x%llx) SY=0x%llx(+0x%llx) %s=0x%llx(+0x%llx)\n",
+                 off,
+                 (unsigned long long)p_sc, (unsigned long long)(p_sc - g_kdata_base),
+                 (unsigned long long)p_sy, (unsigned long long)(p_sy - g_kdata_base),
+                 cusa->valid ? "CUSA" : "PPSA",
+                 (unsigned long long)p_gm, (unsigned long long)(p_gm - g_kdata_base));
+            add_unique_ptr(uniq_ptrs, &n_uniq, MAX_DIFF_PTRS, p_sc);
+            add_unique_ptr(uniq_ptrs, &n_uniq, MAX_DIFF_PTRS, p_gm);
+            if (pp_s && game != ppsa) add_unique_ptr(uniq_ptrs, &n_uniq, MAX_DIFF_PTRS, p_pp);
+        } else if (sc_s && sy_s && p_sc == p_sy && (!game || !gm_s)) {
+            rlog("  [SYS_EQUAL ] off=0x%03zx SC=SY=0x%llx(+0x%llx) GAME=0x%llx\n",
+                 off,
+                 (unsigned long long)p_sc, (unsigned long long)(p_sc - g_kdata_base),
+                 (unsigned long long)p_gm);
+        } else if (sc_s || sy_s || gm_s) {
+            rlog("  [DATA_PTR  ] off=0x%03zx SC=0x%llx SY=0x%llx GAME=0x%llx\n",
+                 off,
+                 (unsigned long long)p_sc,
+                 (unsigned long long)p_sy,
+                 (unsigned long long)p_gm);
+            if (sc_s && sy_s && p_sc != p_sy) {
+                add_unique_ptr(uniq_ptrs, &n_uniq, MAX_DIFF_PTRS, p_sc);
+                add_unique_ptr(uniq_ptrs, &n_uniq, MAX_DIFF_PTRS, p_sy);
+            }
+            if (gm_s && p_gm != p_sc) {
+                add_unique_ptr(uniq_ptrs, &n_uniq, MAX_DIFF_PTRS, p_gm);
+            }
+        }
+    }
+
+    rlog("\n--- UNIQUE DIFF CANDIDATE STRUCTS: %d (max %d) ---\n", n_uniq, MAX_DIFF_PTRS);
+    for (int i = 0; i < n_uniq; i++) {
+        uint64_t ptr = uniq_ptrs[i];
+        uint8_t dump[0x80];
+        memset(dump, 0, sizeof(dump));
+        rlog("\n[CAND #%d] addr=0x%llx (%s, DATA_BASE + 0x%llx)\n",
+             i,
+             (unsigned long long)ptr,
+             kregion_label(ptr),
+             (unsigned long long)(ptr >= g_kdata_base ? ptr - g_kdata_base : 0ULL));
+        if (safe_kread(ptr, dump, sizeof(dump)) != 0) {
+            rlog("  safe_kread FAILED (krc=%d errno=%d)\n", g_last_kread_rc, g_last_kread_errno);
+            continue;
+        }
+        int matched_tbl = 0;
+        for (int q = 0; q < 16; q++) {
+            uint64_t val = 0;
+            memcpy(&val, dump + (size_t)q * 8, 8);
+            char cstr[48];
+            cstr[0] = '\0';
+            int has_str = 0;
+            if (is_kstatic_data_ptr(val) && safe_read_cstr(val, cstr, sizeof(cstr)) == 0) {
+                has_str = 1;
+            }
+            if (has_str) {
+                rlog("  +0x%02x: 0x%016llx  -> \"%s\"\n", q * 8, (unsigned long long)val, cstr);
+            } else {
+                rlog("  +0x%02x: 0x%016llx\n", q * 8, (unsigned long long)val);
+            }
+        }
+
+        /* Probe for (sv_size in [200,2000], sv_table >= DATA_BASE) at +0x00/+0x08 first, then nearby */
+        for (size_t sz_off = 0; sz_off + 16 <= sizeof(dump) && !matched_tbl; sz_off += 8) {
+            int32_t sv_size = 0;
+            uint64_t sv_table = 0;
+            memcpy(&sv_size, dump + sz_off, 4);
+            memcpy(&sv_table, dump + sz_off + 8, 8);
+            if (sv_size >= 200 && sv_size <= 2000 &&
+                sv_table >= g_kdata_base && is_kdata_ptr(sv_table) && (sv_table & 0x7ULL) == 0) {
+                int sc30 = 0, sc38 = 0;
+                (void)check_sysent_stride(sv_table, sv_size, 0x30, &sc30);
+                (void)check_sysent_stride(sv_table, sv_size, 0x38, &sc38);
+                if (sc30 >= 2 || sc38 >= 2) {
+                    rlog("  ==> POSSIBLE sysentvec at +0x%02zx: sv_size=%d sv_table=0x%llx (DATA_BASE + 0x%llx)\n",
+                         sz_off, sv_size, (unsigned long long)sv_table,
+                         (unsigned long long)(sv_table - g_kdata_base));
+                    dump_sysent_candidate_table(sv_table, sv_size, fw_ver);
+                    matched_tbl = 1;
+                }
+            }
+        }
+    }
+}
+
 int main(void) {
     g_report_fp = fopen(REPORT_PATH, "w");
 
@@ -469,6 +685,12 @@ int main(void) {
     uint8_t ubuf[UCRED_DUMP_SIZE];
     uint8_t fbuf[FD_DUMP_SIZE];
     uint8_t prbuf[PRISON_DUMP_SIZE];
+
+    static ProcSnap snap_shellcore, snap_syscore, snap_cusa, snap_ppsa;
+    memset(&snap_shellcore, 0, sizeof(snap_shellcore));
+    memset(&snap_syscore, 0, sizeof(snap_syscore));
+    memset(&snap_cusa, 0, sizeof(snap_cusa));
+    memset(&snap_ppsa, 0, sizeof(snap_ppsa));
 
     rlog("\n--- PROCESS WALK (max %d, cycle-guarded) ---\n", MAX_PROCS);
     while (cur != 0 && n_procs < MAX_PROCS) {
@@ -621,6 +843,47 @@ int main(void) {
         if (ucred_has_tid) scan_tid_hits(ubuf, uread, "ucred", p_pid, found_comm, &tid_hits_printed);
         if (have_prison && prison_has_tid) scan_tid_hits(prbuf, prread, "prison", p_pid, found_comm, &tid_hits_printed);
 
+        /* Extract Title ID from confirmed offset proc+0x470 */
+        char tid470[16] = "";
+        if (pread >= OFF_PROC_TITLE_ID + 9 && is_tid_match(pbuf, pread, OFF_PROC_TITLE_ID)) {
+            memcpy(tid470, pbuf + OFF_PROC_TITLE_ID, 9);
+            tid470[9] = '\0';
+        }
+        /* Capture snapshots for differential p_sysent finder */
+        if (!snap_shellcore.valid && strcmp(found_comm, "SceShellCore") == 0) {
+            snap_shellcore.valid = 1;
+            snap_shellcore.pid = p_pid;
+            snap_shellcore.read_len = pread;
+            snprintf(snap_shellcore.comm, sizeof(snap_shellcore.comm), "%s", found_comm);
+            snprintf(snap_shellcore.tid, sizeof(snap_shellcore.tid), "%s", tid470);
+            memcpy(snap_shellcore.buf, pbuf, pread);
+        }
+        if (!snap_syscore.valid &&
+            (strcmp(found_comm, "SceSysCore.elf") == 0 || strcmp(found_comm, "SceSysCore") == 0)) {
+            snap_syscore.valid = 1;
+            snap_syscore.pid = p_pid;
+            snap_syscore.read_len = pread;
+            snprintf(snap_syscore.comm, sizeof(snap_syscore.comm), "%s", found_comm);
+            snprintf(snap_syscore.tid, sizeof(snap_syscore.tid), "%s", tid470);
+            memcpy(snap_syscore.buf, pbuf, pread);
+        }
+        if (!snap_cusa.valid && strncmp(tid470, "CUSA", 4) == 0) {
+            snap_cusa.valid = 1;
+            snap_cusa.pid = p_pid;
+            snap_cusa.read_len = pread;
+            snprintf(snap_cusa.comm, sizeof(snap_cusa.comm), "%s", found_comm);
+            snprintf(snap_cusa.tid, sizeof(snap_cusa.tid), "%s", tid470);
+            memcpy(snap_cusa.buf, pbuf, pread);
+        }
+        if (!snap_ppsa.valid && strncmp(tid470, "PPSA", 4) == 0) {
+            snap_ppsa.valid = 1;
+            snap_ppsa.pid = p_pid;
+            snap_ppsa.read_len = pread;
+            snprintf(snap_ppsa.comm, sizeof(snap_ppsa.comm), "%s", found_comm);
+            snprintf(snap_ppsa.tid, sizeof(snap_ppsa.tid), "%s", tid470);
+            memcpy(snap_ppsa.buf, pbuf, pread);
+        }
+
         cur = next;
     }
 
@@ -724,6 +987,8 @@ int main(void) {
 
         inspect_sv_table_pte(s->sv_table, fw_ver);
     }
+
+    run_differential_sysent_finder(&snap_shellcore, &snap_syscore, &snap_cusa, &snap_ppsa, fw_ver);
 
     rlog("\n=== kprobe_550 DONE (report saved to %s) ===\n", REPORT_PATH);
     if (g_report_fp) {
