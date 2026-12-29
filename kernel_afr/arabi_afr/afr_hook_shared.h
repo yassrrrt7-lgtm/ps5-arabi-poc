@@ -11,6 +11,7 @@
 #define AFR_ENTRY_FSTATAT_OFF   0x30ULL
 
 #define AFR_MAX_PROCS           8
+#define AFR_PROBE_WORDS         128           /* 1024 bytes of struct thread */
 
 /* Confirmed FW 5.50 struct offsets */
 #define OFF_PROC_P_FD           0x48ULL
@@ -43,8 +44,15 @@ typedef struct {
     uint64_t orig_stat;
     uint64_t orig_fstat;
     uint64_t orig_mmap;
+    uint64_t orig_clock_gettime;
     uint64_t orig_fstatat;
     uint64_t orig_openat;
+
+    /* Safe thread-offset probe (used once during loader startup) */
+    volatile uint32_t probe_stage;
+    uint32_t probe_pad;
+    uint64_t probe_td_va;
+    uint64_t probe_dump[AFR_PROBE_WORDS];
 
     /* Counters for diagnostics */
     volatile uint64_t stat_calls;
