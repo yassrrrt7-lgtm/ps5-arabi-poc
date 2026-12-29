@@ -10,12 +10,15 @@
 /* FreeBSD / PS5 syscall constants */
 #define FBSD_AT_FDCWD       (-100)
 #define FBSD_O_RDONLY       0x0000
+#define FBSD_O_ACCMODE      0x0003
 #define FBSD_O_DIRECTORY    0x20000
 #define FBSD_PROT_READ      0x1
 #define FBSD_PROT_WRITE     0x2
 #define FBSD_MAP_PRIVATE    0x0002
 #define FBSD_MAP_ANON       0x1000
 #define FBSD_EBADF          9
+
+#define AFR_PROBE_MODE_MAGIC 0x550A1F01U
 
 #define PTE_PRESENT         (1ULL << 0)
 #define PTE_PS              (1ULL << 7)
@@ -29,6 +32,7 @@ typedef struct { uint64_t fd; } close_args_t;
 typedef struct { uint64_t path; uint64_t ub; } stat_args_t;
 typedef struct { uint64_t fd; uint64_t sb; } fstat_args_t;
 typedef struct { uint64_t fd; uint64_t path; uint64_t buf; uint64_t flag; } fstatat_args_t;
+typedef struct { uint64_t clock_id; uint64_t tp; } clock_gettime_args_t;
 typedef struct {
     uint64_t addr;
     uint64_t len;
@@ -50,12 +54,29 @@ int hook_sys_openat(void *td, openat_args_t *uap);
 int hook_sys_stat(void *td, stat_args_t *uap);
 int hook_sys_fstatat(void *td, fstatat_args_t *uap);
 
+/* Provide freestanding memset/memcpy so compiler never emits undefined refs */
+void *memset(void *dst, int c, size_t n)
+{
+    uint8_t *p = (uint8_t *)dst;
+    for (size_t i = 0; i < n; i++)
+        p[i] = (uint8_t)c;
+    return dst;
+}
+
+void *memcpy(void *dst, const void *src, size_t n)
+{
+    uint8_t *d = (uint8_t *)dst;
+    const uint8_t *s = (const uint8_t *)src;
+    for (size_t i = 0; i < n; i++)
+        d[i] = s[i];
+    return dst;
+}
+
 /* Fixed 16-byte-aligned entry jump table at offset 0x00 */
 __attribute__((section(".text.entries"), naked, used))
 void _afr_entries(void)
 {
     __asm__ volatile(
-        ".balign 16\n"
         "jmp hook_sys_open\n"
         ".balign 16\n"
         "jmp hook_sys_openat\n"
@@ -180,7 +201,6 @@ static afr_proc_slot_t *find_or_alloc_proc(int32_t pid)
             return &g_afr_state.procs[i];
         }
     }
-    /* Reuse slot 0 if table is full */
     afr_proc_slot_t *p = &g_afr_state.procs[0];
     p->pid = pid;
     p->dirfd = -1;
@@ -220,7 +240,16 @@ static int ensure_proc_ready(void *td, uint64_t proc, const char *tid,
         };
         syscall_fn_t fn_mmap = (syscall_fn_t)g_afr_state.orig_mmap;
         if (fn_mmap(td, &ma) == 0 && rv[0] != 0 && rv[0] != (uint64_t)-1) {
-            ps->slots_va = rv[0];
+            uint64_t va = rv[0];
+            /* Fault-in all 4KB pages safely via kernel copyout in clock_gettime */
+            if (g_afr_state.orig_clock_gettime) {
+                syscall_fn_t fn_cg = (syscall_fn_t)g_afr_state.orig_clock_gettime;
+                for (uint64_t off = 0; off < AFR_SLOTS_PAGE_SIZE; off += 0x1000ULL) {
+                    clock_gettime_args_t cga = { .clock_id = 0, .tp = va + off };
+                    (void)fn_cg(td, &cga);
+                }
+            }
+            ps->slots_va = va;
         }
     }
 
@@ -289,6 +318,9 @@ static int try_open_redirect(void *td, uint64_t path_uva, uint64_t flags,
     if (!g_afr_state.enabled)
         return 0;
 
+    if ((flags & FBSD_O_ACCMODE) != FBSD_O_RDONLY)
+        return 0;
+
     uint64_t proc = get_td_proc(td);
     if (!proc)
         return 0;
@@ -331,7 +363,6 @@ static int try_open_redirect(void *td, uint64_t path_uva, uint64_t flags,
     };
     int err = fn_openat(td, &oa);
 
-    /* Auto-recover if the game closed our dirfd */
     if (err == FBSD_EBADF) {
         if (ensure_proc_ready(td, proc, tid, ps, 1)) {
             oa.fd = (uint64_t)(int64_t)ps->dirfd;
@@ -351,6 +382,20 @@ static int try_open_redirect(void *td, uint64_t path_uva, uint64_t flags,
 
 int hook_sys_open(void *td, open_args_t *uap)
 {
+    /* One-shot safe thread-offset probe triggered only by loader magic mode */
+    if (g_afr_state.probe_stage == 1 &&
+        ((uint32_t)uap->mode) == AFR_PROBE_MODE_MAGIC) {
+        int err = ((syscall_fn_t)g_afr_state.orig_open)(td, uap);
+        const volatile uint64_t *td_words = (const volatile uint64_t *)td;
+        for (size_t i = 0; i < AFR_PROBE_WORDS; i++) {
+            g_afr_state.probe_dump[i] = td_words[i];
+        }
+        g_afr_state.probe_td_va = (uint64_t)td;
+        __sync_synchronize();
+        g_afr_state.probe_stage = 2;
+        return err;
+    }
+
     int err = 0;
     if (try_open_redirect(td, uap->path, uap->flags, uap->mode, &err))
         return err;
@@ -392,7 +437,12 @@ int hook_sys_stat(void *td, stat_args_t *uap)
                                     .mode  = 0
                                 };
                                 syscall_fn_t fn_openat = (syscall_fn_t)g_afr_state.orig_openat;
-                                if (fn_openat(td, &oa) == 0) {
+                                int oerr = fn_openat(td, &oa);
+                                if (oerr == FBSD_EBADF && ensure_proc_ready(td, proc, tid, ps, 1)) {
+                                    oa.fd = (uint64_t)(int64_t)ps->dirfd;
+                                    oerr = fn_openat(td, &oa);
+                                }
+                                if (oerr == 0) {
                                     uint64_t tmp_fd = rv[0];
                                     fstat_args_t fa = { .fd = tmp_fd, .sb = uap->ub };
                                     int ferr = ((syscall_fn_t)g_afr_state.orig_fstat)(td, &fa);
@@ -443,6 +493,10 @@ int hook_sys_fstatat(void *td, fstatat_args_t *uap)
                                     .flag = uap->flag
                                 };
                                 int err = ((syscall_fn_t)g_afr_state.orig_fstatat)(td, &fa);
+                                if (err == FBSD_EBADF && ensure_proc_ready(td, proc, tid, ps, 1)) {
+                                    fa.fd = (uint64_t)(int64_t)ps->dirfd;
+                                    err = ((syscall_fn_t)g_afr_state.orig_fstatat)(td, &fa);
+                                }
                                 afr_slot_release(&ps->bitmap, slot);
                                 if (err == 0) {
                                     __sync_fetch_and_add(&g_afr_state.stat_redirects, 1);
