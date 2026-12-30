@@ -13,6 +13,13 @@
  *       mismatch
  *   #6  Clean exit: print INSTALLED OK, kprim_cleanup only (no page free),
  *       return 0 immediately (no while(1))
+ *
+ * Fixes applied (v3):
+ *   #7  STEP 4 chunked copy: kprim's kernel_copyin hangs when dst (or src)
+ *       crosses a 4KB page boundary. Blob (8240 bytes) is copied in
+ *       page-safe chunks so each kernel_copyin call stays within one page
+ *       on both sides. (Confirmed: 4096-byte calls succeeded in STEP 3,
+ *       8240-byte call hung in STEP 4.)
  */
 
 #include <stdio.h>
@@ -229,7 +236,7 @@ int main(void)
                     O_WRONLY | O_CREAT | O_TRUNC, 0644);
 
     log_str("=============================================\n");
-    log_str("[arabi_afr] PS5 5.50 AFR Kernel Loader (v2)\n");
+    log_str("[arabi_afr] PS5 5.50 AFR Kernel Loader (v3)\n");
     log_str("=============================================\n");
     log_msg("[arabi_afr] embedded hook size: %zu bytes\n", AFR_HOOK_SIZE);
 
@@ -285,7 +292,7 @@ int main(void)
     }
     step_ok("2: page_mark_exec");
 
-    /* STEP 3: zero page */
+    /* STEP 3: zero page (4096-byte chunks, page-aligned dst) */
     step("3: zero_page");
     {
         static const uint8_t zeros[4096] = {0};
@@ -298,11 +305,37 @@ int main(void)
     }
     step_ok("3: zero_page");
 
-    /* STEP 4: copy blob */
+    /* STEP 4: copy blob (chunked — kprim kernel_copyin hangs if src or dst
+     * crosses a 4KB page boundary; blob is 8240 bytes so must be chunked) */
     step("4: copy_blob");
-    if (kernel_copyin(afr_hook_blob, hook_page, AFR_HOOK_SIZE) < 0) {
-        step_fail("4: copy_blob");
-        return 1;
+    {
+        size_t off = 0;
+        int chunks = 0;
+        while (off < AFR_HOOK_SIZE) {
+            uintptr_t src_va = (uintptr_t)(afr_hook_blob + off);
+            uintptr_t dst_va = (uintptr_t)(hook_page + off);
+            size_t src_rem = 4096 - (src_va & 4095);
+            size_t dst_rem = 4096 - (dst_va & 4095);
+            size_t chunk = AFR_HOOK_SIZE - off;
+            if (chunk > src_rem) chunk = src_rem;
+            if (chunk > dst_rem) chunk = dst_rem;
+            if (chunk == 0) {
+                log_msg("[arabi_afr] bad chunk at off=%zu (src=0x%llx dst=0x%llx)\n",
+                        off, (unsigned long long)src_va,
+                        (unsigned long long)dst_va);
+                step_fail("4: copy_blob (chunk=0)");
+                return 1;
+            }
+            if (kernel_copyin(afr_hook_blob + off, hook_page + off, chunk) < 0) {
+                log_msg("[arabi_afr] copyin fail off=%zu chunk=%zu\n", off, chunk);
+                step_fail("4: copy_blob");
+                return 1;
+            }
+            off += chunk;
+            chunks++;
+        }
+        log_msg("[arabi_afr] blob copied in %d chunks (total %zu bytes)\n",
+                chunks, AFR_HOOK_SIZE);
     }
     __sync_synchronize();
     step_ok("4: copy_blob");
@@ -402,7 +435,6 @@ int main(void)
         step_fail("8: safety_check");
         return 1;
     }
-    /* Unknown-offset syscalls: must at least be kernel addresses */
     if (!validate_kernel_addr(r_fstat_n, text_base)) {
         log_msg("[arabi_afr] FAIL: fstat=0x%llx not a kernel text addr\n",
                 (unsigned long long)r_fstat_n);
@@ -423,7 +455,7 @@ int main(void)
     }
     step_ok("8: safety_check");
 
-    /* STEP 9: read PS4 table (verification only, no safety needed for our flow) */
+    /* STEP 9: read PS4 table (verification only) */
     step("9: read_ps4_sy_calls");
     uint64_t r_open_p=0, r_openat_p=0, r_stat_p=0;
     read_sy_call(data_base, dmap_base, kernel_cr3, PS4_SV_TABLE_OFF, NUM_OPEN,   &r_open_p);
