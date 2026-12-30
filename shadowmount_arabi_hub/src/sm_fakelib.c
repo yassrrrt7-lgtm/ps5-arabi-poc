@@ -2222,6 +2222,14 @@ static bool mount_fakelib_with_config_locked(pid_t pid, const char *title_id,
                             &backport_source)
                       : FAKELIB_SOURCE_NONE;
   bool has_game = source_kind != FAKELIB_SOURCE_NONE;
+  // Unmanaged PS4 titles/discs (no mount.lnk and no game-specific fakelib)
+  // keep a clean stock sandbox without extra nullfs mounts (/data, /mnt/disc,
+  // USB roots, fonts), matching standalone arabi_overlay.elf behavior.
+  if (!managed_title && !has_game && strncmp(title_id, "CUSA", 4u) == 0) {
+    log_debug("  [FAKELIB] skipping sandbox mounts for unmanaged PS4 title: %s",
+              title_id);
+    return true;
+  }
   bool allows_composition = source_kind != FAKELIB_SOURCE_FAKELIB2;
   bool has_global = fakelib_enabled && allows_composition &&
                     resolve_global_fakelib_source(title_id,

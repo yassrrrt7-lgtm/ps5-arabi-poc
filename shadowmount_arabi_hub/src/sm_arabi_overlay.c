@@ -64,6 +64,8 @@ typedef struct {
   char title_id[MAX_TITLE_ID];
   char mount_point[MAX_PATH];
   char upper_dir[MAX_PATH];
+  bool unionfs_fsid_valid;
+  fsid_t unionfs_fsid;
   dev_t nsfs_dev;
   fsid_t nsfs_fsid;
   size_t redir_count;
@@ -342,33 +344,52 @@ static void arabi_release_session_locked(arabi_session_t *s,
   if (!s->active)
     return;
   if (s->mode == ARABI_MODE_UNIONFS) {
-    struct statfs fs;
-    if (statfs(s->mount_point, &fs) != 0) {
-      arabi_ov_log("[UNMOUNT] %s target gone (%s): %s errno=%d (%s)",
-                   s->title_id, reason, s->mount_point, errno, strerror(errno));
-    } else if (!arabi_is_our_unionfs_top(&fs, s->mount_point, s->upper_dir)) {
-      arabi_ov_log("[UNMOUNT] %s top changed (fs=%s from=%s); leaving untouched",
-                   s->title_id, fs.f_fstypename, fs.f_mntfromname);
-    } else {
-      int rc = -1;
-      int err = 0;
-      for (int a = 1; a <= ARABI_UNMOUNT_ATTEMPTS; ++a) {
-        errno = 0;
-        rc = unmount(s->mount_point, 0);
-        err = errno;
-        if (rc == 0) {
-          arabi_ov_log("[UNMOUNT] %s OK (attempt %d, %s): %s",
-                       s->title_id, a, reason, s->mount_point);
-          break;
+    int rc = -1;
+    int err = 0;
+    bool aborted = false;
+    for (int a = 1; a <= ARABI_UNMOUNT_ATTEMPTS; ++a) {
+      /* Re-verify top mount on every attempt so an EBUSY retry can never
+       * unmount an underlying nullfs or a replacement mount. */
+      struct statfs fs;
+      memset(&fs, 0, sizeof(fs));
+      if (statfs(s->mount_point, &fs) != 0) {
+        arabi_ov_log("[UNMOUNT] %s target gone (attempt %d, %s): %s errno=%d (%s)",
+                     s->title_id, a, reason, s->mount_point, errno,
+                     strerror(errno));
+        aborted = true;
+        break;
+      }
+      if (!arabi_is_our_unionfs_top(&fs, s->mount_point, s->upper_dir) ||
+          (s->unionfs_fsid_valid &&
+           memcmp(&fs.f_fsid, &s->unionfs_fsid, sizeof(s->unionfs_fsid)) != 0)) {
+        arabi_ov_log("[UNMOUNT] %s top changed (attempt %d, fs=%s from=%s); leaving untouched",
+                     s->title_id, a, fs.f_fstypename, fs.f_mntfromname);
+        aborted = true;
+        break;
+      }
+      errno = 0;
+      rc = unmount(s->mount_point, 0);
+      err = errno;
+      if (rc == 0) {
+        struct statfs after_fs;
+        memset(&after_fs, 0, sizeof(after_fs));
+        if (statfs(s->mount_point, &after_fs) == 0) {
+          arabi_ov_log("[UNMOUNT] %s OK (attempt %d, %s): %s restored fs=%s from=%s",
+                       s->title_id, a, reason, s->mount_point,
+                       after_fs.f_fstypename, after_fs.f_mntfromname);
+        } else {
+          arabi_ov_log("[UNMOUNT] %s OK (attempt %d, %s): %s post-statfs errno=%d",
+                       s->title_id, a, reason, s->mount_point, errno);
         }
-        if (err != EBUSY)
-          break;
-        (void)sceKernelUsleep(ARABI_UNMOUNT_DELAY_US);
+        break;
       }
-      if (rc != 0) {
-        arabi_ov_log("[UNMOUNT] %s FAILED (%s): errno=%d (%s) path=%s",
-                     s->title_id, reason, err, strerror(err), s->mount_point);
-      }
+      if (err != EBUSY)
+        break;
+      (void)sceKernelUsleep(ARABI_UNMOUNT_DELAY_US);
+    }
+    if (!aborted && rc != 0) {
+      arabi_ov_log("[UNMOUNT] %s FAILED (%s): errno=%d (%s) path=%s",
+                   s->title_id, reason, err, strerror(err), s->mount_point);
     }
   } else if (s->mode == ARABI_MODE_NSFS) {
     arabi_nsfs_cleanup(s, reason);
@@ -472,6 +493,13 @@ void sm_arabi_overlay_on_sandbox_ready(const char *title_id) {
     (void)strlcpy(s->title_id, title_id, sizeof(s->title_id));
     (void)strlcpy(s->mount_point, app0_path, sizeof(s->mount_point));
     (void)strlcpy(s->upper_dir, upper_dir, sizeof(s->upper_dir));
+    struct statfs post_fs;
+    memset(&post_fs, 0, sizeof(post_fs));
+    if (statfs(app0_path, &post_fs) == 0 &&
+        arabi_is_our_unionfs_top(&post_fs, app0_path, upper_dir)) {
+      s->unionfs_fsid = post_fs.f_fsid;
+      s->unionfs_fsid_valid = true;
+    }
     pthread_mutex_unlock(&g_ov_mutex);
 
     arabi_ov_log("[ACTIVATE] %s UNIONFS OK: %s -> %s",
@@ -542,6 +570,13 @@ void sm_arabi_overlay_on_sandbox_ready(const char *title_id) {
         (void)strlcpy(s->title_id, title_id, sizeof(s->title_id));
         (void)strlcpy(s->mount_point, sys_ex, sizeof(s->mount_point));
         (void)strlcpy(s->upper_dir, upper_dir, sizeof(s->upper_dir));
+        struct statfs post_fs;
+        memset(&post_fs, 0, sizeof(post_fs));
+        if (statfs(sys_ex, &post_fs) == 0 &&
+            arabi_is_our_unionfs_top(&post_fs, sys_ex, upper_dir)) {
+          s->unionfs_fsid = post_fs.f_fsid;
+          s->unionfs_fsid_valid = true;
+        }
         pthread_mutex_unlock(&g_ov_mutex);
         arabi_ov_log("[ACTIVATE] %s UNIONFS (system_ex fallback) OK: %s -> %s",
                      title_id, upper_dir, sys_ex);
@@ -553,6 +588,21 @@ void sm_arabi_overlay_on_sandbox_ready(const char *title_id) {
     }
   }
 
+  pthread_mutex_unlock(&g_ov_mutex);
+}
+
+void sm_arabi_overlay_on_launch_failed(const char *title_id) {
+  if (!title_id || !is_supported_game_title_id(title_id))
+    return;
+  pthread_mutex_lock(&g_ov_mutex);
+  for (int i = 0; i < ARABI_MAX_SESSIONS; ++i) {
+    if (g_ov_sessions[i].active && g_ov_sessions[i].pid <= 0 &&
+        strcmp(g_ov_sessions[i].title_id, title_id) == 0) {
+      arabi_ov_log("[LIFE] %s launch failed before exec, releasing overlay",
+                   title_id);
+      arabi_release_session_locked(&g_ov_sessions[i], "launch failed");
+    }
+  }
   pthread_mutex_unlock(&g_ov_mutex);
 }
 

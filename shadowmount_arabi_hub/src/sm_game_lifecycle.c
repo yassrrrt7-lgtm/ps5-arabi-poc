@@ -376,6 +376,7 @@ static bool dispatch_game_launch(int kq, pid_t pid, uint64_t exec_time_us,
     if (errno == ESRCH) {
       // A short-lived process can disappear before tracking is installed.
       // Only pidless pre-spawn sessions are eligible for these cleanups.
+      sm_arabi_overlay_on_launch_failed(title_id);
       sm_fakelib_game_on_launch_failed(title_id);
       sm_pkg_backport_on_launch_failed(title_id);
     }
@@ -850,6 +851,12 @@ static void handle_game_exit(pid_t pid) {
     queue_pending_game_exit(pid, active_title_id, active_app_id);
     publish_active_game_pid(0);
 
+    // Release Arabi Overlay immediately at NOTE_EXIT (matching standalone
+    // arabi_overlay.elf and strict LIFO order vs sm_fakelib sandbox mounts)
+    // so app0 unionfs is never left mounted while SceShellCore tears down
+    // the sandbox during the 1-10s handoff/linger window.
+    sm_arabi_overlay_on_exit(pid);
+
     // Match the 1.6 fakelib lifetime: release the overlay as soon as this PID
     // exits. Keeping common/lib covered can leave the old sandbox busy and
     // prevent it from being removed during ExitSpawn.
@@ -1152,8 +1159,8 @@ static void *game_lifecycle_watcher_main(void *arg) {
   }
 
   clear_all_pending_game_launches();
-  sm_fakelib_game_shutdown();
   sm_arabi_overlay_shutdown();
+  sm_fakelib_game_shutdown();
   sm_pkg_backport_shutdown();
   sm_mdbg_game_shutdown();
   publish_active_game(0, NULL, 0);

@@ -1198,6 +1198,7 @@ static int handle_launch_failed_request(const char *title_id) {
   if (!title_id || title_id[0] == '\0')
     return 0;
 
+  sm_arabi_overlay_on_launch_failed(title_id);
   sm_fakelib_game_on_launch_failed(title_id);
   sm_pkg_backport_on_launch_failed(title_id);
 
