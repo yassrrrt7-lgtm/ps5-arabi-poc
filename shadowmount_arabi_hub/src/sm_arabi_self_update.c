@@ -28,8 +28,10 @@
 #define SM_SELF_STR_H_(x) #x
 #define SM_SELF_STR_(x)   SM_SELF_STR_H_(x)
 
-static const char k_self_build_tag[] __attribute__((used)) =
+static const char k_self_build_tag[] __attribute__((used, retain)) =
     "SM_ARABI_SELF_TAG:" SM_SELF_STR_(SM_ARABI_SELF_REV) ":" SM_ARABI_SELF_GIT ";";
+static const char *volatile g_self_build_tag_ref __attribute__((used)) =
+    k_self_build_tag;
 
 #define SM_ARABI_MIN_ELF_SIZE    (64LL * 1024)
 #define SM_ARABI_MAX_ELF_SIZE    (16LL * 1024 * 1024)
@@ -48,7 +50,7 @@ const char *sm_arabi_self_update_git(void) {
 }
 
 const char *sm_arabi_self_update_tag(void) {
-  return k_self_build_tag;
+  return g_self_build_tag_ref;
 }
 
 static uint64_t self_mono_ms(void) {
@@ -440,8 +442,9 @@ static int self_stream_to_elfldr(const char *elf_path) {
 }
 
 void sm_arabi_self_update_try_boot_latest(void) {
-  /* Keep k_self_build_tag referenced so LTO/gc-sections never strips it. */
-  if (k_self_build_tag[0] == '\0')
+  /* Keep k_self_build_tag alive across ThinLTO and gc-sections. */
+  const char *my_tag = g_self_build_tag_ref;
+  if (!my_tag || my_tag[0] == '\0')
     return;
 
   self_meta_t meta;
@@ -507,7 +510,8 @@ int sm_arabi_self_update_save_latest(const char *staging_path,
   if (err_out)
     *err_out = "invalid_elf";
 
-  if (k_self_build_tag[0] == '\0')
+  const char *my_tag = g_self_build_tag_ref;
+  if (!my_tag || my_tag[0] == '\0')
     return -1;
 
   long long fsize = 0;
