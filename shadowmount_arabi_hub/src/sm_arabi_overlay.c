@@ -1,6 +1,7 @@
 #include "sm_platform.h"
 
 #include <pthread.h>
+#include <strings.h>
 #include <sys/types.h>
 #include <sys/param.h>
 #include <sys/ioctl.h>
@@ -25,6 +26,7 @@
 #define ARABI_NSFS_BUDGET_BIGAPP 0
 #define ARABI_MAX_NSFS_REDIRS    256u
 #define ARABI_MAX_NSFS_DEPTH     64u
+#define ARABI_MAX_SUBMOUNTS      16u
 #define ARABI_MAX_SESSIONS       4
 #define ARABI_UNMOUNT_ATTEMPTS   20
 #define ARABI_UNMOUNT_DELAY_US   100000u
@@ -54,8 +56,16 @@ _Static_assert(sizeof(arabi_nsfs_delete_t) == 0x40,
 typedef enum {
   ARABI_MODE_NONE = 0,
   ARABI_MODE_UNIONFS,
+  ARABI_MODE_UNIONFS_SUB,
   ARABI_MODE_NSFS,
 } arabi_overlay_mode_t;
+
+typedef struct {
+  char mount_point[MAX_PATH];
+  char upper_dir[MAX_PATH];
+  bool unionfs_fsid_valid;
+  fsid_t unionfs_fsid;
+} arabi_submount_t;
 
 typedef struct {
   bool active;
@@ -66,6 +76,8 @@ typedef struct {
   char upper_dir[MAX_PATH];
   bool unionfs_fsid_valid;
   fsid_t unionfs_fsid;
+  size_t submount_count;
+  arabi_submount_t submounts[ARABI_MAX_SUBMOUNTS];
   dev_t nsfs_dev;
   fsid_t nsfs_fsid;
   size_t redir_count;
@@ -217,6 +229,28 @@ static bool arabi_nsfs_reserve(arabi_session_t *s, size_t need) {
   return true;
 }
 
+static bool arabi_is_exec_name(const char *name) {
+  if (!name)
+    return false;
+  const char *dot = strrchr(name, '.');
+  if (!dot)
+    return false;
+  return strcasecmp(dot, ".prx") == 0 ||
+         strcasecmp(dot, ".sprx") == 0 ||
+         strcasecmp(dot, ".self") == 0 ||
+         strcasecmp(dot, ".bin") == 0 ||
+         strcasecmp(dot, ".elf") == 0;
+}
+
+static bool arabi_skip_entry(const char *name, unsigned depth) {
+  if (!name || name[0] == '.')
+    return true; /* Skips ".", "..", ".probe", ".staging_*", hidden files */
+  if (depth == 0 && (strcmp(name, "fakelib") == 0 ||
+                     strcmp(name, "fakelib2") == 0))
+    return true;
+  return false;
+}
+
 static bool arabi_nsfs_add(int fd, arabi_session_t *s, const char *src,
                            const char *dst, uint32_t type) {
   if (s->redir_count >= ARABI_MAX_NSFS_REDIRS) {
@@ -234,11 +268,20 @@ static bool arabi_nsfs_add(int fd, arabi_session_t *s, const char *src,
   req.type = type;
   req.scope = ARABI_NSFS_SCOPE_UNCOND;
   req.budget_id = ARABI_NSFS_BUDGET_BIGAPP;
-  if (ioctl(fd, ARABI_NSFS_CREATE_REDIR, &req) != 0)
+  if (ioctl(fd, ARABI_NSFS_CREATE_REDIR, &req) != 0) {
+    int e = errno;
+    arabi_ov_log("[NSFS] ioctl CREATE failed: %s -> %s (type=%u) errno=%d (%s)",
+                 src, dst, (unsigned)type, e, strerror(e));
+    errno = e;
     return false;
+  }
   memcpy(s->redir_buf + off, dst, dlen);
   s->redir_buf_len = off + dlen;
   s->redir_offsets[s->redir_count++] = (uint32_t)off;
+  if (s->redir_count <= 16u) {
+    arabi_ov_log("[NSFS] redir #%zu: %s -> %s (type=%u)",
+                 s->redir_count, src, dst, (unsigned)type);
+  }
   return true;
 }
 
@@ -254,7 +297,7 @@ static bool arabi_nsfs_walk(int fd, arabi_session_t *s, const char *src_dir,
   int err = 0;
   struct dirent *ent;
   while ((ent = readdir(dir)) != NULL) {
-    if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+    if (arabi_skip_entry(ent->d_name, depth))
       continue;
     char csrc[MAX_PATH];
     char cdst[MAX_PATH];
@@ -339,57 +382,73 @@ static void arabi_nsfs_cleanup(arabi_session_t *s, const char *reason) {
   s->redir_buf_cap = 0;
 }
 
+static void arabi_unmount_one_unionfs(const char *title_id,
+                                      const char *mount_point,
+                                      const char *upper_dir,
+                                      bool fsid_valid,
+                                      const fsid_t *fsid,
+                                      const char *reason) {
+  int rc = -1;
+  int err = 0;
+  bool aborted = false;
+  for (int a = 1; a <= ARABI_UNMOUNT_ATTEMPTS; ++a) {
+    /* Re-verify top mount on every attempt so an EBUSY retry can never
+     * unmount an underlying nullfs or a replacement mount. */
+    struct statfs fs;
+    memset(&fs, 0, sizeof(fs));
+    if (statfs(mount_point, &fs) != 0) {
+      arabi_ov_log("[UNMOUNT] %s target gone (attempt %d, %s): %s errno=%d (%s)",
+                   title_id, a, reason, mount_point, errno, strerror(errno));
+      aborted = true;
+      break;
+    }
+    if (!arabi_is_our_unionfs_top(&fs, mount_point, upper_dir) ||
+        (fsid_valid && memcmp(&fs.f_fsid, fsid, sizeof(*fsid)) != 0)) {
+      arabi_ov_log("[UNMOUNT] %s top changed (attempt %d, fs=%s from=%s); leaving untouched",
+                   title_id, a, fs.f_fstypename, fs.f_mntfromname);
+      aborted = true;
+      break;
+    }
+    errno = 0;
+    rc = unmount(mount_point, 0);
+    err = errno;
+    if (rc == 0) {
+      struct statfs after_fs;
+      memset(&after_fs, 0, sizeof(after_fs));
+      if (statfs(mount_point, &after_fs) == 0) {
+        arabi_ov_log("[UNMOUNT] %s OK (attempt %d, %s): %s restored fs=%s from=%s",
+                     title_id, a, reason, mount_point,
+                     after_fs.f_fstypename, after_fs.f_mntfromname);
+      } else {
+        arabi_ov_log("[UNMOUNT] %s OK (attempt %d, %s): %s post-statfs errno=%d",
+                     title_id, a, reason, mount_point, errno);
+      }
+      break;
+    }
+    if (err != EBUSY)
+      break;
+    (void)sceKernelUsleep(ARABI_UNMOUNT_DELAY_US);
+  }
+  if (!aborted && rc != 0) {
+    arabi_ov_log("[UNMOUNT] %s FAILED (%s): errno=%d (%s) path=%s",
+                 title_id, reason, err, strerror(err), mount_point);
+  }
+}
+
 static void arabi_release_session_locked(arabi_session_t *s,
                                          const char *reason) {
   if (!s->active)
     return;
   if (s->mode == ARABI_MODE_UNIONFS) {
-    int rc = -1;
-    int err = 0;
-    bool aborted = false;
-    for (int a = 1; a <= ARABI_UNMOUNT_ATTEMPTS; ++a) {
-      /* Re-verify top mount on every attempt so an EBUSY retry can never
-       * unmount an underlying nullfs or a replacement mount. */
-      struct statfs fs;
-      memset(&fs, 0, sizeof(fs));
-      if (statfs(s->mount_point, &fs) != 0) {
-        arabi_ov_log("[UNMOUNT] %s target gone (attempt %d, %s): %s errno=%d (%s)",
-                     s->title_id, a, reason, s->mount_point, errno,
-                     strerror(errno));
-        aborted = true;
-        break;
-      }
-      if (!arabi_is_our_unionfs_top(&fs, s->mount_point, s->upper_dir) ||
-          (s->unionfs_fsid_valid &&
-           memcmp(&fs.f_fsid, &s->unionfs_fsid, sizeof(s->unionfs_fsid)) != 0)) {
-        arabi_ov_log("[UNMOUNT] %s top changed (attempt %d, fs=%s from=%s); leaving untouched",
-                     s->title_id, a, fs.f_fstypename, fs.f_mntfromname);
-        aborted = true;
-        break;
-      }
-      errno = 0;
-      rc = unmount(s->mount_point, 0);
-      err = errno;
-      if (rc == 0) {
-        struct statfs after_fs;
-        memset(&after_fs, 0, sizeof(after_fs));
-        if (statfs(s->mount_point, &after_fs) == 0) {
-          arabi_ov_log("[UNMOUNT] %s OK (attempt %d, %s): %s restored fs=%s from=%s",
-                       s->title_id, a, reason, s->mount_point,
-                       after_fs.f_fstypename, after_fs.f_mntfromname);
-        } else {
-          arabi_ov_log("[UNMOUNT] %s OK (attempt %d, %s): %s post-statfs errno=%d",
-                       s->title_id, a, reason, s->mount_point, errno);
-        }
-        break;
-      }
-      if (err != EBUSY)
-        break;
-      (void)sceKernelUsleep(ARABI_UNMOUNT_DELAY_US);
-    }
-    if (!aborted && rc != 0) {
-      arabi_ov_log("[UNMOUNT] %s FAILED (%s): errno=%d (%s) path=%s",
-                   s->title_id, reason, err, strerror(err), s->mount_point);
+    arabi_unmount_one_unionfs(s->title_id, s->mount_point, s->upper_dir,
+                              s->unionfs_fsid_valid, &s->unionfs_fsid, reason);
+  } else if (s->mode == ARABI_MODE_UNIONFS_SUB) {
+    /* Strict LIFO teardown for surgical PPSA sub-directory unionfs mounts. */
+    for (size_t i = s->submount_count; i > 0; --i) {
+      const arabi_submount_t *sm = &s->submounts[i - 1u];
+      arabi_unmount_one_unionfs(s->title_id, sm->mount_point, sm->upper_dir,
+                                sm->unionfs_fsid_valid, &sm->unionfs_fsid,
+                                reason);
     }
   } else if (s->mode == ARABI_MODE_NSFS) {
     arabi_nsfs_cleanup(s, reason);
@@ -438,6 +497,213 @@ static int try_unionfs_mount(const char *upper_dir, const char *mount_point,
   return rc;
 }
 
+static bool arabi_dir_contains_exec_rec(char path[MAX_PATH], size_t len,
+                                        unsigned depth) {
+  if (depth >= ARABI_MAX_NSFS_DEPTH)
+    return true;
+  DIR *dir = opendir(path);
+  if (!dir)
+    return false;
+  bool found = false;
+  struct dirent *ent;
+  while ((ent = readdir(dir)) != NULL) {
+    if (arabi_skip_entry(ent->d_name, depth))
+      continue;
+    int added = snprintf(path + len, MAX_PATH - len, "/%s", ent->d_name);
+    if (added <= 0 || (size_t)added >= MAX_PATH - len)
+      continue;
+    struct stat st;
+    if (lstat(path, &st) == 0) {
+      if (S_ISREG(st.st_mode) && arabi_is_exec_name(ent->d_name)) {
+        found = true;
+        path[len] = '\0';
+        break;
+      }
+      if (S_ISDIR(st.st_mode) &&
+          arabi_dir_contains_exec_rec(path, len + (size_t)added, depth + 1u)) {
+        found = true;
+        path[len] = '\0';
+        break;
+      }
+    }
+    path[len] = '\0';
+  }
+  closedir(dir);
+  return found;
+}
+
+static bool arabi_dir_has_direct_exec(const char *dir_path) {
+  DIR *dir = opendir(dir_path);
+  if (!dir)
+    return false;
+  bool found = false;
+  struct dirent *ent;
+  while ((ent = readdir(dir)) != NULL) {
+    if (ent->d_name[0] == '.')
+      continue;
+    if (arabi_is_exec_name(ent->d_name)) {
+      found = true;
+      break;
+    }
+  }
+  closedir(dir);
+  return found;
+}
+
+static bool arabi_add_submount_unionfs(arabi_session_t *s,
+                                       const char *upper_sub,
+                                       const char *dst_sub) {
+  if (s->submount_count >= ARABI_MAX_SUBMOUNTS) {
+    arabi_ov_log("[ACTIVATE] %s submount limit reached (%u), skipping %s",
+                 s->title_id, ARABI_MAX_SUBMOUNTS, dst_sub);
+    return false;
+  }
+  if (arabi_dir_has_direct_exec(dst_sub)) {
+    arabi_ov_log("[ACTIVATE] %s refusing unionfs on %s (contains executable module)",
+                 s->title_id, dst_sub);
+    return false;
+  }
+  struct statfs sub_fs;
+  memset(&sub_fs, 0, sizeof(sub_fs));
+  if (statfs(dst_sub, &sub_fs) != 0) {
+    arabi_ov_log("[ACTIVATE] %s statfs(%s) failed: errno=%d (%s)",
+                 s->title_id, dst_sub, errno, strerror(errno));
+    return false;
+  }
+  bool sub_ro = ((sub_fs.f_flags & MNT_RDONLY) != 0);
+  int nm_err = 0;
+  if (try_unionfs_mount(upper_sub, dst_sub, sub_ro, &nm_err) != 0) {
+    arabi_ov_log("[ACTIVATE] %s sub-unionfs failed: %s -> %s errno=%d (%s)",
+                 s->title_id, upper_sub, dst_sub, nm_err, strerror(nm_err));
+    return false;
+  }
+  arabi_submount_t *sm = &s->submounts[s->submount_count++];
+  memset(sm, 0, sizeof(*sm));
+  (void)strlcpy(sm->mount_point, dst_sub, sizeof(sm->mount_point));
+  (void)strlcpy(sm->upper_dir, upper_sub, sizeof(sm->upper_dir));
+  struct statfs post_fs;
+  memset(&post_fs, 0, sizeof(post_fs));
+  if (statfs(dst_sub, &post_fs) == 0 &&
+      arabi_is_our_unionfs_top(&post_fs, dst_sub, upper_sub)) {
+    sm->unionfs_fsid = post_fs.f_fsid;
+    sm->unionfs_fsid_valid = true;
+  }
+  arabi_ov_log("[ACTIVATE] %s SUB-UNIONFS OK (#%zu): %s -> %s (ro=%d)",
+               s->title_id, s->submount_count, upper_sub, dst_sub,
+               sub_ro ? 1 : 0);
+  return true;
+}
+
+/* Recursively mount unionfs only on the deepest safe non-root subdirectories
+ * for PS5 (PPSA) non-nsfs titles so /app0 and /app0/Media/Modules stay on
+ * original nullfs and rtld never sees altered mount flags. */
+static void arabi_mount_ppsa_subdirs(arabi_session_t *s,
+                                     char src_buf[MAX_PATH], size_t src_len,
+                                     char dst_buf[MAX_PATH], size_t dst_len,
+                                     unsigned depth) {
+  if (depth >= ARABI_MAX_NSFS_DEPTH)
+    return;
+  DIR *dir = opendir(src_buf);
+  if (!dir)
+    return;
+
+  bool needs_mount_here = false;
+  struct dirent *ent;
+  while ((ent = readdir(dir)) != NULL) {
+    if (arabi_skip_entry(ent->d_name, depth))
+      continue;
+    int s_add = snprintf(src_buf + src_len, MAX_PATH - src_len, "/%s",
+                         ent->d_name);
+    int d_add = snprintf(dst_buf + dst_len, MAX_PATH - dst_len, "/%s",
+                         ent->d_name);
+    if (s_add <= 0 || (size_t)s_add >= MAX_PATH - src_len ||
+        d_add <= 0 || (size_t)d_add >= MAX_PATH - dst_len) {
+      src_buf[src_len] = '\0';
+      dst_buf[dst_len] = '\0';
+      continue;
+    }
+    struct stat sst;
+    if (lstat(src_buf, &sst) == 0) {
+      if (S_ISREG(sst.st_mode)) {
+        if (depth == 0) {
+          arabi_ov_log("[ACTIVATE] %s skipping root-level file %s (refusing unionfs on PPSA app0 root)",
+                       s->title_id, ent->d_name);
+        } else if (arabi_is_exec_name(ent->d_name)) {
+          arabi_ov_log("[ACTIVATE] %s skipping executable file %s inside overlay dir",
+                       s->title_id, src_buf);
+        } else {
+          needs_mount_here = true;
+        }
+      } else if (S_ISDIR(sst.st_mode)) {
+        struct stat dst_st;
+        errno = 0;
+        if (stat(dst_buf, &dst_st) == 0 && S_ISDIR(dst_st.st_mode)) {
+          arabi_mount_ppsa_subdirs(s, src_buf, src_len + (size_t)s_add,
+                                   dst_buf, dst_len + (size_t)d_add,
+                                   depth + 1u);
+        } else if (errno == ENOENT) {
+          if (depth == 0) {
+            arabi_ov_log("[ACTIVATE] %s skipping new root-level dir %s (refusing unionfs on PPSA app0 root)",
+                         s->title_id, ent->d_name);
+          } else {
+            needs_mount_here = true;
+          }
+        }
+      }
+    }
+    src_buf[src_len] = '\0';
+    dst_buf[dst_len] = '\0';
+  }
+  closedir(dir);
+
+  if (depth > 0 && needs_mount_here) {
+    char check_buf[MAX_PATH];
+    (void)strlcpy(check_buf, src_buf, sizeof(check_buf));
+    if (arabi_dir_contains_exec_rec(check_buf, strlen(check_buf), depth)) {
+      arabi_ov_log("[ACTIVATE] %s refusing sub-unionfs on %s (upper subtree contains executable)",
+                   s->title_id, dst_buf);
+      return;
+    }
+    (void)arabi_add_submount_unionfs(s, src_buf, dst_buf);
+  }
+}
+
+static bool arabi_activate_ppsa_nsfs_locked(arabi_session_t *s,
+                                            const char *title_id,
+                                            const char *app0_path,
+                                            const char *upper_dir,
+                                            const struct stat *app0_st,
+                                            const struct statfs *sfs) {
+  int nsfd = open(ARABI_NSFS_DEV, O_RDWR);
+  if (nsfd < 0) {
+    arabi_ov_log("[ACTIVATE] %s open(%s) failed: errno=%d (%s)",
+                 title_id, ARABI_NSFS_DEV, errno, strerror(errno));
+    return false;
+  }
+  memset(s, 0, sizeof(*s));
+  s->active = true;
+  s->mode = ARABI_MODE_NSFS;
+  s->nsfs_dev = app0_st->st_dev;
+  memcpy(&s->nsfs_fsid, &sfs->f_fsid, sizeof(s->nsfs_fsid));
+  (void)strlcpy(s->title_id, title_id, sizeof(s->title_id));
+  (void)strlcpy(s->mount_point, app0_path, sizeof(s->mount_point));
+  (void)strlcpy(s->upper_dir, upper_dir, sizeof(s->upper_dir));
+  bool ok = arabi_nsfs_walk(nsfd, s, upper_dir, app0_path, 0u);
+  int nerr = errno;
+  close(nsfd);
+  if (!ok || s->redir_count == 0) {
+    arabi_nsfs_cleanup(s, ok ? "empty" : "rollback");
+    memset(s, 0, sizeof(*s));
+    if (!ok)
+      arabi_ov_log("[ACTIVATE] %s NSFS redirect failed: errno=%d (%s)",
+                   title_id, nerr, strerror(nerr));
+    return false;
+  }
+  arabi_ov_log("[ACTIVATE] %s NSFS OK (app0 untouched): %zu redirect(s)",
+               title_id, s->redir_count);
+  return true;
+}
+
 void sm_arabi_overlay_on_sandbox_ready(const char *title_id) {
   if (!title_id || !is_supported_game_title_id(title_id))
     return;
@@ -468,12 +734,13 @@ void sm_arabi_overlay_on_sandbox_ready(const char *title_id) {
   }
 
   bool read_only = ((sfs.f_flags & MNT_RDONLY) != 0);
+  bool is_ps5_title = (strncmp(title_id, "PPSA", 4u) == 0);
   arabi_ov_log("[ACTIVATE] %s app0=%s fs=%s from=%s flags=0x%llx ro=%d upper=%s",
                title_id, app0_path, sfs.f_fstypename, sfs.f_mntfromname,
                (unsigned long long)sfs.f_flags, read_only ? 1 : 0, upper_dir);
 
   pthread_mutex_lock(&g_ov_mutex);
-  if (arabi_is_our_unionfs_top(&sfs, app0_path, upper_dir)) {
+  if (!is_ps5_title && arabi_is_our_unionfs_top(&sfs, app0_path, upper_dir)) {
     pthread_mutex_unlock(&g_ov_mutex);
     return;
   }
@@ -484,7 +751,49 @@ void sm_arabi_overlay_on_sandbox_ready(const char *title_id) {
     return;
   }
 
-  /* 1) Primary: unionfs directly over /mnt/sandbox/<TID>_<digits>/app0 */
+  /* PS5 (PPSA) titles: NEVER mount unionfs on app0 root because rtld checks
+   * mount flags/attributes when loading /app0/Media/Modules/PS5Util.prx etc. */
+  if (is_ps5_title) {
+    if (strcmp(sfs.f_fstypename, "nsfs") == 0) {
+      /* Case A: PS5 nsfs package -> go straight to /dev/nsfsctl redirects. */
+      bool ok = arabi_activate_ppsa_nsfs_locked(s, title_id, app0_path,
+                                                upper_dir, &app0_st, &sfs);
+      pthread_mutex_unlock(&g_ov_mutex);
+      if (ok)
+        arabi_ov_notify("Arabi Overlay: %s active (NSFS)", title_id);
+      return;
+    }
+
+    /* Case B: PS5 nullfs/other (dump/disc) -> surgical subdir unionfs only. */
+    memset(s, 0, sizeof(*s));
+    s->active = true;
+    s->mode = ARABI_MODE_UNIONFS_SUB;
+    (void)strlcpy(s->title_id, title_id, sizeof(s->title_id));
+    (void)strlcpy(s->mount_point, app0_path, sizeof(s->mount_point));
+    (void)strlcpy(s->upper_dir, upper_dir, sizeof(s->upper_dir));
+
+    char src_buf[MAX_PATH];
+    char dst_buf[MAX_PATH];
+    (void)strlcpy(src_buf, upper_dir, sizeof(src_buf));
+    (void)strlcpy(dst_buf, app0_path, sizeof(dst_buf));
+    arabi_mount_ppsa_subdirs(s, src_buf, strlen(src_buf),
+                             dst_buf, strlen(dst_buf), 0u);
+    size_t mounted = s->submount_count;
+    if (mounted == 0) {
+      memset(s, 0, sizeof(*s));
+      pthread_mutex_unlock(&g_ov_mutex);
+      arabi_ov_log("[ACTIVATE] %s PPSA surgical sub-unionfs mounted 0 dirs (app0 left untouched)",
+                   title_id);
+      return;
+    }
+    pthread_mutex_unlock(&g_ov_mutex);
+    arabi_ov_log("[ACTIVATE] %s PPSA surgical sub-unionfs OK: %zu dir(s)",
+                 title_id, mounted);
+    arabi_ov_notify("Arabi Overlay: %s active", title_id);
+    return;
+  }
+
+  /* PS4 (CUSA) titles: UNCHANGED proven path (unionfs directly on app0). */
   int nm_err = 0;
   if (try_unionfs_mount(upper_dir, app0_path, read_only, &nm_err) == 0) {
     memset(s, 0, sizeof(*s));
@@ -511,40 +820,13 @@ void sm_arabi_overlay_on_sandbox_ready(const char *title_id) {
   arabi_ov_log("[ACTIVATE] %s unionfs(app0) failed: errno=%d (%s) lower_fs=%s",
                title_id, nm_err, strerror(nm_err), sfs.f_fstypename);
 
-  /* 2) Fallback A: /dev/nsfsctl ONLY when app0 is "nsfs" */
+  /* Fallback A for non-PPSA nsfs (if any): /dev/nsfsctl */
   if (strcmp(sfs.f_fstypename, "nsfs") == 0) {
-    int nsfd = open(ARABI_NSFS_DEV, O_RDWR);
-    if (nsfd < 0) {
-      int oe = errno;
-      pthread_mutex_unlock(&g_ov_mutex);
-      arabi_ov_log("[ACTIVATE] %s open(%s) failed: errno=%d (%s)",
-                   title_id, ARABI_NSFS_DEV, oe, strerror(oe));
-      return;
-    }
-    memset(s, 0, sizeof(*s));
-    s->active = true;
-    s->mode = ARABI_MODE_NSFS;
-    s->nsfs_dev = app0_st.st_dev;
-    memcpy(&s->nsfs_fsid, &sfs.f_fsid, sizeof(s->nsfs_fsid));
-    (void)strlcpy(s->title_id, title_id, sizeof(s->title_id));
-    (void)strlcpy(s->mount_point, app0_path, sizeof(s->mount_point));
-    (void)strlcpy(s->upper_dir, upper_dir, sizeof(s->upper_dir));
-    bool ok = arabi_nsfs_walk(nsfd, s, upper_dir, app0_path, 0u);
-    int nerr = errno;
-    close(nsfd);
-    if (!ok || s->redir_count == 0) {
-      arabi_nsfs_cleanup(s, ok ? "empty" : "rollback");
-      memset(s, 0, sizeof(*s));
-      pthread_mutex_unlock(&g_ov_mutex);
-      if (!ok)
-        arabi_ov_log("[ACTIVATE] %s NSFS fallback failed: errno=%d (%s)",
-                     title_id, nerr, strerror(nerr));
-      return;
-    }
-    size_t cnt = s->redir_count;
+    bool ok = arabi_activate_ppsa_nsfs_locked(s, title_id, app0_path,
+                                              upper_dir, &app0_st, &sfs);
     pthread_mutex_unlock(&g_ov_mutex);
-    arabi_ov_log("[ACTIVATE] %s NSFS OK: %zu redirect(s)", title_id, cnt);
-    arabi_ov_notify("Arabi Overlay: %s active", title_id);
+    if (ok)
+      arabi_ov_notify("Arabi Overlay: %s active", title_id);
     return;
   }
 
@@ -679,7 +961,10 @@ void sm_arabi_overlay_get_status(sm_arabi_overlay_status_t *out,
     (void)strlcpy(out->mode,
                   pick->mode == ARABI_MODE_UNIONFS
                       ? "unionfs"
-                      : (pick->mode == ARABI_MODE_NSFS ? "nsfs" : "none"),
+                      : (pick->mode == ARABI_MODE_UNIONFS_SUB
+                             ? "unionfs_sub"
+                             : (pick->mode == ARABI_MODE_NSFS ? "nsfs"
+                                                              : "none")),
                   sizeof(out->mode));
   }
   pthread_mutex_unlock(&g_ov_mutex);
