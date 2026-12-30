@@ -232,9 +232,10 @@ jobs:
           ''').lstrip("\n")
 
           daemon_code = textwrap.dedent(r'''
-          import base64, hashlib, io, json, os, re, shutil, signal, socket, sqlite3, subprocess, sys, tarfile, threading, time, urllib.request, zipfile
+          import base64, hashlib, io, json, os, re, select, shutil, signal, socket, sqlite3, subprocess, sys, tarfile, threading, time, urllib.request, zipfile
 
           GATEWAY_URL = "https://ps5-arabic.hghh64843.workers.dev/api/update"
+          GATEWAY_STATUS_URL = "https://ps5-arabic.hghh64843.workers.dev/__gw_status"
           REPO_SLUG = "yassrrrt7-lgtm/ps5-arabi-poc"
           STUDIO_PORT = 3000
           HOME = os.path.expanduser("~")
@@ -290,6 +291,20 @@ jobs:
                   print("Gateway update error:", e, flush=True)
                   return False
 
+          def check_gateway_ready():
+              try:
+                  req = urllib.request.Request(
+                      GATEWAY_STATUS_URL,
+                      headers={"User-Agent": "CloudShell-Arabi-Daemon/1.0"},
+                  )
+                  with urllib.request.urlopen(req, timeout=8.0) as resp:
+                      if resp.status == 200:
+                          d = json.loads(resp.read().decode("utf-8", errors="replace"))
+                          return bool(d.get("ready")), f"ready={d.get('ready')} code={d.get('code')} err={d.get('err')}"
+                      return False, f"HTTP {resp.status}"
+              except Exception as e:
+                  return False, str(e)
+
           def is_local_health_ok():
               try:
                   req = urllib.request.Request(
@@ -304,21 +319,25 @@ jobs:
               except Exception:
                   return False
 
-          def is_public_health_ok(tunnel_url):
+          def probe_public_health(tunnel_url):
               if not tunnel_url:
-                  return False
+                  return False, "empty_url"
               try:
                   req = urllib.request.Request(
                       f"{tunnel_url.rstrip('/')}/health",
                       headers={"User-Agent": "PS5-Arabi-PublicHealth/1.0"},
                   )
-                  with urllib.request.urlopen(req, timeout=5.0) as resp:
+                  with urllib.request.urlopen(req, timeout=6.0) as resp:
                       if resp.status != 200:
-                          return False
+                          return False, f"HTTP {resp.status}"
                       data = json.loads(resp.read().decode("utf-8", errors="replace"))
-                      return bool(data.get("ok"))
-              except Exception:
-                  return False
+                      return bool(data.get("ok")), "HTTP 200"
+              except Exception as e:
+                  return False, str(e)
+
+          def is_public_health_ok(tunnel_url):
+              ok, _ = probe_public_health(tunnel_url)
+              return ok
 
           def is_port_in_use(port):
               try:
@@ -710,15 +729,22 @@ jobs:
 
           def wait_public_tunnel(url, timeout_s=30):
               deadline = time.time() + timeout_s
+              last_detail = "timeout"
               while time.time() < deadline:
-                  if is_public_health_ok(url):
-                      return True
-                  time.sleep(2)
-              return False
+                  ok, detail = probe_public_health(url)
+                  last_detail = detail
+                  if ok:
+                      return True, detail
+                  time.sleep(2.5)
+              return False, last_detail
 
           def start_tunnel(cf_path, port):
               for attempt in range(1, 4):
-                  cmd = [cf_path, "tunnel", "--no-autoupdate"]
+                  cmd = [
+                      cf_path, "tunnel", "--no-autoupdate",
+                      "--protocol", "http2",
+                      "--edge-ip-version", "4",
+                  ]
                   if not is_port_in_use(20241):
                       cmd += ["--metrics", "127.0.0.1:20241"]
                   cmd += ["--url", f"http://127.0.0.1:{port}"]
@@ -726,26 +752,63 @@ jobs:
                       cmd,
                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
                   )
-                  deadline = time.time() + 30
+                  deadline = time.time() + 35
                   url = ""
+                  registered = False
+                  cf_lines = []
                   while time.time() < deadline:
+                      if proc.poll() is not None:
+                          break
+                      ready_r, _, _ = select.select([proc.stdout], [], [], 1.0)
+                      if not ready_r:
+                          continue
                       line = proc.stdout.readline()
                       if not line:
                           break
-                      m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
-                      if m:
-                          url = m.group(0)
-                          break
+                      sline = line.strip()
+                      if sline:
+                          cf_lines.append(sline)
+                          if len(cf_lines) > 15:
+                              cf_lines.pop(0)
+                      if not url:
+                          m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
+                          if m:
+                              url = m.group(0)
+                              print(f"cloudflared URL assigned (attempt {attempt}): {url}", flush=True)
+                      if "Registered tunnel connection" in line:
+                          registered = True
+                          print("cloudflared HTTP/2 edge connection registered!", flush=True)
+                          if url:
+                              break
                       if "status 429" in line:
                           print("cloudflared hit 429, retrying...", flush=True)
                           break
+
                   if url:
                       threading.Thread(target=drain, args=(proc.stdout,), daemon=True).start()
+                      time.sleep(5 if registered else 3)
                       print(f"Verifying public tunnel {url}/health ...", flush=True)
-                      if wait_public_tunnel(url, timeout_s=30):
+                      ok, last_detail = wait_public_tunnel(url, timeout_s=25)
+                      if ok:
                           print(f"Public tunnel VERIFIED: {url}", flush=True)
                           return proc, url
-                      print(f"Tunnel {url} did not pass /health verification, retrying...", flush=True)
+                      print(f"Local tunnel check failed ({last_detail}); checking via Cloudflare Gateway...", flush=True)
+                      if update_gateway("online", url):
+                          for _ in range(5):
+                              gw_ok, gw_info = check_gateway_ready()
+                              if gw_ok:
+                                  print(f"Public tunnel VERIFIED via Gateway: {url}", flush=True)
+                                  return proc, url
+                              print(f"Gateway check: {gw_info}", flush=True)
+                              time.sleep(3)
+                      print("Last cloudflared logs:", flush=True)
+                      for cl in cf_lines[-8:]:
+                          print("  CF:", cl, flush=True)
+                  else:
+                      print(f"cloudflared attempt {attempt} failed to assign URL. Logs:", flush=True)
+                      for cl in cf_lines[-8:]:
+                          print("  CF:", cl, flush=True)
+
                   try:
                       proc.terminate()
                   except Exception:
@@ -755,7 +818,10 @@ jobs:
               if shutil.which("ssh"):
                   proc = subprocess.Popen(
                       [
-                          "ssh", "-o", "StrictHostKeyChecking=no",
+                          "ssh", "-T",
+                          "-o", "BatchMode=yes",
+                          "-o", "ConnectTimeout=15",
+                          "-o", "StrictHostKeyChecking=no",
                           "-o", "UserKnownHostsFile=/dev/null",
                           "-o", "ServerAliveInterval=30",
                           "-R", f"80:127.0.0.1:{port}", "nokey@localhost.run"
@@ -764,20 +830,38 @@ jobs:
                   )
                   deadline = time.time() + 30
                   url = ""
+                  ssh_lines = []
                   while time.time() < deadline:
+                      if proc.poll() is not None:
+                          break
+                      ready_r, _, _ = select.select([proc.stdout], [], [], 1.0)
+                      if not ready_r:
+                          continue
                       line = proc.stdout.readline()
                       if not line:
                           break
-                      m = re.search(r"https://[a-zA-Z0-9-]+\.lhr\.life", line)
+                      sline = line.strip()
+                      if sline:
+                          ssh_lines.append(sline)
+                          if len(ssh_lines) > 10:
+                              ssh_lines.pop(0)
+                      m = re.search(r"https://[a-zA-Z0-9-]+\.(?:lhr\.life|localhost\.run)", line)
                       if m:
                           url = m.group(0)
                           break
                   if url:
                       threading.Thread(target=drain, args=(proc.stdout,), daemon=True).start()
+                      time.sleep(3)
                       print(f"Verifying fallback tunnel {url}/health ...", flush=True)
-                      if wait_public_tunnel(url, timeout_s=25):
+                      ok, last_detail = wait_public_tunnel(url, timeout_s=25)
+                      if ok:
                           print(f"Fallback tunnel VERIFIED: {url}", flush=True)
                           return proc, url
+                      print(f"Fallback tunnel failed ({last_detail})", flush=True)
+                  else:
+                      print("localhost.run fallback failed. Logs:", flush=True)
+                      for sl in ssh_lines[-6:]:
+                          print("  LHR:", sl, flush=True)
                   try:
                       proc.terminate()
                   except Exception:
@@ -837,7 +921,10 @@ jobs:
                           update_gateway("online", tunnel_url)
                           pub_fail = 0
                   else:
-                      if is_public_health_ok(tunnel_url):
+                      alive = is_public_health_ok(tunnel_url)
+                      if not alive:
+                          alive, _ = check_gateway_ready()
+                      if alive:
                           pub_fail = 0
                       else:
                           pub_fail += 1
