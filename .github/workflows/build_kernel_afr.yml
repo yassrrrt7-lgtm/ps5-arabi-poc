@@ -93,14 +93,13 @@ jobs:
           name: stage2-hook-test-elf
           path: kernel_afr/stage2_hook_test/stage2_hook_test.elf
 
-  # ===== NEW JOB =====
   build-arabi-afr:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install clang & lld
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
+      - name: Install clang, lld & binutils
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld binutils
 
       - name: Download ps5-payload-sdk (Authenticated)
         env:
