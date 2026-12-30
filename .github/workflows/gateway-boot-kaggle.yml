@@ -184,6 +184,7 @@ jobs:
                   "pkill -f 'bore local' 2>/dev/null || true; "
                   "pkill -f 'cloudflared' 2>/dev/null || true; "
                   "pkill -f 'localhost\\.run' 2>/dev/null || true; "
+                  "pkill -f 'serveo\\.net' 2>/dev/null || true; "
                   "fusermount -uz ~/cloud_drive 2>/dev/null || true; "
                   "rm -f /tmp/arabi_ready /tmp/studio_server.pid /tmp/studio_bore.pid; "
                   "echo STOPPED"
@@ -252,6 +253,7 @@ jobs:
           STOP_FILE = "/tmp/arabi_stop"
           SYNC_LOCK = threading.Lock()
           RCLONE_REMOTE = ""
+          ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 
           def load_cfg():
               if os.path.isfile(ENV_FILE):
@@ -727,19 +729,108 @@ jobs:
               except Exception:
                   pass
 
-          def wait_public_tunnel(url, timeout_s=30):
+          def verify_tunnel_url(url, timeout_s=20):
               deadline = time.time() + timeout_s
               last_detail = "timeout"
               while time.time() < deadline:
                   ok, detail = probe_public_health(url)
                   last_detail = detail
                   if ok:
-                      return True, detail
-                  time.sleep(2.5)
+                      return True, f"direct ({detail})"
+                  time.sleep(2)
+              if update_gateway("online", url):
+                  for _ in range(4):
+                      gw_ok, gw_info = check_gateway_ready()
+                      if gw_ok:
+                          return True, f"gateway ({gw_info})"
+                      last_detail = gw_info
+                      time.sleep(2)
               return False, last_detail
 
+          def start_ssh_tunnel(name, ssh_target, url_pattern, port):
+              if not shutil.which("ssh"):
+                  return None, ""
+              print(f"Starting {name} tunnel...", flush=True)
+              proc = subprocess.Popen(
+                  [
+                      "ssh", "-T",
+                      "-o", "BatchMode=yes",
+                      "-o", "ConnectTimeout=15",
+                      "-o", "StrictHostKeyChecking=no",
+                      "-o", "UserKnownHostsFile=/dev/null",
+                      "-o", "ServerAliveInterval=30",
+                      "-o", "ServerAliveCountMax=3",
+                      "-R", f"80:127.0.0.1:{port}",
+                      ssh_target,
+                  ],
+                  stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
+              )
+              deadline = time.time() + 25
+              url = ""
+              logs = []
+              while time.time() < deadline:
+                  if proc.poll() is not None:
+                      break
+                  ready_r, _, _ = select.select([proc.stdout], [], [], 1.0)
+                  if not ready_r:
+                      continue
+                  line = proc.stdout.readline()
+                  if not line:
+                      break
+                  clean = ANSI_RE.sub("", line).strip()
+                  if clean:
+                      logs.append(clean)
+                      if len(logs) > 12:
+                          logs.pop(0)
+                  m = re.search(url_pattern, clean)
+                  if m:
+                      url = m.group(0)
+                      print(f"{name} URL assigned: {url}", flush=True)
+                      break
+              if url:
+                  threading.Thread(target=drain, args=(proc.stdout,), daemon=True).start()
+                  time.sleep(2)
+                  ok, detail = verify_tunnel_url(url, timeout_s=20)
+                  if ok:
+                      print(f"{name} tunnel VERIFIED ({detail}): {url}", flush=True)
+                      return proc, url
+                  print(f"{name} tunnel check failed ({detail})", flush=True)
+              else:
+                  print(f"{name} did not assign a matching URL. Logs:", flush=True)
+                  for l in logs[-8:]:
+                      print(f"  {name}:", l, flush=True)
+              try:
+                  proc.terminate()
+              except Exception:
+                  pass
+              return None, ""
+
           def start_tunnel(cf_path, port):
-              for attempt in range(1, 4):
+              # 1. localhost.run (*.lhr.life فقط — يتجاهل رابط admin.localhost.run)
+              for _ in range(2):
+                  proc, url = start_ssh_tunnel(
+                      "localhost.run",
+                      "nokey@localhost.run",
+                      r"https://[a-zA-Z0-9-]+\.lhr\.life",
+                      port,
+                  )
+                  if url:
+                      return proc, url
+                  time.sleep(2)
+
+              # 2. serveo.net (بديل SSH سريع)
+              proc, url = start_ssh_tunnel(
+                  "serveo.net",
+                  "serveo.net",
+                  r"https://[a-zA-Z0-9-]+\.(?:serveo\.net|serveousercontent\.com)",
+                  port,
+              )
+              if url:
+                  return proc, url
+
+              # 3. cloudflared quick tunnel (احتياطي أخير بمحاولة واحدة)
+              if os.path.isfile(cf_path):
+                  print("Trying fallback cloudflared quick tunnel...", flush=True)
                   cmd = [
                       cf_path, "tunnel", "--no-autoupdate",
                       "--protocol", "http2",
@@ -748,14 +839,9 @@ jobs:
                   if not is_port_in_use(20241):
                       cmd += ["--metrics", "127.0.0.1:20241"]
                   cmd += ["--url", f"http://127.0.0.1:{port}"]
-                  proc = subprocess.Popen(
-                      cmd,
-                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-                  )
-                  deadline = time.time() + 35
+                  proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                  deadline = time.time() + 30
                   url = ""
-                  registered = False
-                  cf_lines = []
                   while time.time() < deadline:
                       if proc.poll() is not None:
                           break
@@ -765,103 +851,20 @@ jobs:
                       line = proc.stdout.readline()
                       if not line:
                           break
-                      sline = line.strip()
-                      if sline:
-                          cf_lines.append(sline)
-                          if len(cf_lines) > 15:
-                              cf_lines.pop(0)
                       if not url:
                           m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
                           if m:
                               url = m.group(0)
-                              print(f"cloudflared URL assigned (attempt {attempt}): {url}", flush=True)
-                      if "Registered tunnel connection" in line:
-                          registered = True
-                          print("cloudflared HTTP/2 edge connection registered!", flush=True)
-                          if url:
-                              break
-                      if "status 429" in line:
-                          print("cloudflared hit 429, retrying...", flush=True)
-                          break
-
-                  if url:
-                      threading.Thread(target=drain, args=(proc.stdout,), daemon=True).start()
-                      time.sleep(5 if registered else 3)
-                      print(f"Verifying public tunnel {url}/health ...", flush=True)
-                      ok, last_detail = wait_public_tunnel(url, timeout_s=25)
-                      if ok:
-                          print(f"Public tunnel VERIFIED: {url}", flush=True)
-                          return proc, url
-                      print(f"Local tunnel check failed ({last_detail}); checking via Cloudflare Gateway...", flush=True)
-                      if update_gateway("online", url):
-                          for _ in range(5):
-                              gw_ok, gw_info = check_gateway_ready()
-                              if gw_ok:
-                                  print(f"Public tunnel VERIFIED via Gateway: {url}", flush=True)
-                                  return proc, url
-                              print(f"Gateway check: {gw_info}", flush=True)
-                              time.sleep(3)
-                      print("Last cloudflared logs:", flush=True)
-                      for cl in cf_lines[-8:]:
-                          print("  CF:", cl, flush=True)
-                  else:
-                      print(f"cloudflared attempt {attempt} failed to assign URL. Logs:", flush=True)
-                      for cl in cf_lines[-8:]:
-                          print("  CF:", cl, flush=True)
-
-                  try:
-                      proc.terminate()
-                  except Exception:
-                      pass
-                  time.sleep(3)
-
-              if shutil.which("ssh"):
-                  proc = subprocess.Popen(
-                      [
-                          "ssh", "-T",
-                          "-o", "BatchMode=yes",
-                          "-o", "ConnectTimeout=15",
-                          "-o", "StrictHostKeyChecking=no",
-                          "-o", "UserKnownHostsFile=/dev/null",
-                          "-o", "ServerAliveInterval=30",
-                          "-R", f"80:127.0.0.1:{port}", "nokey@localhost.run"
-                      ],
-                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
-                  )
-                  deadline = time.time() + 30
-                  url = ""
-                  ssh_lines = []
-                  while time.time() < deadline:
-                      if proc.poll() is not None:
-                          break
-                      ready_r, _, _ = select.select([proc.stdout], [], [], 1.0)
-                      if not ready_r:
-                          continue
-                      line = proc.stdout.readline()
-                      if not line:
-                          break
-                      sline = line.strip()
-                      if sline:
-                          ssh_lines.append(sline)
-                          if len(ssh_lines) > 10:
-                              ssh_lines.pop(0)
-                      m = re.search(r"https://[a-zA-Z0-9-]+\.(?:lhr\.life|localhost\.run)", line)
-                      if m:
-                          url = m.group(0)
+                      if "Registered tunnel connection" in line and url:
                           break
                   if url:
                       threading.Thread(target=drain, args=(proc.stdout,), daemon=True).start()
-                      time.sleep(3)
-                      print(f"Verifying fallback tunnel {url}/health ...", flush=True)
-                      ok, last_detail = wait_public_tunnel(url, timeout_s=25)
+                      time.sleep(5)
+                      ok, detail = verify_tunnel_url(url, timeout_s=20)
                       if ok:
-                          print(f"Fallback tunnel VERIFIED: {url}", flush=True)
+                          print(f"cloudflared tunnel VERIFIED ({detail}): {url}", flush=True)
                           return proc, url
-                      print(f"Fallback tunnel failed ({last_detail})", flush=True)
-                  else:
-                      print("localhost.run fallback failed. Logs:", flush=True)
-                      for sl in ssh_lines[-6:]:
-                          print("  LHR:", sl, flush=True)
+                      print(f"cloudflared failed ({detail})", flush=True)
                   try:
                       proc.terminate()
                   except Exception:
@@ -964,6 +967,8 @@ jobs:
           pkill -f 'studio/server\.py' 2>/dev/null || true
           pkill -f 'bore local' 2>/dev/null || true
           pkill -f 'cloudflared' 2>/dev/null || true
+          pkill -f 'localhost\.run' 2>/dev/null || true
+          pkill -f 'serveo\.net' 2>/dev/null || true
           sleep 1
           python3 - << 'EOF'
           import os, subprocess
