@@ -54,6 +54,7 @@ jobs:
           GCP_GCLOUD_B64_4: ${{ secrets.GCP_GCLOUD_B64_4 }}
           GCP_GCLOUD_B64_5: ${{ secrets.GCP_GCLOUD_B64_5 }}
           GATEWAY_PASS: ${{ secrets.GATEWAY_PASS }}
+          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
           GH_PAT: ${{ secrets.GH_PAT }}
           AGY_AUTH_B64: ${{ secrets.AGY_AUTH_B64 }}
           RCLONE_CONFIG_B64: ${{ secrets.RCLONE_CONFIG_B64 }}
@@ -181,10 +182,10 @@ jobs:
                   "pkill -9 -f '\\.arabi_daemon\\.py' 2>/dev/null || true; "
                   "pkill -9 -f 'studio_server\\.log|bore_tunnel\\.log' 2>/dev/null || true; "
                   "pkill -f 'studio/server\\.py' 2>/dev/null || true; "
+                  "pkill -f 'ngrok' 2>/dev/null || true; "
                   "pkill -f 'bore local' 2>/dev/null || true; "
                   "pkill -f 'cloudflared' 2>/dev/null || true; "
                   "pkill -f 'localhost\\.run' 2>/dev/null || true; "
-                  "pkill -f 'serveo\\.net' 2>/dev/null || true; "
                   "fusermount -uz ~/cloud_drive 2>/dev/null || true; "
                   "rm -f /tmp/arabi_ready /tmp/studio_server.pid /tmp/studio_bore.pid; "
                   "echo STOPPED"
@@ -204,6 +205,7 @@ jobs:
 
           env_payload = {
               "GATEWAY_PASS": GATEWAY_PASS,
+              "NGROK_AUTHTOKEN": os.environ.get("NGROK_AUTHTOKEN", "").strip(),
               "GH_PAT": os.environ.get("GH_PAT", "").strip(),
               "AGY_AUTH_B64": os.environ.get("AGY_AUTH_B64", "").strip(),
               "RCLONE_CONFIG_B64": os.environ.get("RCLONE_CONFIG_B64", "").strip(),
@@ -225,7 +227,7 @@ jobs:
           chmod 777 /mnt/ps5_game /mnt/ps5_pkg /tmp/ps5_cache /tmp/ps5_work
           USER_HOME=$(eval echo ~${SUDO_USER:-$(ls /home | head -n1)})
           [ -d "$USER_HOME/ps5-arabi-poc" ] && ln -sfn "$USER_HOME/ps5-arabi-poc" /workspaces/ps5-arabi-poc
-          for tool in cloudflared rclone bore agy; do
+          for tool in ngrok cloudflared rclone bore agy; do
             if [ -x "$USER_HOME/.local/bin/$tool" ]; then
               ln -sf "$USER_HOME/.local/bin/$tool" "/usr/local/bin/$tool"
             fi
@@ -267,6 +269,7 @@ jobs:
 
           CFG = load_cfg()
           GATEWAY_PASS = CFG.get("GATEWAY_PASS", "")
+          NGROK_AUTHTOKEN = CFG.get("NGROK_AUTHTOKEN", "").strip()
           GH_PAT = CFG.get("GH_PAT", "")
           AGY_AUTH_B64 = CFG.get("AGY_AUTH_B64", "")
           RCLONE_B64 = CFG.get("RCLONE_CONFIG_B64", "")
@@ -327,7 +330,10 @@ jobs:
               try:
                   req = urllib.request.Request(
                       f"{tunnel_url.rstrip('/')}/health",
-                      headers={"User-Agent": "PS5-Arabi-PublicHealth/1.0"},
+                      headers={
+                          "User-Agent": "PS5-Arabi-PublicHealth/1.0",
+                          "ngrok-skip-browser-warning": "true",
+                      },
                   )
                   with urllib.request.urlopen(req, timeout=10.0) as resp:
                       if resp.status != 200:
@@ -340,13 +346,6 @@ jobs:
           def is_public_health_ok(tunnel_url):
               ok, _ = probe_public_health(tunnel_url)
               return ok
-
-          def is_port_in_use(port):
-              try:
-                  with socket.create_connection(("127.0.0.1", port), timeout=0.5):
-                      return True
-              except OSError:
-                  return False
 
           def ensure_system_env():
               cs_dir = os.path.join(HOME, ".cloudshell")
@@ -388,16 +387,16 @@ jobs:
                   except OSError:
                       pass
 
-              cf_path = os.path.join(LOCAL_BIN, "cloudflared")
-              if not os.path.isfile(cf_path):
-                  print("Installing cloudflared...", flush=True)
+              ngrok_path = os.path.join(LOCAL_BIN, "ngrok")
+              if not os.path.isfile(ngrok_path):
+                  print("Installing ngrok...", flush=True)
                   subprocess.run(
-                      ["curl", "-fsSL", "-o", cf_path,
-                       "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"],
+                      ["bash", "-c",
+                       f"curl -fsSL https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz | tar -xz -C '{LOCAL_BIN}'"],
                       check=False
                   )
-                  if os.path.isfile(cf_path):
-                      os.chmod(cf_path, 0o755)
+                  if os.path.isfile(ngrok_path):
+                      os.chmod(ngrok_path, 0o755)
 
               if not os.path.isfile(os.path.join(LOCAL_BIN, "rclone")) and not shutil.which("rclone"):
                   print("Installing rclone...", flush=True)
@@ -421,14 +420,6 @@ jobs:
                   except Exception as e:
                       print("rclone warning:", e, flush=True)
 
-              if not os.path.isfile(os.path.join(LOCAL_BIN, "bore")):
-                  print("Installing bore...", flush=True)
-                  subprocess.run(
-                      ["bash", "-c",
-                       f"curl -fsSL https://github.com/ekzhang/bore/releases/download/v0.5.2/bore-v0.5.2-x86_64-unknown-linux-musl.tar.gz | tar -xz -C '{LOCAL_BIN}'"],
-                      check=False
-                  )
-
               if not os.path.isfile(os.path.join(LOCAL_BIN, "agy")) and not shutil.which("agy"):
                   print("Installing Antigravity CLI (agy)...", flush=True)
                   try:
@@ -439,12 +430,12 @@ jobs:
                   except Exception as e:
                       print("agy warning:", e, flush=True)
 
-              for tool in ("cloudflared", "rclone", "bore", "agy"):
+              for tool in ("ngrok", "cloudflared", "rclone", "bore", "agy"):
                   src = os.path.join(LOCAL_BIN, tool)
                   if os.path.isfile(src):
                       subprocess.run(["sudo", "-n", "ln", "-sf", src, f"/usr/local/bin/{tool}"], check=False)
 
-              return cf_path
+              return ngrok_path
 
           def sync_chats_db(direction="up"):
               if not RCLONE_REMOTE:
@@ -722,10 +713,14 @@ jobs:
                           pass
               return None
 
-          def drain(pipe):
+          def drain_collect(pipe, buf):
               try:
-                  for _ in pipe:
-                      pass
+                  for line in pipe:
+                      clean = ANSI_RE.sub("", line).strip()
+                      if clean:
+                          buf.append(clean)
+                          if len(buf) > 25:
+                              buf.pop(0)
               except Exception:
                   pass
 
@@ -747,10 +742,80 @@ jobs:
                       time.sleep(2)
               return False, last_detail
 
-          def start_ssh_tunnel(name, ssh_target, url_pattern, port):
+          def start_ngrok_tunnel(ngrok_path, port):
+              if not NGROK_AUTHTOKEN:
+                  print("NGROK_AUTHTOKEN is not set; skipping ngrok.", flush=True)
+                  return None, ""
+              if not os.path.isfile(ngrok_path):
+                  print("ngrok binary not found.", flush=True)
+                  return None, ""
+
+              subprocess.run(["pkill", "-f", "ngrok http"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+              time.sleep(1)
+
+              print("Starting ngrok tunnel...", flush=True)
+              env = os.environ.copy()
+              env["NGROK_AUTHTOKEN"] = NGROK_AUTHTOKEN
+              proc = subprocess.Popen(
+                  [ngrok_path, "http", f"127.0.0.1:{port}", "--log=stdout", "--log-format=logfmt"],
+                  env=env,
+                  stdout=subprocess.PIPE,
+                  stderr=subprocess.STDOUT,
+                  text=True,
+              )
+              logs = []
+              threading.Thread(target=drain_collect, args=(proc.stdout, logs), daemon=True).start()
+
+              url = ""
+              deadline = time.time() + 25
+              while time.time() < deadline:
+                  if proc.poll() is not None:
+                      break
+                  for api_port in (4040, 4041):
+                      try:
+                          with urllib.request.urlopen(f"http://127.0.0.1:{api_port}/api/tunnels", timeout=1.5) as resp:
+                              data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                              for t in data.get("tunnels", []):
+                                  pu = t.get("public_url", "")
+                                  if pu.startswith("https://"):
+                                      url = pu
+                                      break
+                      except Exception:
+                          pass
+                      if url:
+                          break
+                  if not url:
+                      for l in list(logs):
+                          m = re.search(r"url=(https://[a-zA-Z0-9.-]+\.ngrok[^\s\"']+)", l)
+                          if m:
+                              url = m.group(1)
+                              break
+                  if url:
+                      break
+                  time.sleep(1)
+
+              if url:
+                  print(f"ngrok URL assigned: {url}", flush=True)
+                  ok, detail = verify_tunnel_url(url, timeout_s=25)
+                  if ok:
+                      print(f"ngrok tunnel VERIFIED ({detail}): {url}", flush=True)
+                      return proc, url
+                  print(f"ngrok tunnel check failed ({detail})", flush=True)
+              else:
+                  print("ngrok failed to start. Logs:", flush=True)
+                  for l in logs[-10:]:
+                      print("  NGROK:", l, flush=True)
+
+              try:
+                  proc.terminate()
+              except Exception:
+                  pass
+              return None, ""
+
+          def start_lhr_fallback(port):
               if not shutil.which("ssh"):
                   return None, ""
-              print(f"Starting {name} tunnel...", flush=True)
+              print("Trying localhost.run fallback tunnel...", flush=True)
               proc = subprocess.Popen(
                   [
                       "ssh", "-T",
@@ -761,106 +826,43 @@ jobs:
                       "-o", "ServerAliveInterval=30",
                       "-o", "ServerAliveCountMax=3",
                       "-R", f"80:127.0.0.1:{port}",
-                      ssh_target,
+                      "nokey@localhost.run",
                   ],
                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
               )
+              logs = []
+              threading.Thread(target=drain_collect, args=(proc.stdout, logs), daemon=True).start()
               deadline = time.time() + 25
               url = ""
-              logs = []
               while time.time() < deadline:
                   if proc.poll() is not None:
                       break
-                  ready_r, _, _ = select.select([proc.stdout], [], [], 1.0)
-                  if not ready_r:
-                      continue
-                  line = proc.stdout.readline()
-                  if not line:
+                  for l in list(logs):
+                      m = re.search(r"https://[a-zA-Z0-9.-]+\.lhr\.life", l)
+                      if m:
+                          url = m.group(0)
+                          break
+                  if url:
                       break
-                  clean = ANSI_RE.sub("", line).strip()
-                  if clean:
-                      logs.append(clean)
-                      if len(logs) > 12:
-                          logs.pop(0)
-                  m = re.search(url_pattern, clean)
-                  if m:
-                      url = m.group(0)
-                      print(f"{name} URL assigned: {url}", flush=True)
-                      break
+                  time.sleep(1)
               if url:
-                  threading.Thread(target=drain, args=(proc.stdout,), daemon=True).start()
-                  time.sleep(2)
                   ok, detail = verify_tunnel_url(url, timeout_s=25)
                   if ok:
-                      print(f"{name} tunnel VERIFIED ({detail}): {url}", flush=True)
+                      print(f"localhost.run fallback VERIFIED ({detail}): {url}", flush=True)
                       return proc, url
-                  print(f"{name} tunnel check failed ({detail})", flush=True)
-              else:
-                  print(f"{name} did not assign a matching URL. Logs:", flush=True)
-                  for l in logs[-8:]:
-                      print(f"  {name}:", l, flush=True)
               try:
                   proc.terminate()
               except Exception:
                   pass
               return None, ""
 
-          def start_tunnel(cf_path, port):
-              # 1. localhost.run (يطابق *.lhr.life و *.app.lhr.life ويتجاهل admin.localhost.run)
+          def start_tunnel(ngrok_path, port):
               for _ in range(2):
-                  proc, url = start_ssh_tunnel(
-                      "localhost.run",
-                      "nokey@localhost.run",
-                      r"https://[a-zA-Z0-9.-]+\.lhr\.life",
-                      port,
-                  )
+                  proc, url = start_ngrok_tunnel(ngrok_path, port)
                   if url:
                       return proc, url
                   time.sleep(2)
-
-              # 2. cloudflared quick tunnel (احتياطي)
-              if os.path.isfile(cf_path):
-                  print("Trying fallback cloudflared quick tunnel...", flush=True)
-                  cmd = [
-                      cf_path, "tunnel", "--no-autoupdate",
-                      "--protocol", "http2",
-                      "--edge-ip-version", "4",
-                  ]
-                  if not is_port_in_use(20241):
-                      cmd += ["--metrics", "127.0.0.1:20241"]
-                  cmd += ["--url", f"http://127.0.0.1:{port}"]
-                  proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-                  deadline = time.time() + 30
-                  url = ""
-                  while time.time() < deadline:
-                      if proc.poll() is not None:
-                          break
-                      ready_r, _, _ = select.select([proc.stdout], [], [], 1.0)
-                      if not ready_r:
-                          continue
-                      line = proc.stdout.readline()
-                      if not line:
-                          break
-                      if not url:
-                          m = re.search(r"https://[a-zA-Z0-9-]+\.trycloudflare\.com", line)
-                          if m:
-                              url = m.group(0)
-                      if "Registered tunnel connection" in line and url:
-                          break
-                  if url:
-                      threading.Thread(target=drain, args=(proc.stdout,), daemon=True).start()
-                      time.sleep(5)
-                      ok, detail = verify_tunnel_url(url, timeout_s=20)
-                      if ok:
-                          print(f"cloudflared tunnel VERIFIED ({detail}): {url}", flush=True)
-                          return proc, url
-                      print(f"cloudflared failed ({detail})", flush=True)
-                  try:
-                      proc.terminate()
-                  except Exception:
-                      pass
-
-              return None, ""
+              return start_lhr_fallback(port)
 
           def main():
               for f in (READY_FILE, STOP_FILE):
@@ -868,7 +870,7 @@ jobs:
                       os.remove(f)
 
               ensure_system_env()
-              cf_path = install_persistent_tools()
+              ngrok_path = install_persistent_tools()
               restore_auth_and_storage()
               ensure_persistent_venv()
 
@@ -877,7 +879,7 @@ jobs:
                   update_gateway("offline", "")
                   sys.exit(1)
 
-              tunnel_proc, tunnel_url = start_tunnel(cf_path, port)
+              tunnel_proc, tunnel_url = start_tunnel(ngrok_path, port)
               if not tunnel_url:
                   print("ERROR: Could not establish a verified public tunnel!", flush=True)
                   update_gateway("offline", "")
@@ -909,7 +911,7 @@ jobs:
                       if new_port:
                           port = new_port
                   if tunnel_proc is None or tunnel_proc.poll() is not None:
-                      tunnel_proc, tunnel_url = start_tunnel(cf_path, port)
+                      tunnel_proc, tunnel_url = start_tunnel(ngrok_path, port)
                       if tunnel_url:
                           update_gateway("online", tunnel_url)
                           pub_fail = 0
@@ -927,7 +929,7 @@ jobs:
                                   tunnel_proc.terminate()
                               except Exception:
                                   pass
-                              tunnel_proc, tunnel_url = start_tunnel(cf_path, port)
+                              tunnel_proc, tunnel_url = start_tunnel(ngrok_path, port)
                               if tunnel_url:
                                   update_gateway("online", tunnel_url)
                               pub_fail = 0
@@ -955,10 +957,10 @@ jobs:
           pkill -9 -f '\.arabi_daemon\.py' 2>/dev/null || true
           pkill -9 -f 'studio_server\.log|bore_tunnel\.log' 2>/dev/null || true
           pkill -f 'studio/server\.py' 2>/dev/null || true
+          pkill -f 'ngrok' 2>/dev/null || true
           pkill -f 'bore local' 2>/dev/null || true
           pkill -f 'cloudflared' 2>/dev/null || true
           pkill -f 'localhost\.run' 2>/dev/null || true
-          pkill -f 'serveo\.net' 2>/dev/null || true
           sleep 1
           python3 - << 'EOF'
           import os, subprocess
