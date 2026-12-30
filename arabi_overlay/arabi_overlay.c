@@ -7,7 +7,7 @@
  *  - Synchronous 0ms SceShellCore hooks (launchApp + sceApplicationSpawn2 call)
  *    via dedicated /system_tmp/arabi_overlay.sock.
  *  - Safe double-launch protection (exits cleanly if already running).
- *  - Universal Title ID filter: [A-Z]{4}[0-9]{5} excluding NPXS* (all CUSA*/PPSA*).
+ *  - Universal Title ID filter: [A-Z]{4}[0-9]{5} excluding NPXS (all CUSA and PPSA).
  *  - Reads directly from /user/data/arabi_afr/<TID> with NO mount.lnk and NO
  *    fakelib requirement; missing/empty folders are instant no-ops.
  *  - Primary: nmount("unionfs") over /mnt/sandbox/<TID>_<digits>/app0
