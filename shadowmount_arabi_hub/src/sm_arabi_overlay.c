@@ -111,6 +111,15 @@ static void arabi_ov_log(const char *fmt, ...) {
   pthread_mutex_unlock(&g_ov_log_mutex);
 }
 
+static void arabi_ov_log_sync(void) {
+  pthread_mutex_lock(&g_ov_log_mutex);
+  if (g_ov_log_fp) {
+    fflush(g_ov_log_fp);
+    (void)fsync(fileno(g_ov_log_fp));
+  }
+  pthread_mutex_unlock(&g_ov_log_mutex);
+}
+
 static void arabi_ov_notify(const char *fmt, ...) {
   notify_request_t req;
   memset(&req, 0, sizeof(req));
@@ -570,7 +579,19 @@ static bool arabi_add_submount_unionfs(arabi_session_t *s,
                  s->title_id, dst_sub, errno, strerror(errno));
     return false;
   }
+  if (strcmp(sub_fs.f_fstypename, "unionfs") == 0 ||
+      strcmp(sub_fs.f_fstypename, "nsfs") == 0) {
+    arabi_ov_log("[ACTIVATE] %s SAFE SKIP sub-unionfs on %s (fs=%s from=%s flags=0x%llx)",
+                 s->title_id, dst_sub, sub_fs.f_fstypename,
+                 sub_fs.f_mntfromname, (unsigned long long)sub_fs.f_flags);
+    arabi_ov_log_sync();
+    return false;
+  }
   bool sub_ro = ((sub_fs.f_flags & MNT_RDONLY) != 0);
+  arabi_ov_log("[ACTIVATE] %s trying sub-unionfs: %s -> %s (fs=%s flags=0x%llx ro=%d)",
+               s->title_id, upper_sub, dst_sub, sub_fs.f_fstypename,
+               (unsigned long long)sub_fs.f_flags, sub_ro ? 1 : 0);
+  arabi_ov_log_sync();
   int nm_err = 0;
   if (try_unionfs_mount(upper_sub, dst_sub, sub_ro, &nm_err) != 0) {
     arabi_ov_log("[ACTIVATE] %s sub-unionfs failed: %s -> %s errno=%d (%s)",
@@ -738,6 +759,7 @@ void sm_arabi_overlay_on_sandbox_ready(const char *title_id) {
   arabi_ov_log("[ACTIVATE] %s app0=%s fs=%s from=%s flags=0x%llx ro=%d upper=%s",
                title_id, app0_path, sfs.f_fstypename, sfs.f_mntfromname,
                (unsigned long long)sfs.f_flags, read_only ? 1 : 0, upper_dir);
+  arabi_ov_log_sync();
 
   pthread_mutex_lock(&g_ov_mutex);
   if (!is_ps5_title && arabi_is_our_unionfs_top(&sfs, app0_path, upper_dir)) {
@@ -751,20 +773,33 @@ void sm_arabi_overlay_on_sandbox_ready(const char *title_id) {
     return;
   }
 
-  /* PS5 (PPSA) titles: NEVER mount unionfs on app0 root because rtld checks
-   * mount flags/attributes when loading /app0/Media/Modules/PS5Util.prx etc. */
-  if (is_ps5_title) {
-    if (strcmp(sfs.f_fstypename, "nsfs") == 0) {
-      /* Case A: PS5 nsfs package -> go straight to /dev/nsfsctl redirects. */
-      bool ok = arabi_activate_ppsa_nsfs_locked(s, title_id, app0_path,
-                                                upper_dir, &app0_st, &sfs);
-      pthread_mutex_unlock(&g_ov_mutex);
-      if (ok)
-        arabi_ov_notify("Arabi Overlay: %s active (NSFS)", title_id);
-      return;
-    }
+  /* Universal Rule 1 (by filesystem type, for ALL CUSA and PPSA titles):
+   * NEVER call nmount("unionfs") on top of nsfs. Use /dev/nsfsctl directly. */
+  if (strcmp(sfs.f_fstypename, "nsfs") == 0) {
+    bool ok = arabi_activate_ppsa_nsfs_locked(s, title_id, app0_path,
+                                              upper_dir, &app0_st, &sfs);
+    pthread_mutex_unlock(&g_ov_mutex);
+    arabi_ov_log_sync();
+    if (ok)
+      arabi_ov_notify("Arabi Overlay: %s active (NSFS)", title_id);
+    return;
+  }
 
-    /* Case B: PS5 nullfs/other (dump/disc) -> surgical subdir unionfs only. */
+  /* Universal Rule 2 (by filesystem type, for ALL CUSA and PPSA titles):
+   * NEVER stack unionfs on top of unionfs (instant FreeBSD kernel panic). */
+  if (strcmp(sfs.f_fstypename, "unionfs") == 0) {
+    pthread_mutex_unlock(&g_ov_mutex);
+    arabi_ov_log("[ACTIVATE] %s SAFE SKIP: app0 is already unionfs (from=%s flags=0x%llx); refusing nested unionfs",
+                 title_id, sfs.f_mntfromname, (unsigned long long)sfs.f_flags);
+    arabi_ov_log_sync();
+    arabi_ov_notify("Arabi Overlay: %s skipped\n(app0 already unionfs)",
+                    title_id);
+    return;
+  }
+
+  /* Universal Rule 3: PS5 (PPSA) non-nsfs titles (dump/disc) -> surgical
+   * subdirectory unionfs only so /app0 and .prx modules stay on native fs. */
+  if (is_ps5_title) {
     memset(s, 0, sizeof(*s));
     s->active = true;
     s->mode = ARABI_MODE_UNIONFS_SUB;
@@ -784,16 +819,18 @@ void sm_arabi_overlay_on_sandbox_ready(const char *title_id) {
       pthread_mutex_unlock(&g_ov_mutex);
       arabi_ov_log("[ACTIVATE] %s PPSA surgical sub-unionfs mounted 0 dirs (app0 left untouched)",
                    title_id);
+      arabi_ov_log_sync();
       return;
     }
     pthread_mutex_unlock(&g_ov_mutex);
     arabi_ov_log("[ACTIVATE] %s PPSA surgical sub-unionfs OK: %zu dir(s)",
                  title_id, mounted);
+    arabi_ov_log_sync();
     arabi_ov_notify("Arabi Overlay: %s active", title_id);
     return;
   }
 
-  /* PS4 (CUSA) titles: UNCHANGED proven path (unionfs directly on app0). */
+  /* PS4 (CUSA) non-nsfs, non-unionfs (e.g., nullfs): proven direct unionfs. */
   int nm_err = 0;
   if (try_unionfs_mount(upper_dir, app0_path, read_only, &nm_err) == 0) {
     memset(s, 0, sizeof(*s));
@@ -813,22 +850,14 @@ void sm_arabi_overlay_on_sandbox_ready(const char *title_id) {
 
     arabi_ov_log("[ACTIVATE] %s UNIONFS OK: %s -> %s",
                  title_id, upper_dir, app0_path);
+    arabi_ov_log_sync();
     arabi_ov_notify("Arabi Overlay: %s active", title_id);
     return;
   }
 
   arabi_ov_log("[ACTIVATE] %s unionfs(app0) failed: errno=%d (%s) lower_fs=%s",
                title_id, nm_err, strerror(nm_err), sfs.f_fstypename);
-
-  /* Fallback A for non-PPSA nsfs (if any): /dev/nsfsctl */
-  if (strcmp(sfs.f_fstypename, "nsfs") == 0) {
-    bool ok = arabi_activate_ppsa_nsfs_locked(s, title_id, app0_path,
-                                              upper_dir, &app0_st, &sfs);
-    pthread_mutex_unlock(&g_ov_mutex);
-    if (ok)
-      arabi_ov_notify("Arabi Overlay: %s active", title_id);
-    return;
-  }
+  arabi_ov_log_sync();
 
   /* 3) Fallback B: managed dump (mount.lnk) -> try unionfs on /system_ex/app/<TID> */
   char lnk_path[MAX_PATH];
@@ -840,10 +869,21 @@ void sm_arabi_overlay_on_sandbox_ready(const char *title_id) {
     snprintf(sys_ex, sizeof(sys_ex), "/system_ex/app/%s", title_id);
     memset(&sys_sfs, 0, sizeof(sys_sfs));
     if (statfs(sys_ex, &sys_sfs) == 0) {
+      if (strcmp(sys_sfs.f_fstypename, "unionfs") == 0 ||
+          strcmp(sys_sfs.f_fstypename, "nsfs") == 0) {
+        arabi_ov_log("[ACTIVATE] %s SAFE SKIP mount.lnk fallback on %s (fs=%s from=%s flags=0x%llx)",
+                     title_id, sys_ex, sys_sfs.f_fstypename,
+                     sys_sfs.f_mntfromname,
+                     (unsigned long long)sys_sfs.f_flags);
+        arabi_ov_log_sync();
+        pthread_mutex_unlock(&g_ov_mutex);
+        return;
+      }
       bool sys_ro = ((sys_sfs.f_flags & MNT_RDONLY) != 0);
       arabi_ov_log("[ACTIVATE] %s trying mount.lnk fallback on %s (fs=%s from=%s ro=%d)",
                    title_id, sys_ex, sys_sfs.f_fstypename,
                    sys_sfs.f_mntfromname, sys_ro ? 1 : 0);
+      arabi_ov_log_sync();
       int sys_err = 0;
       if (try_unionfs_mount(upper_dir, sys_ex, sys_ro, &sys_err) == 0) {
         memset(s, 0, sizeof(*s));
