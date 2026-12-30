@@ -77,18 +77,22 @@ typedef struct {
   char upper_dir[MAX_PATH];
   bool unionfs_fsid_valid;
   fsid_t unionfs_fsid;
-  /* Shadow patch0 state (ARABI_MODE_UNIONFS_SHADOW) */
-  char orig_patch_from[MAX_PATH];
-  bool orig_patch_ro;
+  /* Shadow patch0 state (ARABI_MODE_UNIONFS_SHADOW: 3-sibling nullfs .sh) */
   char afr_src[MAX_PATH];
   char a0_mount_point[MAX_PATH];
   bool a0_created_dir;
   bool a0_fsid_valid;
   fsid_t a0_fsid;
+  char orig_patch_from[MAX_PATH];
   char p0_mount_point[MAX_PATH];
   bool p0_created_dir;
   bool p0_fsid_valid;
   fsid_t p0_fsid;
+  char base_src[MAX_PATH];
+  char b0_mount_point[MAX_PATH];
+  bool b0_created_dir;
+  bool b0_fsid_valid;
+  fsid_t b0_fsid;
   bool sh_created_dir;
   size_t submount_count;
   arabi_submount_t submounts[ARABI_MAX_SUBMOUNTS];
@@ -458,12 +462,13 @@ static void arabi_unmount_one_unionfs(const char *title_id,
   }
 }
 
-static void arabi_unmount_nullfs(const char *title_id,
-                                 const char *mount_point,
-                                 const char *expected_src,
-                                 bool fsid_valid,
-                                 const fsid_t *fsid,
-                                 const char *reason) {
+static void arabi_unmount_nullfs_tag(const char *title_id,
+                                     const char *tag,
+                                     const char *mount_point,
+                                     const char *expected_src,
+                                     bool fsid_valid,
+                                     const fsid_t *fsid,
+                                     const char *reason) {
   int rc = -1;
   int err = 0;
   bool aborted = false;
@@ -471,8 +476,9 @@ static void arabi_unmount_nullfs(const char *title_id,
     struct statfs fs;
     memset(&fs, 0, sizeof(fs));
     if (statfs(mount_point, &fs) != 0) {
-      arabi_ov_log("[UNMOUNT] %s .p0 gone (attempt %d, %s): %s errno=%d (%s)",
-                   title_id, a, reason, mount_point, errno, strerror(errno));
+      arabi_ov_log("[UNMOUNT] %s %s gone (attempt %d, %s): %s errno=%d (%s)",
+                   title_id, tag, a, reason, mount_point,
+                   errno, strerror(errno));
       aborted = true;
       break;
     }
@@ -480,8 +486,8 @@ static void arabi_unmount_nullfs(const char *title_id,
         strcmp(fs.f_mntonname, mount_point) != 0 ||
         strcmp(fs.f_mntfromname, expected_src) != 0 ||
         (fsid_valid && memcmp(&fs.f_fsid, fsid, sizeof(*fsid)) != 0)) {
-      arabi_ov_log("[UNMOUNT] %s .p0 top changed (attempt %d, fs=%s from=%s); leaving untouched",
-                   title_id, a, fs.f_fstypename, fs.f_mntfromname);
+      arabi_ov_log("[UNMOUNT] %s %s top changed (attempt %d, fs=%s from=%s); leaving untouched",
+                   title_id, tag, a, fs.f_fstypename, fs.f_mntfromname);
       aborted = true;
       break;
     }
@@ -490,8 +496,16 @@ static void arabi_unmount_nullfs(const char *title_id,
     rc = unmount(mount_point, 0);
     err = errno;
     if (rc == 0) {
-      arabi_ov_log("[UNMOUNT] %s .p0 OK (attempt %d, %s): %s",
-                   title_id, a, reason, mount_point);
+      struct statfs after_fs;
+      memset(&after_fs, 0, sizeof(after_fs));
+      if (statfs(mount_point, &after_fs) == 0) {
+        arabi_ov_log("[UNMOUNT] %s %s OK (attempt %d, %s): %s restored fs=%s from=%s",
+                     title_id, tag, a, reason, mount_point,
+                     after_fs.f_fstypename, after_fs.f_mntfromname);
+      } else {
+        arabi_ov_log("[UNMOUNT] %s %s OK (attempt %d, %s): %s",
+                     title_id, tag, a, reason, mount_point);
+      }
       break;
     }
     if (err != EBUSY)
@@ -499,8 +513,8 @@ static void arabi_unmount_nullfs(const char *title_id,
     (void)sceKernelUsleep(ARABI_UNMOUNT_DELAY_US);
   }
   if (!aborted && rc != 0) {
-    arabi_ov_log("[UNMOUNT] %s .p0 FAILED (%s): errno=%d (%s) path=%s",
-                 title_id, reason, err, strerror(err), mount_point);
+    arabi_ov_log("[UNMOUNT] %s %s FAILED (%s): errno=%d (%s) path=%s",
+                 title_id, tag, reason, err, strerror(err), mount_point);
   }
 }
 
@@ -573,46 +587,30 @@ static void arabi_release_session_locked(arabi_session_t *s,
                                 reason);
     }
   } else if (s->mode == ARABI_MODE_UNIONFS_SHADOW) {
-    /* Strict LIFO restoration (NO MNT_FORCE):
-     * 1) Unmount .sh unionfs from app0 (verified statfs + f_fsid).
-     * 2) Restore original patch0 unionfs on app0 for SceShellCore cleanup.
-     * 3) Remove /.sh completely (lstat only, symlinks unlinked only).
-     * 4) Unmount /.a0 nullfs + rmdir(/.a0), then /.p0 nullfs + rmdir(/.p0). */
+    /* Strict LIFO teardown (NO MNT_FORCE, app0 patch0 unionfs untouched):
+     * 1) Unmount top .sh nullfs from app0 (verified statfs + f_fsid).
+     * 2) Remove /.sh completely (lstat only, symlinks unlinked only).
+     * 3) Unmount .b0 + rmdir, then .a0 + rmdir, then .p0 + rmdir. */
     arabi_ov_log_sync();
-    arabi_unmount_one_unionfs(s->title_id, s->mount_point, s->upper_dir,
-                              s->unionfs_fsid_valid, &s->unionfs_fsid, reason);
-    if (s->orig_patch_from[0] != '\0') {
-      struct statfs check_fs;
-      memset(&check_fs, 0, sizeof(check_fs));
-      if (statfs(s->mount_point, &check_fs) == 0 &&
-          strcmp(check_fs.f_fstypename, "unionfs") != 0 &&
-          strcmp(check_fs.f_fstypename, "nsfs") != 0) {
-        arabi_ov_log("[RESTORE] %s re-mounting patch0: %s -> %s (ro=%d)",
-                     s->title_id, s->orig_patch_from, s->mount_point,
-                     s->orig_patch_ro ? 1 : 0);
-        arabi_ov_log_sync();
-        int rb_err = 0;
-        if (try_unionfs_mount(s->orig_patch_from, s->mount_point,
-                              s->orig_patch_ro, &rb_err) == 0) {
-          arabi_ov_log("[RESTORE] %s patch0 restored OK (%s)",
-                       s->title_id, reason);
-        } else {
-          arabi_ov_log("[RESTORE] %s patch0 restore FAILED: errno=%d (%s)",
-                       s->title_id, rb_err, strerror(rb_err));
-        }
-        arabi_ov_log_sync();
-      } else {
-        arabi_ov_log("[RESTORE] %s skipped patch0 restore (fs=%s)",
-                     s->title_id,
-                     check_fs.f_fstypename[0] ? check_fs.f_fstypename : "gone");
-        arabi_ov_log_sync();
-      }
-    }
+    arabi_unmount_nullfs_tag(s->title_id, "app0-nullfs", s->mount_point,
+                             s->upper_dir, s->unionfs_fsid_valid,
+                             &s->unionfs_fsid, reason);
     if (s->upper_dir[0] != '\0' && s->sh_created_dir)
       (void)arabi_rm_sh_rf(s->upper_dir, 0u);
+    if (s->b0_mount_point[0] != '\0') {
+      arabi_unmount_nullfs_tag(s->title_id, ".b0", s->b0_mount_point,
+                               s->base_src, s->b0_fsid_valid,
+                               &s->b0_fsid, reason);
+      if (s->b0_created_dir &&
+          rmdir(s->b0_mount_point) != 0 && errno != ENOENT) {
+        arabi_ov_log("[UNMOUNT] %s rmdir(%s) errno=%d (%s)",
+                     s->title_id, s->b0_mount_point, errno, strerror(errno));
+      }
+    }
     if (s->a0_mount_point[0] != '\0') {
-      arabi_unmount_nullfs(s->title_id, s->a0_mount_point, s->afr_src,
-                           s->a0_fsid_valid, &s->a0_fsid, reason);
+      arabi_unmount_nullfs_tag(s->title_id, ".a0", s->a0_mount_point,
+                               s->afr_src, s->a0_fsid_valid,
+                               &s->a0_fsid, reason);
       if (s->a0_created_dir &&
           rmdir(s->a0_mount_point) != 0 && errno != ENOENT) {
         arabi_ov_log("[UNMOUNT] %s rmdir(%s) errno=%d (%s)",
@@ -620,8 +618,9 @@ static void arabi_release_session_locked(arabi_session_t *s,
       }
     }
     if (s->p0_mount_point[0] != '\0') {
-      arabi_unmount_nullfs(s->title_id, s->p0_mount_point, s->orig_patch_from,
-                           s->p0_fsid_valid, &s->p0_fsid, reason);
+      arabi_unmount_nullfs_tag(s->title_id, ".p0", s->p0_mount_point,
+                               s->orig_patch_from, s->p0_fsid_valid,
+                               &s->p0_fsid, reason);
       if (s->p0_created_dir &&
           rmdir(s->p0_mount_point) != 0 && errno != ENOENT) {
         arabi_ov_log("[UNMOUNT] %s rmdir(%s) errno=%d (%s)",
@@ -895,8 +894,27 @@ static bool arabi_symlink_checked(const char *title_id,
   return false;
 }
 
-/* Zero-copy mirror of a sibling nullfs mount (.a0 or .p0) into /.sh using REAL
- * directories (mkdir 0755) and relative symlinks (../.a0/... or ../.p0/...). */
+static bool arabi_build_rel_sib_target(char target[MAX_PATH],
+                                       unsigned depth,
+                                       const char *sib_name,
+                                       const char *crel) {
+  size_t pos = 0;
+  for (unsigned k = 0; k <= depth; ++k) {
+    if (pos + 3u >= MAX_PATH)
+      return false;
+    memcpy(target + pos, "../", 3u);
+    pos += 3u;
+  }
+  int tn = snprintf(target + pos, MAX_PATH - pos, "%s/%s", sib_name, crel);
+  return tn > 0 && (size_t)tn < MAX_PATH - pos;
+}
+
+/* Zero-copy mirror of a sibling nullfs mount (.a0, .p0, or .b0) into /.sh.
+ * For .a0/.p0 (link_missing_dirs=false): always creates REAL dirs (0755)
+ * and relative symlinks for files.
+ * For .b0 (link_missing_dirs=true): symlinks entire untouched subdirs via a
+ * single relative symlink (../.b0/<dir>) and only recurses into dirs that
+ * already exist in /.sh to add missing files. */
 static bool arabi_shadow_link_sibling(const char *title_id,
                                       const char *sib_name,
                                       const char *src_dir,
@@ -905,7 +923,9 @@ static bool arabi_shadow_link_sibling(const char *title_id,
                                       unsigned depth,
                                       bool skip_hidden_root,
                                       bool skip_existing,
-                                      size_t *links_out,
+                                      bool link_missing_dirs,
+                                      size_t *file_links_out,
+                                      size_t *dir_links_out,
                                       size_t *skipped_out,
                                       bool *has_eboot_out,
                                       bool *has_prx_out) {
@@ -945,16 +965,48 @@ static bool arabi_shadow_link_sibling(const char *title_id,
       break;
     }
     if (S_ISDIR(sst.st_mode)) {
-      if (mkdir(cdst, 0755) != 0 && errno != EEXIST) {
-        arabi_ov_log("[SHADOW] %s mkdir(%s) failed: errno=%d (%s)",
-                     title_id, cdst, errno, strerror(errno));
-        arabi_ov_log_sync();
-        ok = false;
-        break;
+      if (link_missing_dirs) {
+        struct stat dst_st;
+        errno = 0;
+        if (lstat(cdst, &dst_st) != 0) {
+          if (errno != ENOENT) {
+            arabi_ov_log("[SHADOW] %s lstat(%s) failed: errno=%d (%s)",
+                         title_id, cdst, errno, strerror(errno));
+            arabi_ov_log_sync();
+            ok = false;
+            break;
+          }
+          char target[MAX_PATH];
+          if (!arabi_build_rel_sib_target(target, depth, sib_name, crel)) {
+            arabi_ov_log("[SHADOW] %s symlink target overflow: %s",
+                         title_id, crel);
+            ok = false;
+            break;
+          }
+          if (!arabi_symlink_checked(title_id, target, cdst, csrc)) {
+            ok = false;
+            break;
+          }
+          if (dir_links_out) (*dir_links_out)++;
+          continue;
+        }
+        if (!S_ISDIR(dst_st.st_mode)) {
+          if (skipped_out) (*skipped_out)++;
+          continue;
+        }
+      } else {
+        if (mkdir(cdst, 0755) != 0 && errno != EEXIST) {
+          arabi_ov_log("[SHADOW] %s mkdir(%s) failed: errno=%d (%s)",
+                       title_id, cdst, errno, strerror(errno));
+          arabi_ov_log_sync();
+          ok = false;
+          break;
+        }
       }
       if (!arabi_shadow_link_sibling(title_id, sib_name, csrc, cdst,
                                      crel, depth + 1u, skip_hidden_root,
-                                     skip_existing, links_out, skipped_out,
+                                     skip_existing, link_missing_dirs,
+                                     file_links_out, dir_links_out, skipped_out,
                                      has_eboot_out, has_prx_out)) {
         ok = false;
         break;
@@ -976,25 +1028,8 @@ static bool arabi_shadow_link_sibling(const char *title_id,
       } else {
         (void)unlink(cdst);
       }
-      /* Build relative target: (depth + 1) * "../" + "<sib_name>/" + crel */
       char target[MAX_PATH];
-      size_t pos = 0;
-      bool fit = true;
-      for (unsigned k = 0; k <= depth; ++k) {
-        if (pos + 3u >= sizeof(target)) {
-          fit = false;
-          break;
-        }
-        memcpy(target + pos, "../", 3u);
-        pos += 3u;
-      }
-      if (fit) {
-        int tn = snprintf(target + pos, sizeof(target) - pos, "%s/%s",
-                          sib_name, crel);
-        if (tn <= 0 || (size_t)tn >= sizeof(target) - pos)
-          fit = false;
-      }
-      if (!fit) {
+      if (!arabi_build_rel_sib_target(target, depth, sib_name, crel)) {
         arabi_ov_log("[SHADOW] %s symlink target overflow: %s", title_id, crel);
         ok = false;
         break;
@@ -1003,11 +1038,102 @@ static bool arabi_shadow_link_sibling(const char *title_id,
         ok = false;
         break;
       }
-      if (links_out) (*links_out)++;
+      if (file_links_out) (*file_links_out)++;
     }
   }
   closedir(dir);
   return ok;
+}
+
+static bool arabi_mount_sibling_ro(const char *title_id,
+                                   const char *tag,
+                                   const char *src_dir,
+                                   const char *mnt_dir,
+                                   bool *created_out,
+                                   bool *fsid_valid_out,
+                                   fsid_t *fsid_out) {
+  *created_out = (mkdir(mnt_dir, 0755) == 0);
+  if (!*created_out && errno != EEXIST) {
+    arabi_ov_log("[SHADOW] %s mkdir(%s) failed: errno=%d (%s)",
+                 title_id, mnt_dir, errno, strerror(errno));
+    arabi_ov_log_sync();
+    return false;
+  }
+  arabi_ov_log("[SHADOW] %s mounting %s nullfs: %s -> %s (ro=1)",
+               title_id, tag, src_dir, mnt_dir);
+  arabi_ov_log_sync();
+  int err = 0;
+  if (try_nullfs_mount(src_dir, mnt_dir, true, &err) != 0) {
+    arabi_ov_log("[SHADOW] %s %s nullfs mount failed: errno=%d (%s)",
+                 title_id, tag, err, strerror(err));
+    if (*created_out)
+      (void)rmdir(mnt_dir);
+    *created_out = false;
+    arabi_ov_log_sync();
+    return false;
+  }
+  *fsid_valid_out = false;
+  memset(fsid_out, 0, sizeof(*fsid_out));
+  struct statfs sfs;
+  memset(&sfs, 0, sizeof(sfs));
+  if (statfs(mnt_dir, &sfs) == 0 &&
+      strcmp(sfs.f_fstypename, "nullfs") == 0 &&
+      strcmp(sfs.f_mntonname, mnt_dir) == 0) {
+    *fsid_out = sfs.f_fsid;
+    *fsid_valid_out = true;
+  }
+  return true;
+}
+
+static void arabi_cleanup_shadow_siblings(const char *title_id,
+                                          const char *sh_path,
+                                          bool sh_created,
+                                          const char *b0_path,
+                                          const char *base_src,
+                                          bool b0_mounted,
+                                          bool b0_created,
+                                          bool b0_fsid_valid,
+                                          const fsid_t *b0_fsid,
+                                          const char *a0_path,
+                                          const char *afr_src,
+                                          bool a0_mounted,
+                                          bool a0_created,
+                                          bool a0_fsid_valid,
+                                          const fsid_t *a0_fsid,
+                                          const char *p0_path,
+                                          const char *patch_src,
+                                          bool p0_mounted,
+                                          bool p0_created,
+                                          bool p0_fsid_valid,
+                                          const fsid_t *p0_fsid,
+                                          const char *reason) {
+  if (sh_created && sh_path && sh_path[0] != '\0')
+    (void)arabi_rm_sh_rf(sh_path, 0u);
+  if (b0_mounted) {
+    arabi_unmount_nullfs_tag(title_id, ".b0", b0_path, base_src,
+                             b0_fsid_valid, b0_fsid, reason);
+    if (b0_created && rmdir(b0_path) != 0 && errno != ENOENT) {
+      arabi_ov_log("[UNMOUNT] %s rmdir(%s) errno=%d (%s)",
+                   title_id, b0_path, errno, strerror(errno));
+    }
+  }
+  if (a0_mounted) {
+    arabi_unmount_nullfs_tag(title_id, ".a0", a0_path, afr_src,
+                             a0_fsid_valid, a0_fsid, reason);
+    if (a0_created && rmdir(a0_path) != 0 && errno != ENOENT) {
+      arabi_ov_log("[UNMOUNT] %s rmdir(%s) errno=%d (%s)",
+                   title_id, a0_path, errno, strerror(errno));
+    }
+  }
+  if (p0_mounted) {
+    arabi_unmount_nullfs_tag(title_id, ".p0", p0_path, patch_src,
+                             p0_fsid_valid, p0_fsid, reason);
+    if (p0_created && rmdir(p0_path) != 0 && errno != ENOENT) {
+      arabi_ov_log("[UNMOUNT] %s rmdir(%s) errno=%d (%s)",
+                   title_id, p0_path, errno, strerror(errno));
+    }
+  }
+  arabi_ov_log_sync();
 }
 
 static bool arabi_activate_shadow_patch0_locked(arabi_session_t *s,
@@ -1019,18 +1145,34 @@ static bool arabi_activate_shadow_patch0_locked(arabi_session_t *s,
   if (strncmp(raw_from, "<above>:", 8u) != 0)
     return false;
   const char *patch_src = raw_from + 8u;
-  if (strncmp(patch_src, "/mnt/sandbox/pfsmnt/", 20u) != 0 ||
-      strstr(patch_src, "-patch0") == NULL)
+  if (strncmp(patch_src, "/mnt/sandbox/pfsmnt/", 20u) != 0)
+    return false;
+  const char *patch_tag = strstr(patch_src, "-patch0");
+  if (!patch_tag)
+    return false;
+
+  /* Derive base_app0 by replacing "-patch0" with "-app0". */
+  char base_src[MAX_PATH];
+  size_t prefix_len = (size_t)(patch_tag - patch_src);
+  int bn = snprintf(base_src, sizeof(base_src), "%.*s-app0%s",
+                    (int)prefix_len, patch_src, patch_tag + 7u);
+  if (bn <= 0 || (size_t)bn >= sizeof(base_src))
     return false;
 
   size_t app0_len = strlen(app0_path);
   if (app0_len < 6u || strcmp(app0_path + app0_len - 5u, "/app0") != 0)
     return false;
 
-  struct stat patch_st;
+  struct stat patch_st, base_st;
   if (stat(patch_src, &patch_st) != 0 || !S_ISDIR(patch_st.st_mode)) {
     arabi_ov_log("[SHADOW] %s patch0 source unavailable: %s errno=%d",
                  title_id, patch_src, errno);
+    arabi_ov_log_sync();
+    return false;
+  }
+  if (stat(base_src, &base_st) != 0 || !S_ISDIR(base_st.st_mode)) {
+    arabi_ov_log("[SHADOW] %s base_app0 source unavailable: %s errno=%d (%s)",
+                 title_id, base_src, errno, strerror(errno));
     arabi_ov_log_sync();
     return false;
   }
@@ -1038,15 +1180,18 @@ static bool arabi_activate_shadow_patch0_locked(arabi_session_t *s,
   char sandbox_root[MAX_PATH];
   char p0_path[MAX_PATH];
   char a0_path[MAX_PATH];
+  char b0_path[MAX_PATH];
   char sh_path[MAX_PATH];
   int srn = snprintf(sandbox_root, sizeof(sandbox_root), "%.*s",
                      (int)(app0_len - 5u), app0_path);
   int pn = snprintf(p0_path, sizeof(p0_path), "%s/.p0", sandbox_root);
   int an = snprintf(a0_path, sizeof(a0_path), "%s/.a0", sandbox_root);
+  int bpn = snprintf(b0_path, sizeof(b0_path), "%s/.b0", sandbox_root);
   int sn = snprintf(sh_path, sizeof(sh_path), "%s/.sh", sandbox_root);
   if (srn <= 0 || (size_t)srn >= sizeof(sandbox_root) ||
       pn <= 0 || (size_t)pn >= sizeof(p0_path) ||
       an <= 0 || (size_t)an >= sizeof(a0_path) ||
+      bpn <= 0 || (size_t)bpn >= sizeof(b0_path) ||
       sn <= 0 || (size_t)sn >= sizeof(sh_path))
     return false;
 
@@ -1062,239 +1207,137 @@ static bool arabi_activate_shadow_patch0_locked(arabi_session_t *s,
   }
   arabi_ov_log_sync();
 
-  bool orig_patch_ro = ((orig_sfs->f_flags & MNT_RDONLY) != 0);
-
-  /* Step 1: Create sibling .p0 and .a0 and mount both read-only via nullfs. */
-  bool p0_created = (mkdir(p0_path, 0755) == 0);
-  if (!p0_created && errno != EEXIST) {
-    arabi_ov_log("[SHADOW] %s mkdir(%s) failed: errno=%d (%s)",
-                 title_id, p0_path, errno, strerror(errno));
-    arabi_ov_log_sync();
-    return false;
-  }
-  arabi_ov_log("[SHADOW] %s mounting .p0 nullfs: %s -> %s (ro=1)",
-               title_id, patch_src, p0_path);
-  arabi_ov_log_sync();
-  int p0_err = 0;
-  if (try_nullfs_mount(patch_src, p0_path, true, &p0_err) != 0) {
-    arabi_ov_log("[SHADOW] %s .p0 nullfs mount failed: errno=%d (%s)",
-                 title_id, p0_err, strerror(p0_err));
-    if (p0_created)
-      (void)rmdir(p0_path);
-    arabi_ov_log_sync();
-    return false;
-  }
-  bool p0_fsid_valid = false;
-  fsid_t p0_fsid;
+  /* Step 1: Mount .p0, .a0, and .b0 as sibling read-only nullfs mounts. */
+  bool p0_created = false, p0_fsid_valid = false;
+  bool a0_created = false, a0_fsid_valid = false;
+  bool b0_created = false, b0_fsid_valid = false;
+  fsid_t p0_fsid, a0_fsid, b0_fsid;
   memset(&p0_fsid, 0, sizeof(p0_fsid));
-  struct statfs p0_fs;
-  memset(&p0_fs, 0, sizeof(p0_fs));
-  if (statfs(p0_path, &p0_fs) == 0 &&
-      strcmp(p0_fs.f_fstypename, "nullfs") == 0 &&
-      strcmp(p0_fs.f_mntonname, p0_path) == 0) {
-    p0_fsid = p0_fs.f_fsid;
-    p0_fsid_valid = true;
-  }
-
-  bool a0_created = (mkdir(a0_path, 0755) == 0);
-  if (!a0_created && errno != EEXIST) {
-    arabi_ov_log("[SHADOW] %s mkdir(%s) failed: errno=%d (%s)",
-                 title_id, a0_path, errno, strerror(errno));
-    arabi_unmount_nullfs(title_id, p0_path, patch_src, p0_fsid_valid,
-                         &p0_fsid, "a0 mkdir fail");
-    if (p0_created)
-      (void)rmdir(p0_path);
-    arabi_ov_log_sync();
-    return false;
-  }
-  arabi_ov_log("[SHADOW] %s mounting .a0 nullfs: %s -> %s (ro=1)",
-               title_id, upper_dir, a0_path);
-  arabi_ov_log_sync();
-  int a0_err = 0;
-  if (try_nullfs_mount(upper_dir, a0_path, true, &a0_err) != 0) {
-    arabi_ov_log("[SHADOW] %s .a0 nullfs mount failed: errno=%d (%s)",
-                 title_id, a0_err, strerror(a0_err));
-    if (a0_created)
-      (void)rmdir(a0_path);
-    arabi_unmount_nullfs(title_id, p0_path, patch_src, p0_fsid_valid,
-                         &p0_fsid, "a0 mount fail");
-    if (p0_created)
-      (void)rmdir(p0_path);
-    arabi_ov_log_sync();
-    return false;
-  }
-  bool a0_fsid_valid = false;
-  fsid_t a0_fsid;
   memset(&a0_fsid, 0, sizeof(a0_fsid));
-  struct statfs a0_fs;
-  memset(&a0_fs, 0, sizeof(a0_fs));
-  if (statfs(a0_path, &a0_fs) == 0 &&
-      strcmp(a0_fs.f_fstypename, "nullfs") == 0 &&
-      strcmp(a0_fs.f_mntonname, a0_path) == 0) {
-    a0_fsid = a0_fs.f_fsid;
-    a0_fsid_valid = true;
+  memset(&b0_fsid, 0, sizeof(b0_fsid));
+
+  if (!arabi_mount_sibling_ro(title_id, ".p0", patch_src, p0_path,
+                              &p0_created, &p0_fsid_valid, &p0_fsid)) {
+    return false;
+  }
+  if (!arabi_mount_sibling_ro(title_id, ".a0", upper_dir, a0_path,
+                              &a0_created, &a0_fsid_valid, &a0_fsid)) {
+    arabi_cleanup_shadow_siblings(title_id, NULL, false,
+                                  b0_path, base_src, false, false, false, &b0_fsid,
+                                  a0_path, upper_dir, false, false, false, &a0_fsid,
+                                  p0_path, patch_src, true, p0_created, p0_fsid_valid, &p0_fsid,
+                                  "a0 mount fail");
+    return false;
+  }
+  if (!arabi_mount_sibling_ro(title_id, ".b0", base_src, b0_path,
+                              &b0_created, &b0_fsid_valid, &b0_fsid)) {
+    arabi_cleanup_shadow_siblings(title_id, NULL, false,
+                                  b0_path, base_src, false, false, false, &b0_fsid,
+                                  a0_path, upper_dir, true, a0_created, a0_fsid_valid, &a0_fsid,
+                                  p0_path, patch_src, true, p0_created, p0_fsid_valid, &p0_fsid,
+                                  "b0 mount fail");
+    return false;
   }
 
-  /* Step 2: Rebuild /mnt/sandbox/<TID>_<digits>/.sh with real dirs (0755)
-   * and zero-copy relative symlinks to ../.a0/ (first) and ../.p0/. */
+  /* Step 2: Rebuild /.sh with 3 layers: .a0 (real dirs + symlinks),
+   * .p0 (real dirs + non-overridden symlinks), then .b0 (whole-dir symlinks
+   * for untouched dirs + missing files inside touched dirs). */
   (void)arabi_rm_sh_rf(sh_path, 0u);
   bool sh_created = (mkdir(sh_path, 0755) == 0);
   if (!sh_created && errno != EEXIST) {
     arabi_ov_log("[SHADOW] %s mkdir(%s) failed: errno=%d (%s)",
                  title_id, sh_path, errno, strerror(errno));
-    arabi_unmount_nullfs(title_id, a0_path, upper_dir, a0_fsid_valid,
-                         &a0_fsid, "sh mkdir fail");
-    if (a0_created)
-      (void)rmdir(a0_path);
-    arabi_unmount_nullfs(title_id, p0_path, patch_src, p0_fsid_valid,
-                         &p0_fsid, "sh mkdir fail");
-    if (p0_created)
-      (void)rmdir(p0_path);
-    arabi_ov_log_sync();
+    arabi_cleanup_shadow_siblings(title_id, NULL, false,
+                                  b0_path, base_src, true, b0_created, b0_fsid_valid, &b0_fsid,
+                                  a0_path, upper_dir, true, a0_created, a0_fsid_valid, &a0_fsid,
+                                  p0_path, patch_src, true, p0_created, p0_fsid_valid, &p0_fsid,
+                                  "sh mkdir fail");
     return false;
   }
 
-  size_t afr_links = 0, patch_links = 0, patch_overridden = 0;
+  size_t afr_links = 0, patch_links = 0, base_dir_links = 0, base_file_links = 0;
+  size_t patch_overridden = 0, base_overridden = 0;
   bool patch_has_eboot = false, patch_has_prx = false;
   bool built_ok =
       arabi_shadow_link_sibling(title_id, ".a0", a0_path, sh_path,
-                                "", 0u, true, false,
-                                &afr_links, NULL, NULL, NULL) &&
+                                "", 0u, true, false, false,
+                                &afr_links, NULL, NULL, NULL, NULL) &&
       arabi_shadow_link_sibling(title_id, ".p0", p0_path, sh_path,
-                                "", 0u, false, true,
-                                &patch_links, &patch_overridden,
-                                &patch_has_eboot, &patch_has_prx);
-  arabi_ov_log("[SHADOW] %s built=%d afr_links=%zu patch_links=%zu overridden=%zu patch_eboot=%d patch_prx=%d",
-               title_id, built_ok ? 1 : 0, afr_links,
-               patch_links, patch_overridden,
+                                "", 0u, false, true, false,
+                                &patch_links, NULL, &patch_overridden,
+                                &patch_has_eboot, &patch_has_prx) &&
+      arabi_shadow_link_sibling(title_id, ".b0", b0_path, sh_path,
+                                "", 0u, false, true, true,
+                                &base_file_links, &base_dir_links,
+                                &base_overridden, NULL, NULL);
+  arabi_ov_log("[SHADOW] %s built=%d afr=%zu p0=%zu b0_dirs=%zu b0_files=%zu ov_p0=%zu ov_b0=%zu p0_eboot=%d p0_prx=%d",
+               title_id, built_ok ? 1 : 0, afr_links, patch_links,
+               base_dir_links, base_file_links,
+               patch_overridden, base_overridden,
                patch_has_eboot ? 1 : 0, patch_has_prx ? 1 : 0);
   arabi_ov_log_sync();
 
   if (!built_ok || afr_links == 0) {
-    (void)arabi_rm_sh_rf(sh_path, 0u);
-    arabi_unmount_nullfs(title_id, a0_path, upper_dir, a0_fsid_valid,
-                         &a0_fsid, "sh build fail");
-    if (a0_created)
-      (void)rmdir(a0_path);
-    arabi_unmount_nullfs(title_id, p0_path, patch_src, p0_fsid_valid,
-                         &p0_fsid, "sh build fail");
-    if (p0_created)
-      (void)rmdir(p0_path);
-    arabi_ov_log_sync();
+    arabi_cleanup_shadow_siblings(title_id, sh_path, sh_created,
+                                  b0_path, base_src, true, b0_created, b0_fsid_valid, &b0_fsid,
+                                  a0_path, upper_dir, true, a0_created, a0_fsid_valid, &a0_fsid,
+                                  p0_path, patch_src, true, p0_created, p0_fsid_valid, &p0_fsid,
+                                  "sh build fail");
     return false;
   }
 
-  /* Step 3: Unmount original patch0 unionfs from app0 (NO MNT_FORCE). */
-  arabi_ov_log("[SHADOW] %s unmounting original patch0 unionfs from %s",
-               title_id, app0_path);
+  /* Step 3: Mount nullfs(/.sh) DIRECTLY over app0 (NO unmount(app0), NO nested unionfs). */
+  arabi_ov_log("[SHADOW] %s mounting .sh nullfs over app0 (no unmount): %s -> %s (ro=1)",
+               title_id, sh_path, app0_path);
   arabi_ov_log_sync();
-  errno = 0;
-  if (unmount(app0_path, 0) != 0) {
-    int ue = errno;
-    arabi_ov_log("[SHADOW] %s SAFE SKIP: unmount(app0) failed: errno=%d (%s)",
-                 title_id, ue, strerror(ue));
-    (void)arabi_rm_sh_rf(sh_path, 0u);
-    arabi_unmount_nullfs(title_id, a0_path, upper_dir, a0_fsid_valid,
-                         &a0_fsid, "app0 unmount fail");
-    if (a0_created)
-      (void)rmdir(a0_path);
-    arabi_unmount_nullfs(title_id, p0_path, patch_src, p0_fsid_valid,
-                         &p0_fsid, "app0 unmount fail");
-    if (p0_created)
-      (void)rmdir(p0_path);
-    arabi_ov_log_sync();
-    return false;
-  }
-
-  /* Confirm app0 is no longer unionfs/nsfs (returned to base_app0). */
-  struct statfs base_fs;
-  memset(&base_fs, 0, sizeof(base_fs));
-  if (statfs(app0_path, &base_fs) != 0 ||
-      strcmp(base_fs.f_fstypename, "unionfs") == 0 ||
-      strcmp(base_fs.f_fstypename, "nsfs") == 0) {
-    arabi_ov_log("[SHADOW] %s SAFE SKIP: unexpected base_fs=%s after unmount (errno=%d)",
-                 title_id, base_fs.f_fstypename, errno);
-    arabi_ov_log_sync();
-    if (base_fs.f_fstypename[0] &&
-        strcmp(base_fs.f_fstypename, "unionfs") != 0 &&
-        strcmp(base_fs.f_fstypename, "nsfs") != 0) {
-      int rb_err = 0;
-      (void)try_unionfs_mount(patch_src, app0_path, orig_patch_ro, &rb_err);
-    }
-    (void)arabi_rm_sh_rf(sh_path, 0u);
-    arabi_unmount_nullfs(title_id, a0_path, upper_dir, a0_fsid_valid,
-                         &a0_fsid, "unexpected base_fs");
-    if (a0_created)
-      (void)rmdir(a0_path);
-    arabi_unmount_nullfs(title_id, p0_path, patch_src, p0_fsid_valid,
-                         &p0_fsid, "unexpected base_fs");
-    if (p0_created)
-      (void)rmdir(p0_path);
-    arabi_ov_log_sync();
-    return false;
-  }
-  bool base_ro = ((base_fs.f_flags & MNT_RDONLY) != 0);
-  arabi_ov_log("[SHADOW] %s base_app0 ready: fs=%s from=%s flags=0x%llx ro=%d",
-               title_id, base_fs.f_fstypename, base_fs.f_mntfromname,
-               (unsigned long long)base_fs.f_flags, base_ro ? 1 : 0);
-  arabi_ov_log_sync();
-
-  /* Step 4: Mount single flat unionfs (/.sh) over base_app0. */
   int nm_err = 0;
-  if (try_unionfs_mount(sh_path, app0_path, base_ro, &nm_err) != 0) {
-    arabi_ov_log("[SHADOW] %s .sh unionfs FAILED: errno=%d (%s); rolling back patch0",
+  if (try_nullfs_mount(sh_path, app0_path, true, &nm_err) != 0) {
+    arabi_ov_log("[SHADOW] %s SAFE SKIP: nullfs(.sh -> app0) failed: errno=%d (%s)",
                  title_id, nm_err, strerror(nm_err));
-    arabi_ov_log_sync();
-    int rb_err = 0;
-    if (try_unionfs_mount(patch_src, app0_path, orig_patch_ro, &rb_err) == 0) {
-      arabi_ov_log("[SHADOW] %s rollback patch0 OK", title_id);
-    } else {
-      arabi_ov_log("[SHADOW] %s rollback patch0 FAILED: errno=%d (%s)",
-                   title_id, rb_err, strerror(rb_err));
-    }
-    arabi_ov_log_sync();
-    (void)arabi_rm_sh_rf(sh_path, 0u);
-    arabi_unmount_nullfs(title_id, a0_path, upper_dir, a0_fsid_valid,
-                         &a0_fsid, "sh mount rollback");
-    if (a0_created)
-      (void)rmdir(a0_path);
-    arabi_unmount_nullfs(title_id, p0_path, patch_src, p0_fsid_valid,
-                         &p0_fsid, "sh mount rollback");
-    if (p0_created)
-      (void)rmdir(p0_path);
-    arabi_ov_log_sync();
+    arabi_cleanup_shadow_siblings(title_id, sh_path, sh_created,
+                                  b0_path, base_src, true, b0_created, b0_fsid_valid, &b0_fsid,
+                                  a0_path, upper_dir, true, a0_created, a0_fsid_valid, &a0_fsid,
+                                  p0_path, patch_src, true, p0_created, p0_fsid_valid, &p0_fsid,
+                                  "app0 nullfs fail");
     return false;
   }
 
-  /* Record full session state for strict LIFO restoration at NOTE_EXIT. */
+  /* Record full session state for strict LIFO teardown at NOTE_EXIT. */
   memset(s, 0, sizeof(*s));
   s->active = true;
   s->mode = ARABI_MODE_UNIONFS_SHADOW;
   (void)strlcpy(s->title_id, title_id, sizeof(s->title_id));
   (void)strlcpy(s->mount_point, app0_path, sizeof(s->mount_point));
   (void)strlcpy(s->upper_dir, sh_path, sizeof(s->upper_dir));
-  (void)strlcpy(s->orig_patch_from, patch_src, sizeof(s->orig_patch_from));
-  s->orig_patch_ro = orig_patch_ro;
   (void)strlcpy(s->afr_src, upper_dir, sizeof(s->afr_src));
   (void)strlcpy(s->a0_mount_point, a0_path, sizeof(s->a0_mount_point));
   s->a0_created_dir = a0_created;
   s->a0_fsid = a0_fsid;
   s->a0_fsid_valid = a0_fsid_valid;
+  (void)strlcpy(s->orig_patch_from, patch_src, sizeof(s->orig_patch_from));
   (void)strlcpy(s->p0_mount_point, p0_path, sizeof(s->p0_mount_point));
   s->p0_created_dir = p0_created;
   s->p0_fsid = p0_fsid;
   s->p0_fsid_valid = p0_fsid_valid;
+  (void)strlcpy(s->base_src, base_src, sizeof(s->base_src));
+  (void)strlcpy(s->b0_mount_point, b0_path, sizeof(s->b0_mount_point));
+  s->b0_created_dir = b0_created;
+  s->b0_fsid = b0_fsid;
+  s->b0_fsid_valid = b0_fsid_valid;
   s->sh_created_dir = sh_created;
 
   struct statfs post_fs;
   memset(&post_fs, 0, sizeof(post_fs));
   if (statfs(app0_path, &post_fs) == 0 &&
-      arabi_is_our_unionfs_top(&post_fs, app0_path, sh_path)) {
+      strcmp(post_fs.f_fstypename, "nullfs") == 0 &&
+      strcmp(post_fs.f_mntonname, app0_path) == 0 &&
+      strcmp(post_fs.f_mntfromname, sh_path) == 0) {
     s->unionfs_fsid = post_fs.f_fsid;
     s->unionfs_fsid_valid = true;
   }
-  arabi_ov_log("[ACTIVATE] %s SHADOW UNIONFS OK: %s -> %s (a0=%s p0=%s)",
-               title_id, sh_path, app0_path, a0_path, p0_path);
+  arabi_ov_log("[ACTIVATE] %s SHADOW NULLFS OK: %s -> %s (a0=%s p0=%s b0=%s flags=0x%llx)",
+               title_id, sh_path, app0_path, a0_path, p0_path, b0_path,
+               (unsigned long long)post_fs.f_flags);
   arabi_ov_log_sync();
   return true;
 }
