@@ -1,0 +1,61 @@
+name: Build Arabi Overlay + Hub 137 (arabi_overlay_hub.elf)
+
+on:
+  push:
+    paths:
+      - "arabi_overlay_hub/**"
+      - ".github/workflows/build_arabi_overlay_hub.yml"
+  workflow_dispatch:
+
+jobs:
+  build-arabi-overlay-hub:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang & lld
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
+
+      - name: Download ps5-payload-sdk (Authenticated)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/ps5sdk
+          SDK_URL=$(curl -s -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/ps5-payload-dev/sdk/releases/latest \
+            | python3 -c "import sys,json; assets=json.load(sys.stdin)['assets']; print(next(a['browser_download_url'] for a in assets if a['name'].endswith('.tar.gz') or a['name'].endswith('.zip')))")
+          curl -L "$SDK_URL" -o /tmp/sdk_pkg
+          tar -xzf /tmp/sdk_pkg -C /tmp/ps5sdk --strip-components=1 || unzip -o /tmp/sdk_pkg -d /tmp/ps5sdk
+
+      - name: Build BearSSL (static libbearssl.a for PS5 5.50)
+        run: |
+          SDK_DIR=$(dirname $(dirname $(find /tmp/ps5sdk -name prospero.mk | head -n 1)))
+          echo "SDK_DIR=$SDK_DIR"
+          rm -rf /tmp/bearssl && mkdir -p /tmp/bearssl/obj
+          (curl -fsSL "https://www.bearssl.org/bearssl-0.6.tar.gz" -o /tmp/bearssl/b.tgz || \
+           curl -fsSL "https://github.com/pornin/BearSSL/archive/refs/tags/v0.6.tar.gz" -o /tmp/bearssl/b.tgz)
+          tar -xzf /tmp/bearssl/b.tgz -C /tmp/bearssl --strip-components=1
+          PS5_CC="$(find "$SDK_DIR/bin" -name 'prospero-clang' | head -n 1)"
+          PS5_AR="$(find "$SDK_DIR/bin" -name 'prospero-ar' -o -name 'llvm-ar' | head -n 1)"
+          if [ -z "$PS5_AR" ]; then PS5_AR="$(command -v llvm-ar || command -v ar)"; fi
+          echo "Using CC=$PS5_CC AR=$PS5_AR"
+          find /tmp/bearssl/src -name '*.c' | sort | xargs -P$(nproc) -I{} sh -c '
+            f="$1"
+            obj="/tmp/bearssl/obj/$(echo "$f" | sed "s|/|_|g").o"
+            "$2" -fPIC -O2 -I/tmp/bearssl/inc -I/tmp/bearssl/src -c "$f" -o "$obj"
+          ' _ {} "$PS5_CC"
+          "$PS5_AR" rcs /tmp/bearssl/libbearssl.a /tmp/bearssl/obj/*.o
+          ls -lh /tmp/bearssl/libbearssl.a
+
+      - name: Compile arabi_overlay_hub.elf for PS5 5.50
+        run: |
+          SDK_DIR=$(dirname $(dirname $(find /tmp/ps5sdk -name prospero.mk | head -n 1)))
+          echo "SDK_DIR=$SDK_DIR"
+          make -C arabi_overlay_hub PS5_PAYLOAD_SDK="$SDK_DIR" BEARSSL_DIR="/tmp/bearssl"
+          ls -lh arabi_overlay_hub/arabi_overlay_hub.elf
+          sha256sum arabi_overlay_hub/arabi_overlay_hub.elf
+
+      - name: Upload arabi_overlay_hub.elf Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: arabi-overlay-hub-elf
+          path: arabi_overlay_hub/arabi_overlay_hub.elf
