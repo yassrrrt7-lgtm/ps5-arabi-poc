@@ -290,7 +290,7 @@ int main(void) {
     /* 2. Check /dev/nsfsctl existence and openability (no ioctls!) */
     check_nsfsctl();
 
-    /* 3. Find active /mnt/sandbox/CUSA08519_*/app0 (never touching pfsmnt) */
+    /* 3. Find active /mnt/sandbox/CUSA08519_<digits>/app0 (never touching pfsmnt) */
     char app0_path[MAX_PATH_LEN];
     if (!find_active_app0(TARGET_TITLE_ID, app0_path)) {
         probe_log("[RESULT] ABORTED: active sandbox app0 not found");
