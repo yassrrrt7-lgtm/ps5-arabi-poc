@@ -1,0 +1,41 @@
+name: Build App0 Overlay Probe (app0_overlay_probe.elf)
+
+on:
+  push:
+    paths:
+      - "app0_overlay_probe/**"
+      - ".github/workflows/build_app0_overlay_probe.yml"
+  workflow_dispatch:
+
+jobs:
+  build-app0-overlay-probe:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install clang & lld
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq clang lld
+
+      - name: Download ps5-payload-sdk (Authenticated)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p /tmp/ps5sdk
+          SDK_URL=$(curl -s -H "Authorization: Bearer $GH_TOKEN" https://api.github.com/repos/ps5-payload-dev/sdk/releases/latest \
+            | python3 -c "import sys,json; assets=json.load(sys.stdin)['assets']; print(next(a['browser_download_url'] for a in assets if a['name'].endswith('.tar.gz') or a['name'].endswith('.zip')))")
+          curl -L "$SDK_URL" -o /tmp/sdk_pkg
+          tar -xzf /tmp/sdk_pkg -C /tmp/ps5sdk --strip-components=1 || unzip -o /tmp/sdk_pkg -d /tmp/ps5sdk
+
+      - name: Compile app0_overlay_probe.elf for PS5 5.50
+        run: |
+          SDK_DIR=$(dirname $(dirname $(find /tmp/ps5sdk -name prospero.mk | head -n 1)))
+          echo "SDK_DIR=$SDK_DIR"
+          make -C app0_overlay_probe PS5_PAYLOAD_SDK="$SDK_DIR"
+          ls -lh app0_overlay_probe/app0_overlay_probe.elf
+          sha256sum app0_overlay_probe/app0_overlay_probe.elf
+
+      - name: Upload app0_overlay_probe.elf Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: app0-overlay-probe-elf
+          path: app0_overlay_probe/app0_overlay_probe.elf
