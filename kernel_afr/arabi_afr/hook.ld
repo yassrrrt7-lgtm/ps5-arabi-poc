@@ -18,5 +18,17 @@ SECTIONS {
         *(.comment)
         *(.eh_frame*)
         *(.note*)
+        *(.got)
+        *(.got.plt)
+        *(.got.*)
+        *(.plt)
+        *(.plt.*)
+        *(.rela*)
+        *(.rel.*)
+        *(.dynamic)
+        *(.dynsym)
+        *(.dynstr)
+        *(.gnu.hash)
+        *(.hash)
     }
 }
