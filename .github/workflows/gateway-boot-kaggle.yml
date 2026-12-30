@@ -16,7 +16,7 @@ on:
 
 concurrency:
   group: ps5-arabi-cloudshell
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event.action == 'stop-studio' || github.event.inputs.action == 'stop' }}
 
 jobs:
   cloudshell-control:
@@ -595,7 +595,7 @@ jobs:
                       start_new_session=True,
                   )
 
-              for _ in range(35):
+              for _ in range(75):
                   p = find_open_port([3000, 8080, 8000, 5000, 7860])
                   if p:
                       print("Native PS5 Arabi Studio listening on port:", p, flush=True)
