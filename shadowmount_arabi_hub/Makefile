@@ -3,6 +3,8 @@ include $(PS5_PAYLOAD_SDK)/toolchain/prospero.mk
 
 VERSION_TAG := $(shell git describe --abbrev=6 --dirty --always --tags 2>/dev/null || echo unknown)
 BUILD_TIME := $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+SELF_REV := $(shell git rev-list --count HEAD 2>/dev/null || echo 1)
+SELF_GIT := $(shell git rev-parse --short=7 HEAD 2>/dev/null || echo unknown)
 
 # Compiler and dependency flags
 HOMEBREW_ROOT := $(PS5_PAYLOAD_SDK)/target/user/homebrew
@@ -83,6 +85,8 @@ src/sm_api_service.o src/sm_icon_thumb.o src/sm_gameinfo.o src/sm_pkg.o: CFLAGS 
 src/sm_smb.o src/sm_vfs.o: CFLAGS += $(HOMEBREW_CFLAGS)
 src/main.o src/sm_image_index.o: CFLAGS += -DSHADOWMOUNT_BUILD_TIME=\"$(BUILD_TIME)\"
 src/main.o src/sm_image_index.o: FORCE
+src/sm_arabi_self_update.o: CFLAGS += -DSM_ARABI_SELF_REV=$(SELF_REV) -DSM_ARABI_SELF_GIT=\"$(SELF_GIT)\"
+src/sm_arabi_self_update.o: FORCE
 
 src/sm_l10n.o: $(L10N_CATALOGS)
 src/sm_ampr_updater.o: src/sm_ampr_ca.inc

@@ -24,6 +24,9 @@
 
 #include "sm_arabi_hub137.h"
 #include "sm_arabi_overlay.h"
+#include "sm_arabi_self_update.h"
+#include "sm_game_lifecycle.h"
+#include "sm_runtime.h"
 
 #ifndef ARABI_HUB_VERSION
 #define ARABI_HUB_VERSION "v8.1-afr"
@@ -1820,6 +1823,99 @@ static void *hub_bridge_thread(void *arg) {
         if (sb.len > 0) hub_send_all(sock, sb.data, sb.len);
         free(sb.data);
 
+      } else if (strcmp(cmd, "SELF_UPDATE") == 0) {
+        long long off = hub_json_ll(line, "offset", 0);
+        long long blen = hub_json_ll(line, "bin_len", 0);
+        long long is_final = hub_json_ll(line, "final", 0);
+        long long exp_size = hub_json_ll(line, "size", 0);
+        char exp_sha[96] = "";
+        hub_json_str(line, "sha256", exp_sha, sizeof(exp_sha));
+        if (blen < 0) blen = 0;
+        if (blen > HUB_CHUNK_BUF_SIZE) blen = HUB_CHUNK_BUF_SIZE;
+
+        if (blen > 0 && hub_recv_exact(sock, io_buf, (size_t)blen) != 0)
+          break;
+
+        int ok = 0;
+        long long written_size = 0;
+        if (off >= 0) {
+          int flags = O_WRONLY | O_CREAT | (off == 0 ? O_TRUNC : 0);
+          int ufd = open(SM_ARABI_STAGING_ELF_PATH, flags, 0644);
+          if (ufd >= 0) {
+            if (blen == 0 ||
+                hub_pwrite_all(ufd, io_buf, (size_t)blen, (off_t)off) == 0) {
+              ok = 1;
+              written_size = off + blen;
+            }
+            if (ok && is_final)
+              (void)fsync(ufd);
+            close(ufd);
+          }
+        }
+        if (!ok) {
+          (void)unlink(SM_ARABI_STAGING_ELF_PATH);
+          const char *e = "{\"ok\":false,\"error\":\"write_failed\"}\n";
+          hub_send_all(sock, e, strlen(e));
+        } else if (!is_final) {
+          char resp[160];
+          snprintf(resp, sizeof(resp),
+                   "{\"ok\":true,\"written_size\":%lld}\n", written_size);
+          hub_send_all(sock, resp, strlen(resp));
+        } else {
+          long long verified_size = 0;
+          char sha_hex[65] = "";
+          const char *err_msg = "invalid_elf";
+          if (sm_arabi_self_update_save_latest(SM_ARABI_STAGING_ELF_PATH,
+                                               exp_sha, exp_size,
+                                               &verified_size, sha_hex,
+                                               &err_msg) != 0) {
+            (void)unlink(SM_ARABI_STAGING_ELF_PATH);
+            char resp[256];
+            snprintf(resp, sizeof(resp),
+                     "{\"ok\":false,\"error\":\"%s\"}\n",
+                     err_msg ? err_msg : "self_update_verify_failed");
+            hub_send_all(sock, resp, strlen(resp));
+          } else {
+            sm_arabi_overlay_status_t ost;
+            sm_arabi_overlay_get_status(&ost, NULL);
+            bool game_busy = (ost.active_sessions > 0 || ost.bound_pid > 0 ||
+                              sm_game_lifecycle_has_active_game());
+            if (game_busy) {
+              hub_log("[SELF_UPDATE] saved for next boot (size=%lld sha256=%s)",
+                      verified_size, sha_hex);
+              char resp[320];
+              snprintf(resp, sizeof(resp),
+                       "{\"ok\":true,\"written_size\":%lld,\"sha256\":\"%s\","
+                       "\"reloading\":false,\"saved_for_next_boot\":true,"
+                       "\"status\":\"saved_for_next_boot\"}\n",
+                       verified_size, sha_hex);
+              hub_send_all(sock, resp, strlen(resp));
+            } else {
+              hub_log("[SELF_UPDATE] verified (size=%lld sha256=%s); arming clean reload",
+                      verified_size, sha_hex);
+              sm_arabi_self_update_arm_reload(sha_hex);
+              char resp[320];
+              snprintf(resp, sizeof(resp),
+                       "{\"ok\":true,\"written_size\":%lld,\"sha256\":\"%s\","
+                       "\"reloading\":true,\"old_pid\":%d,"
+                       "\"status\":\"reloading\"}\n",
+                       verified_size, sha_hex, (int)getpid());
+              (void)hub_send_all(sock, resp, strlen(resp));
+              pthread_mutex_lock(&g_hub_sock_lock);
+              g_hub_active_sock = -1;
+              pthread_mutex_unlock(&g_hub_sock_lock);
+              (void)shutdown(sock, SHUT_RDWR);
+              close(sock);
+              sock = -1;
+              /* Trigger full clean shutdown in main(); elfldr handoff runs
+               * only after ShellCore hooks, port 10101, and threads exit. */
+              atomic_store_explicit(&g_hub_stop, true, memory_order_release);
+              request_shutdown_stop("SELF_UPDATE reload");
+              break;
+            }
+          }
+        }
+
       } else {
         hub_log("[BRIDGE] ignored legacy/unsupported cmd=%s", cmd);
         const char *e =
@@ -1831,7 +1927,8 @@ static void *hub_bridge_thread(void *arg) {
     pthread_mutex_lock(&g_hub_sock_lock);
     g_hub_active_sock = -1;
     pthread_mutex_unlock(&g_hub_sock_lock);
-    close(sock);
+    if (sock >= 0)
+      close(sock);
     if (!hub_should_stop()) {
       hub_log("[BRIDGE] disconnected; reconnecting in 3s");
       hub_sleep_ms(3000);

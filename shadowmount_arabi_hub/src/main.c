@@ -13,6 +13,7 @@
 #include "sm_api_service.h"
 #include "sm_arabi_hub137.h"
 #include "sm_arabi_overlay.h"
+#include "sm_arabi_self_update.h"
 #include "sm_types.h"
 #include "sm_log.h"
 #include "sm_shellcore_flags.h"
@@ -552,6 +553,9 @@ static void stop_conflicting_backpork(void) {
 }
 
 int main(void) {
+  /* Offline Auto-Chain: must run BEFORE any ShadowMount+/ShellCore/port init. */
+  sm_arabi_self_update_try_boot_latest();
+
   bool restarted_previous_instance = false;
   pid_t existing_pid = 0;
 
@@ -737,5 +741,8 @@ shutdown:
 
   sm_log_shutdown();
   sceUserServiceTerminate();
+  /* If SELF_UPDATE requested a live reload, hand off to elfldr (127.0.0.1:9021)
+   * ONLY after all hooks, sockets, ports, and worker threads are torn down. */
+  sm_arabi_self_update_exec_pending();
   return 0;
 }
