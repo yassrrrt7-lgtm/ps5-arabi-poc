@@ -1,0 +1,153 @@
+name: Build ShadowMount+ Arabi + Hub 137 (shadowmount_arabi_hub.elf)
+
+on:
+  push:
+    paths:
+      - "shadowmount_arabi_hub/**"
+      - ".github/workflows/build_shadowmount_arabi_hub.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Checkout pacbrew-repo
+        uses: actions/checkout@v4
+        with:
+          repository: ps5-payload-dev/pacbrew-repo
+          path: pacbrew-repo
+
+      - name: Checkout SDK stubs
+        uses: actions/checkout@v4
+        with:
+          repository: ps5-payload-dev/sdk
+          path: ps5-sdk
+
+      - name: Setup build environment
+        run: |
+          sudo apt update
+          sudo apt install -y \
+            autoconf \
+            automake \
+            build-essential \
+            clang-18 \
+            cmake \
+            curl \
+            git \
+            libarchive-tools \
+            libtool \
+            lld-18 \
+            makepkg \
+            meson \
+            nasm \
+            pacman-package-manager \
+            patch \
+            pkg-config \
+            python3 \
+            python3-yaml \
+            xxd \
+            zip
+
+      - name: Configure pacman for locally built packages
+        run: |
+          sudo install -d -m 755 /var/lib/pacman/local /var/cache/pacman/pkg
+          sudo tee /etc/pacman.conf > /dev/null <<'EOF'
+          [options]
+          Architecture = auto
+          SigLevel = Required DatabaseOptional
+          LocalFileSigLevel = Optional
+          EOF
+
+      - name: Build PS5 payload SDK
+        working-directory: pacbrew-repo/sdk
+        run: |
+          makepkg -c -f
+          sudo pacman --noconfirm -U ./ps5-payload-*.pkg.tar.gz
+
+      - name: Build PS5 openlibm package
+        working-directory: pacbrew-repo/openlibm
+        run: |
+          makepkg -c -f
+          sudo pacman --noconfirm -U ./ps5-payload-*.pkg.tar.gz
+
+      - name: Build patched PS5 json-c
+        working-directory: shadowmount_arabi_hub
+        run: |
+          make json-c
+
+      - name: Build PS5 zlib package
+        working-directory: pacbrew-repo/zlib
+        run: |
+          makepkg -c -f
+          sudo pacman --noconfirm -U ./ps5-payload-*.pkg.tar.gz
+
+      - name: Build PS5 libpng package
+        working-directory: pacbrew-repo/libpng
+        run: |
+          makepkg -c -f
+          sudo pacman --noconfirm -U ./ps5-payload-*.pkg.tar.gz
+
+      - name: Build PS5 libmicrohttpd package
+        working-directory: pacbrew-repo/libmicrohttpd
+        run: |
+          makepkg -c -f
+          sudo pacman --noconfirm -U ./ps5-payload-*.pkg.tar.gz
+
+      - name: Build PS5 libjpeg-turbo package
+        working-directory: pacbrew-repo/libjpeg-turbo
+        run: |
+          makepkg -c -f
+          sudo pacman --noconfirm -U ./ps5-payload-*.pkg.tar.gz
+
+      - name: Build PS5 sqlite package
+        working-directory: pacbrew-repo/sqlite
+        run: |
+          makepkg -c -f
+          sudo pacman --noconfirm -U ./ps5-payload-*.pkg.tar.gz
+
+      - name: Build PS5 libsmb2 package
+        working-directory: pacbrew-repo/libsmb2
+        run: |
+          makepkg -c -f
+          sudo pacman --noconfirm -U ./ps5-payload-*.pkg.tar.gz
+
+      - name: Build BearSSL (static libbearssl.a for PS5 5.50)
+        run: |
+          rm -rf /tmp/bearssl && mkdir -p /tmp/bearssl/obj
+          (curl -fsSL "https://www.bearssl.org/bearssl-0.6.tar.gz" -o /tmp/bearssl/b.tgz || \
+           curl -fsSL "https://github.com/pornin/BearSSL/archive/refs/tags/v0.6.tar.gz" -o /tmp/bearssl/b.tgz)
+          tar -xzf /tmp/bearssl/b.tgz -C /tmp/bearssl --strip-components=1
+          PS5_CC="/opt/ps5-payload-sdk/bin/prospero-clang"
+          PS5_AR="$(find /opt/ps5-payload-sdk/bin -name 'prospero-ar' -o -name 'llvm-ar' | head -n 1)"
+          if [ -z "$PS5_AR" ]; then PS5_AR="$(command -v llvm-ar || command -v ar)"; fi
+          echo "Using CC=$PS5_CC AR=$PS5_AR"
+          find /tmp/bearssl/src -name '*.c' | sort | xargs -P$(nproc) -I{} sh -c '
+            f="$1"
+            obj="/tmp/bearssl/obj/$(echo "$f" | sed "s|/|_|g").o"
+            "$2" -fPIC -O2 -I/tmp/bearssl/inc -I/tmp/bearssl/src -c "$f" -o "$obj"
+          ' _ {} "$PS5_CC"
+          "$PS5_AR" rcs /tmp/bearssl/libbearssl.a /tmp/bearssl/obj/*.o
+          ls -lh /tmp/bearssl/libbearssl.a
+
+      - name: Build shadowmount_arabi_hub.elf
+        working-directory: shadowmount_arabi_hub
+        run: |
+          make clean
+          make -j4 all PS5_SCE_STUBS_DIR="$GITHUB_WORKSPACE/ps5-sdk/sce_stubs" BEARSSL_DIR="/tmp/bearssl"
+          ls -lh shadowmount_arabi_hub.elf
+          sha256sum shadowmount_arabi_hub.elf
+
+      - name: Upload shadowmount_arabi_hub.elf Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: shadowmount-arabi-hub-elf
+          path: shadowmount_arabi_hub/shadowmount_arabi_hub.elf
+          if-no-files-found: error
