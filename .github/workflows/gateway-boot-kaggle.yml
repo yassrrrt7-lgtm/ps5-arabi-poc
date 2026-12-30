@@ -124,14 +124,17 @@ jobs:
                   headers={
                       "Authorization": f"Bearer {GATEWAY_PASS}",
                       "Content-Type": "application/json",
-                      "User-Agent": "CloudShell-Super-Controller"
+                      "User-Agent": "CloudShell-Super-Controller/1.0"
                   },
                   method="POST"
               )
               try:
-                  urllib.request.urlopen(req, timeout=15)
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      print(f"Gateway update ({status}): HTTP {resp.status}", flush=True)
+                      return 200 <= resp.status < 300
               except Exception as e:
                   print("Gateway update warning:", e, flush=True)
+                  return False
 
           def cs_ssh(command, check=True, pty=False):
               cmd = ["gcloud", "cloud-shell", "ssh", "--authorize-session", "--quiet"]
@@ -209,7 +212,6 @@ jobs:
           with open("/tmp/arabi_env.json", "w") as f:
               json.dump(env_payload, f)
 
-          # ملف الإقلاع الرسمي في Cloud Shell (يعمل تلقائياً بصلاحية root عند كل تشغيل)
           customize_sh = textwrap.dedent(r'''
           #!/bin/bash
           export DEBIAN_FRONTEND=noninteractive
@@ -229,12 +231,12 @@ jobs:
           done
           ''').lstrip("\n")
 
-          # محرك التشغيل الدائم + مزامنة Drive (ملفات الألعاب + الكاش + محادثات chats.db بأمان SQLite)
           daemon_code = textwrap.dedent(r'''
-          import base64, io, json, os, re, shutil, signal, socket, sqlite3, subprocess, sys, tarfile, threading, time, urllib.request, zipfile
+          import base64, hashlib, io, json, os, re, shutil, signal, socket, sqlite3, subprocess, sys, tarfile, threading, time, urllib.request, zipfile
 
           GATEWAY_URL = "https://ps5-arabic.hghh64843.workers.dev/api/update"
           REPO_SLUG = "yassrrrt7-lgtm/ps5-arabi-poc"
+          STUDIO_PORT = 3000
           HOME = os.path.expanduser("~")
           ENV_FILE = os.path.join(HOME, ".arabi_env.json")
           WORK_DIR = os.path.join(HOME, "ps5-arabi-poc")
@@ -276,14 +278,54 @@ jobs:
                   headers={
                       "Authorization": f"Bearer {GATEWAY_PASS}",
                       "Content-Type": "application/json",
-                      "User-Agent": "CloudShell-Arabi-Daemon"
+                      "User-Agent": "CloudShell-Arabi-Daemon/1.0"
                   },
                   method="POST"
               )
               try:
-                  urllib.request.urlopen(req, timeout=15)
+                  with urllib.request.urlopen(req, timeout=15) as resp:
+                      print(f"Gateway update ({status}): HTTP {resp.status}", flush=True)
+                      return 200 <= resp.status < 300
               except Exception as e:
                   print("Gateway update error:", e, flush=True)
+                  return False
+
+          def is_local_health_ok():
+              try:
+                  req = urllib.request.Request(
+                      f"http://127.0.0.1:{STUDIO_PORT}/health",
+                      headers={"User-Agent": "PS5-Arabi-LocalHealth/1.0"},
+                  )
+                  with urllib.request.urlopen(req, timeout=2.5) as resp:
+                      if resp.status != 200:
+                          return False
+                      data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                      return bool(data.get("ok"))
+              except Exception:
+                  return False
+
+          def is_public_health_ok(tunnel_url):
+              if not tunnel_url:
+                  return False
+              try:
+                  req = urllib.request.Request(
+                      f"{tunnel_url.rstrip('/')}/health",
+                      headers={"User-Agent": "PS5-Arabi-PublicHealth/1.0"},
+                  )
+                  with urllib.request.urlopen(req, timeout=5.0) as resp:
+                      if resp.status != 200:
+                          return False
+                      data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                      return bool(data.get("ok"))
+              except Exception:
+                  return False
+
+          def is_port_in_use(port):
+              try:
+                  with socket.create_connection(("127.0.0.1", port), timeout=0.5):
+                      return True
+              except OSError:
+                  return False
 
           def ensure_system_env():
               cs_dir = os.path.join(HOME, ".cloudshell")
@@ -545,34 +587,55 @@ jobs:
               py_bin = os.path.join(VENV_DIR, "bin", "python")
               if not os.path.isfile(py_bin):
                   subprocess.run([sys.executable, "-m", "venv", VENV_DIR], check=False)
+
+              req_files = [
+                  os.path.join(WORK_DIR, "requirements.txt"),
+                  os.path.join(WORK_DIR, "studio", "requirements.txt"),
+              ]
+              h = hashlib.sha256()
+              for rf in req_files:
+                  if os.path.isfile(rf):
+                      with open(rf, "rb") as f:
+                          h.update(f.read())
+              req_hash = h.hexdigest()[:16]
+              stamp_file = os.path.join(VENV_DIR, ".arabi_deps_stamp")
+              prev_stamp = ""
+              if os.path.isfile(stamp_file):
+                  try:
+                      prev_stamp = open(stamp_file).read().strip()
+                  except OSError:
+                      pass
+
               if os.path.isfile(py_bin):
-                  chk = subprocess.run([py_bin, "-c", "import fastapi, uvicorn"],
-                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                  if chk.returncode != 0:
+                  chk = subprocess.run(
+                      [py_bin, "-c", "import fastapi, uvicorn, PIL, requests, websockets, multipart, yaml, httpx, aiofiles, jinja2"],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+                  )
+                  if chk.returncode != 0 or prev_stamp != req_hash:
+                      print("Installing/verifying Python dependencies in venv...", flush=True)
                       subprocess.run([
                           py_bin, "-m", "pip", "install", "-q", "--no-cache-dir",
                           "fastapi", "uvicorn[standard]", "python-multipart", "websockets",
                           "requests", "httpx", "aiofiles", "jinja2", "pyyaml", "pillow"
                       ], check=False)
-                      for req in (os.path.join(WORK_DIR, "requirements.txt"), os.path.join(WORK_DIR, "studio", "requirements.txt")):
-                          if os.path.isfile(req):
-                              subprocess.run([py_bin, "-m", "pip", "install", "-q", "--no-cache-dir", "-r", req], check=False)
+                      for rf in req_files:
+                          if os.path.isfile(rf):
+                              subprocess.run([py_bin, "-m", "pip", "install", "-q", "--no-cache-dir", "-r", rf], check=False)
+                      try:
+                          with open(stamp_file, "w") as sf:
+                              sf.write(req_hash)
+                      except OSError:
+                          pass
 
               venv_link = os.path.join(WORK_DIR, ".venv")
+              if os.path.isdir(venv_link) and not os.path.islink(venv_link):
+                  shutil.rmtree(venv_link, ignore_errors=True)
               subprocess.run(["ln", "-sfn", VENV_DIR, venv_link], check=False)
 
-          def find_open_port(ports):
-              for p in ports:
-                  try:
-                      with socket.create_connection(("127.0.0.1", p), timeout=0.5):
-                          return p
-                  except OSError:
-                      pass
-              return None
-
-          def start_studio_native():
+          def build_studio_env():
               env = os.environ.copy()
               env["TMPDIR"] = SCRATCH_DIR
+              env["PATH"] = f"{LOCAL_BIN}:/usr/local/bin:" + env.get("PATH", "")
               if GH_PAT:
                   env["GH_PAT"] = GH_PAT
                   env["GITHUB_TOKEN"] = GH_PAT
@@ -582,26 +645,61 @@ jobs:
                   env["TG_BOT_TOKEN"] = TG_BOT_TOKEN
               if TG_CHAT_ID:
                   env["TG_CHAT_ID"] = TG_CHAT_ID
+              return env
 
-              start_sh = os.path.join(WS_LINK, "studio", "start_studio.sh")
-              with open("/tmp/start_studio.log", "wb") as lf:
-                  subprocess.Popen(
-                      ["bash", start_sh],
-                      cwd=WS_LINK,
-                      env=env,
-                      stdin=subprocess.DEVNULL,
-                      stdout=lf,
-                      stderr=subprocess.STDOUT,
-                      start_new_session=True,
-                  )
+          def start_studio_native():
+              env = build_studio_env()
+              work_cwd = WS_LINK if os.path.isdir(WS_LINK) else WORK_DIR
+              start_sh = os.path.join(work_cwd, "studio", "start_studio.sh")
 
-              for _ in range(75):
-                  p = find_open_port([3000, 8080, 8000, 5000, 7860])
-                  if p:
-                      print("Native PS5 Arabi Studio listening on port:", p, flush=True)
-                      return p
+              if os.path.isfile(start_sh):
+                  with open("/tmp/start_studio.log", "wb") as lf:
+                      subprocess.Popen(
+                          ["bash", start_sh],
+                          cwd=work_cwd,
+                          env=env,
+                          stdin=subprocess.DEVNULL,
+                          stdout=lf,
+                          stderr=subprocess.STDOUT,
+                          start_new_session=True,
+                      )
+
+              direct_fallback_done = False
+              for sec in range(95):
+                  if is_local_health_ok():
+                      print(f"Native PS5 Arabi Studio /health OK on port {STUDIO_PORT} (after {sec}s)", flush=True)
+                      return STUDIO_PORT
+                  if sec == 45 and not direct_fallback_done:
+                      direct_fallback_done = True
+                      chk_srv = subprocess.run(["pgrep", "-f", "studio/server\\.py"],
+                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                      if chk_srv.returncode != 0:
+                          print("start_studio.sh did not launch server.py within 45s; launching server.py directly...", flush=True)
+                          py_bin = os.path.join(VENV_DIR, "bin", "python3")
+                          if not os.path.isfile(py_bin):
+                              py_bin = os.path.join(VENV_DIR, "bin", "python")
+                          with open("/tmp/studio_server.log", "ab") as sf:
+                              subprocess.Popen(
+                                  [py_bin, os.path.join(work_cwd, "studio", "server.py")],
+                                  cwd=work_cwd,
+                                  env=env,
+                                  stdin=subprocess.DEVNULL,
+                                  stdout=sf,
+                                  stderr=subprocess.STDOUT,
+                                  start_new_session=True,
+                              )
                   time.sleep(1)
-              return 3000
+
+              print("ERROR: PS5 Arabi Studio failed /health on port 3000 after 95s!", flush=True)
+              for lf_path in ("/tmp/start_studio.log", "/tmp/studio_server.log"):
+                  if os.path.isfile(lf_path):
+                      print(f"--- TAIL {lf_path} ---", flush=True)
+                      try:
+                          lines = open(lf_path, errors="replace").read().splitlines()[-40:]
+                          print("\n".join(lines), flush=True)
+                      except Exception:
+                          pass
+              return None
 
           def drain(pipe):
               try:
@@ -610,10 +708,22 @@ jobs:
               except Exception:
                   pass
 
+          def wait_public_tunnel(url, timeout_s=30):
+              deadline = time.time() + timeout_s
+              while time.time() < deadline:
+                  if is_public_health_ok(url):
+                      return True
+                  time.sleep(2)
+              return False
+
           def start_tunnel(cf_path, port):
               for attempt in range(1, 4):
+                  cmd = [cf_path, "tunnel", "--no-autoupdate"]
+                  if not is_port_in_use(20241):
+                      cmd += ["--metrics", "127.0.0.1:20241"]
+                  cmd += ["--url", f"http://127.0.0.1:{port}"]
                   proc = subprocess.Popen(
-                      [cf_path, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"],
+                      cmd,
                       stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True
                   )
                   deadline = time.time() + 30
@@ -627,12 +737,20 @@ jobs:
                           url = m.group(0)
                           break
                       if "status 429" in line:
+                          print("cloudflared hit 429, retrying...", flush=True)
                           break
                   if url:
                       threading.Thread(target=drain, args=(proc.stdout,), daemon=True).start()
-                      return proc, url
-                  proc.terminate()
-                  time.sleep(4)
+                      print(f"Verifying public tunnel {url}/health ...", flush=True)
+                      if wait_public_tunnel(url, timeout_s=30):
+                          print(f"Public tunnel VERIFIED: {url}", flush=True)
+                          return proc, url
+                      print(f"Tunnel {url} did not pass /health verification, retrying...", flush=True)
+                  try:
+                      proc.terminate()
+                  except Exception:
+                      pass
+                  time.sleep(3)
 
               if shutil.which("ssh"):
                   proc = subprocess.Popen(
@@ -656,8 +774,14 @@ jobs:
                           break
                   if url:
                       threading.Thread(target=drain, args=(proc.stdout,), daemon=True).start()
-                      return proc, url
-                  proc.terminate()
+                      print(f"Verifying fallback tunnel {url}/health ...", flush=True)
+                      if wait_public_tunnel(url, timeout_s=25):
+                          print(f"Fallback tunnel VERIFIED: {url}", flush=True)
+                          return proc, url
+                  try:
+                      proc.terminate()
+                  except Exception:
+                      pass
 
               return None, ""
 
@@ -670,15 +794,24 @@ jobs:
               cf_path = install_persistent_tools()
               restore_auth_and_storage()
               ensure_persistent_venv()
+
               port = start_studio_native()
-              tunnel_proc, tunnel_url = start_tunnel(cf_path, port)
-              if not tunnel_url:
+              if not port:
                   update_gateway("offline", "")
                   sys.exit(1)
 
-              update_gateway("online", tunnel_url)
+              tunnel_proc, tunnel_url = start_tunnel(cf_path, port)
+              if not tunnel_url:
+                  print("ERROR: Could not establish a verified public tunnel!", flush=True)
+                  update_gateway("offline", "")
+                  sys.exit(1)
+
+              if not update_gateway("online", tunnel_url):
+                  print("ERROR: Gateway rejected online update (check GATEWAY_PASS)!", flush=True)
+                  sys.exit(1)
+
               with open(READY_FILE, "w") as f:
-                  f.write("OK")
+                  f.write(tunnel_url)
 
               def on_stop(*_):
                   sync_shared_storage("up")
@@ -689,15 +822,35 @@ jobs:
               signal.signal(signal.SIGINT, on_stop)
 
               tick = 0
+              pub_fail = 0
               while True:
                   if os.path.exists(STOP_FILE):
                       on_stop()
-                  if not find_open_port([port]):
-                      port = start_studio_native()
+                  if not is_local_health_ok():
+                      print("Local studio /health failed; restarting studio...", flush=True)
+                      new_port = start_studio_native()
+                      if new_port:
+                          port = new_port
                   if tunnel_proc is None or tunnel_proc.poll() is not None:
                       tunnel_proc, tunnel_url = start_tunnel(cf_path, port)
                       if tunnel_url:
                           update_gateway("online", tunnel_url)
+                          pub_fail = 0
+                  else:
+                      if is_public_health_ok(tunnel_url):
+                          pub_fail = 0
+                      else:
+                          pub_fail += 1
+                          if pub_fail >= 2:
+                              print("Public tunnel stopped responding; recreating tunnel...", flush=True)
+                              try:
+                                  tunnel_proc.terminate()
+                              except Exception:
+                                  pass
+                              tunnel_proc, tunnel_url = start_tunnel(cf_path, port)
+                              if tunnel_url:
+                                  update_gateway("online", tunnel_url)
+                              pub_fail = 0
                   tick += 1
                   if tick % 10 == 0:
                       threading.Thread(target=sync_shared_storage, args=("up",), daemon=True).start()
@@ -778,15 +931,29 @@ jobs:
           print("Launching PS5 Arabi Native Super-Studio...", flush=True)
           cs_ssh("bash /tmp/arabi_launch.sh")
 
-          for _ in range(45):
-              chk = cs_ssh("test -f /tmp/arabi_ready && echo READY || echo WAIT", check=False)
-              if "READY" in chk.stdout:
-                  print(f"PS5 Arabi Studio is ONLINE on Google Cloud Shell ({active_acc})!", flush=True)
+          for _ in range(55):
+              chk = cs_ssh(
+                  "if [ -f /tmp/arabi_ready ]; then echo READY:$(cat /tmp/arabi_ready); "
+                  "elif ! pgrep -f '\\.arabi_daemon\\.py' >/dev/null 2>&1; then echo DEAD; "
+                  "else echo WAIT; fi",
+                  check=False,
+              )
+              out = (chk.stdout or "").strip()
+              if out.startswith("READY:"):
+                  t_url = out.split("READY:", 1)[1].strip()
+                  print(f"PS5 Arabi Studio is ONLINE & VERIFIED on Google Cloud Shell ({active_acc})!", flush=True)
+                  print(f"Verified Tunnel URL: {t_url}", flush=True)
                   break
+              if "DEAD" in out:
+                  print("ERROR: arabi_daemon.py exited before becoming ready!", flush=True)
+                  log = cs_ssh("tail -n 60 /tmp/arabi_daemon.log /tmp/start_studio.log /tmp/studio_server.log 2>/dev/null || true", check=False)
+                  print("Diagnostic log tail:\n", log.stdout, flush=True)
+                  update_gateway("offline", "")
+                  sys.exit(1)
               time.sleep(4)
           else:
-              log = cs_ssh("tail -n 30 /tmp/arabi_daemon.log /tmp/start_studio.log || true", check=False)
-              print("Startup log tail:\n", log.stdout, flush=True)
+              log = cs_ssh("tail -n 60 /tmp/arabi_daemon.log /tmp/start_studio.log /tmp/studio_server.log 2>/dev/null || true", check=False)
+              print("Startup timeout log tail:\n", log.stdout, flush=True)
               update_gateway("offline", "")
               sys.exit(1)
 
