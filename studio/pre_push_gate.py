@@ -251,6 +251,8 @@ def run_pre_push_gate(
     orig_text_path: Optional[str] = None,
     translated_text_path: Optional[str] = None,
     engine_profile: str = "unity_tmp",
+    rtl_mode: str = "",
+    max_line_width: float = 0.0,
     require_text_validation: bool = False,
     allow_cspace_tag: bool = False,
     min_hub_build: Optional[int] = None,
@@ -336,11 +338,15 @@ def run_pre_push_gate(
                     ar_map,
                     engine_profile=engine_profile,
                     allow_cspace_tag=allow_cspace_tag,
+                    rtl_mode=rtl_mode,
+                    max_line_width=max_line_width,
                 )
                 text_res = {
                     "checked": True,
                     "ok": v_ok,
                     "engine_profile": engine_profile,
+                    "rtl_mode": rtl_mode,
+                    "max_line_width": max_line_width,
                     "error_count": len(v_errs),
                     "errors": v_errs[:20],
                 }

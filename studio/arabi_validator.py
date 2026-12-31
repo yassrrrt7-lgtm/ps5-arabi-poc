@@ -19,7 +19,17 @@ _STUDIO_DIR = str(Path(__file__).resolve().parent)
 if _STUDIO_DIR not in sys.path:
     sys.path.insert(0, _STUDIO_DIR)
 
-from arabi_shaper import BIDI_CTRL_RE as CTRL_RE, TOKEN_RE
+from arabi_shaper import (
+    BIDI_CTRL_RE as CTRL_RE,
+    CLOSE_TAG_RE,
+    HAS_ARABIC_LETTERS_RE,
+    LINE_BREAK_RE,
+    OPEN_TAG_RE,
+    TOKEN_RE,
+    UNSHAPED_ARABIC_LETTER_RE,
+    VOID_TAGS,
+    weighted_visual_width,
+)
 
 # Persian/Urdu Kaf & Yeh normalization -> standard Arabic Kaf/Yeh
 PERSIAN_TO_ARABIC_MAP = str.maketrans({
@@ -124,6 +134,77 @@ def load_kv(path: str) -> Dict[str, str]:
     return kv
 
 
+def _is_paired_style_tag(tok: str) -> bool:
+    om = OPEN_TAG_RE.match(tok)
+    if om and om.group(1).lower() not in VOID_TAGS:
+        return True
+    cm = CLOSE_TAG_RE.match(tok)
+    if cm and cm.group(1).lower() not in VOID_TAGS:
+        return True
+    return False
+
+
+def audit_visual_rtl_entry(
+    key: str,
+    ar_text: str,
+    *,
+    max_line_width: float = 0.0,
+    allow_cspace_tag: bool = False,
+) -> List[str]:
+    """Strict visual_rtl checks preventing line inversion, broken tags, BiDi boxes & unshaped Arabic."""
+    errs: List[str] = []
+    if not ar_text:
+        return errs
+
+    # 1) Hidden BiDi control characters (render as □ boxes in most game fonts)
+    if CTRL_RE.search(ar_text):
+        bad = sorted({f"U+{ord(c):04X}" for c in CTRL_RE.findall(ar_text)})
+        errs.append(f"HIDDEN_BIDI_CTRL [{key}]: {','.join(bad)}")
+
+    # 2) Unshaped Arabic joining letters in visual_rtl mode
+    raw_ar = UNSHAPED_ARABIC_LETTER_RE.findall(ar_text)
+    if raw_ar:
+        sample = ",".join(f"U+{ord(c):04X}" for c in sorted(set(raw_ar))[:6])
+        errs.append(f"UNSHAPED_ARABIC [{key}]: {sample}")
+
+    # 3) Per-line Rich Text tag balance/order AND overlong unwrapped Arabic line check
+    lines = [seg for seg in LINE_BREAK_RE.split(ar_text) if not LINE_BREAK_RE.fullmatch(seg)]
+    for li, line in enumerate(lines, 1):
+        if not line:
+            continue
+        stack: List[str] = []
+        for m in TOKEN_RE.finditer(line):
+            tok = m.group(0)
+            low = tok.lower()
+            if allow_cspace_tag and (low == "</cspace>" or (low.startswith("<cspace=") and low.endswith(">"))):
+                continue
+            cm = CLOSE_TAG_RE.match(tok)
+            if cm:
+                name = cm.group(1).lower()
+                if name in VOID_TAGS:
+                    continue
+                if not stack or stack[-1] != name:
+                    errs.append(f"TAG_ORDER_OR_UNBALANCED [{key}:L{li}]: unexpected {tok}")
+                    break
+                stack.pop()
+                continue
+            om = OPEN_TAG_RE.match(tok)
+            if om:
+                name = om.group(1).lower()
+                if name not in VOID_TAGS:
+                    stack.append(name)
+        else:
+            if stack:
+                errs.append(f"UNCLOSED_TAG [{key}:L{li}]: open={stack}")
+
+        if max_line_width > 0 and HAS_ARABIC_LETTERS_RE.search(line):
+            w = weighted_visual_width(line, input_icon_width=3.0)
+            if w > float(max_line_width):
+                errs.append(f"OVERLONG_LINE [{key}:L{li}]: width={w:.1f} > max={float(max_line_width):.1f}")
+
+    return errs
+
+
 def validate_pair(
     orig_map: Dict[str, str],
     ar_map: Dict[str, str],
@@ -131,9 +212,13 @@ def validate_pair(
     engine_profile: str = "generic",
     strip_bidi: bool | None = None,
     allow_cspace_tag: bool = False,
+    rtl_mode: str = "",
+    max_line_width: float = 0.0,
 ) -> Tuple[bool, Dict[str, str], List[str]]:
     errors: List[str] = []
     cleaned: Dict[str, str] = {}
+    eff_rtl_mode = (rtl_mode or "").strip().lower()
+    enforce_visual = eff_rtl_mode in ("visual_rtl", "visual")
 
     def _is_ignored_tag(tok: str) -> bool:
         low = tok.lower()
@@ -147,6 +232,19 @@ def validate_pair(
         if k not in ar_map or not str(ar_map[k]).strip():
             errors.append(f"MISSING_KEY: {k}")
             continue
+        raw_ar_val = str(ar_map[k])
+        # Strict visual_rtl audit BEFORE stripping BiDi controls so hidden marks are caught & rejected
+        if enforce_visual:
+            v_errs = audit_visual_rtl_entry(
+                k,
+                raw_ar_val,
+                max_line_width=max_line_width,
+                allow_cspace_tag=allow_cspace_tag,
+            )
+            if v_errs:
+                errors.extend(v_errs)
+                continue
+
         orig_norm = clean_text_for_engine(
             orig_val,
             engine_profile=engine_profile,
@@ -154,18 +252,34 @@ def validate_pair(
             convert_nl_to_br=convert_nl_to_br,
         )
         ar_clean = clean_text_for_engine(
-            ar_map[k],
+            raw_ar_val,
             engine_profile=engine_profile,
             strip_bidi=strip_bidi,
             convert_nl_to_br=convert_nl_to_br,
         )
 
-        # Ignore <br> (and optional <cspace=...>) when comparing variables/tags strictly
-        orig_tokens = Counter(t for t in TOKEN_RE.findall(orig_norm) if not _is_ignored_tag(t))
-        ar_tokens = Counter(t for t in TOKEN_RE.findall(ar_clean) if not _is_ignored_tag(t))
-        if orig_tokens != ar_tokens:
-            errors.append(f"TOKEN_MISMATCH [{k}]: expected {dict(orig_tokens)}, got {dict(ar_tokens)}")
-            continue
+        # In visual_rtl mode, wrapped Rich Text tags (<color>...</color>, <b>...</b>) may be
+        # auto-reopened across lines: enforce exact Counter for variables/void tags and set parity
+        # for paired style tags (while audit_visual_rtl_entry enforces strict per-line balance).
+        orig_all = [t for t in TOKEN_RE.findall(orig_norm) if not _is_ignored_tag(t)]
+        ar_all = [t for t in TOKEN_RE.findall(ar_clean) if not _is_ignored_tag(t)]
+        if enforce_visual:
+            orig_vars = Counter(t for t in orig_all if not _is_paired_style_tag(t))
+            ar_vars = Counter(t for t in ar_all if not _is_paired_style_tag(t))
+            if orig_vars != ar_vars:
+                errors.append(f"TOKEN_MISMATCH [{k}]: expected {dict(orig_vars)}, got {dict(ar_vars)}")
+                continue
+            orig_styles = {t for t in orig_all if _is_paired_style_tag(t)}
+            ar_styles = {t for t in ar_all if _is_paired_style_tag(t)}
+            if orig_styles != ar_styles:
+                errors.append(f"STYLE_TAG_MISMATCH [{k}]: expected {sorted(orig_styles)}, got {sorted(ar_styles)}")
+                continue
+        else:
+            orig_tokens = Counter(orig_all)
+            ar_tokens = Counter(ar_all)
+            if orig_tokens != ar_tokens:
+                errors.append(f"TOKEN_MISMATCH [{k}]: expected {dict(orig_tokens)}, got {dict(ar_tokens)}")
+                continue
         leaks = find_foreign_script_leaks(orig_val, ar_clean)
         if leaks:
             leak_desc = ",".join(f"U+{ord(c):04X}" for c in leaks[:8])
@@ -198,6 +312,18 @@ def main() -> int:
         action="store_true",
         help="Allow <cspace=...> / </cspace> tags injected explicitly for TMP headers",
     )
+    ap.add_argument(
+        "--rtl-mode",
+        default="",
+        choices=["", "visual_rtl", "native_rtl"],
+        help="Strict RTL mode audit (visual_rtl enforces shaped Arabic, 0 BiDi ctrl, balanced tags/line).",
+    )
+    ap.add_argument(
+        "--max-line-width",
+        type=float,
+        default=0.0,
+        help="Maximum weighted visual width per Arabic line in visual_rtl mode (0 = disabled).",
+    )
     args = ap.parse_args()
 
     orig_map = load_kv(args.original)
@@ -209,6 +335,8 @@ def main() -> int:
         convert_nl_to_br=nl_override,
         engine_profile=args.engine_profile,
         allow_cspace_tag=args.allow_cspace_tag,
+        rtl_mode=args.rtl_mode,
+        max_line_width=args.max_line_width,
     )
 
     if not ok:
