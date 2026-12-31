@@ -68,6 +68,7 @@ static char g_priv_summary[192] = "not_checked";
 
 static char g_active_title[64] = "IDLE";
 static char g_active_app0[HUB_MAX_PATH] = "";
+static char g_active_patch0[HUB_MAX_PATH] = "";
 
 static bool hub_should_stop(void) {
   return atomic_load_explicit(&g_hub_stop, memory_order_acquire);
@@ -382,6 +383,43 @@ static int hub_connect_timeout(int sock, const struct sockaddr *sa,
   return -1;
 }
 
+static int hub_detect_patch0(const char *title_id, char *patch0_out, size_t psz) {
+  if (!patch0_out || psz == 0) return 0;
+  patch0_out[0] = '\0';
+  if (!title_id || !title_id[0] || strcmp(title_id, "IDLE") == 0) return 0;
+  char cand[HUB_MAX_PATH];
+  int n = snprintf(cand, sizeof(cand), "/mnt/sandbox/pfsmnt/%s-patch0", title_id);
+  if (n <= 0 || (size_t)n >= sizeof(cand)) return 0;
+  struct stat st;
+  if (stat(cand, &st) == 0 && S_ISDIR(st.st_mode)) {
+    snprintf(patch0_out, psz, "%s", cand);
+    return 1;
+  }
+  return 0;
+}
+
+/* Resolve a relative game file path: check -patch0 first, then fall back to
+ * -app0. Never reads arabi_afr so Antigravity always sees clean originals. */
+static int hub_resolve_active_file(const char *rel, char *out, size_t sz) {
+  if (!rel || !rel[0] || !out || sz == 0) return 0;
+  if (g_active_patch0[0]) {
+    char cand[HUB_MAX_PATH];
+    int n = snprintf(cand, sizeof(cand), "%s/%s", g_active_patch0, rel);
+    struct stat st;
+    if (n > 0 && (size_t)n < sizeof(cand) &&
+        stat(cand, &st) == 0 && S_ISREG(st.st_mode)) {
+      snprintf(out, sz, "%s", cand);
+      return 1;
+    }
+  }
+  if (g_active_app0[0]) {
+    int n = snprintf(out, sz, "%s/%s", g_active_app0, rel);
+    if (n > 0 && (size_t)n < sz) return 1;
+  }
+  out[0] = '\0';
+  return 0;
+}
+
 static int hub_detect_game(char *title_out, size_t tsz,
                            char *app0_out, size_t asz) {
   DIR *d = opendir("/mnt/sandbox/pfsmnt");
@@ -568,6 +606,89 @@ static void hub_walk_dir_json(const char *base, const char *rel,
     }
   }
   closedir(d);
+}
+
+/* Merge directory listing from -patch0 (priority) and -app0 without duplicates.
+ * If patch_base is empty, falls through identically to hub_walk_dir_json(). */
+static void hub_walk_merged_json(const char *patch_base, const char *app_base,
+                                 const char *rel, hub_strbuf_t *sb,
+                                 int *first) {
+  if (!patch_base || !patch_base[0]) {
+    hub_walk_dir_json(app_base, rel, sb, first);
+    return;
+  }
+  char pdir[HUB_MAX_PATH], adir[HUB_MAX_PATH];
+  if (rel[0]) {
+    snprintf(pdir, sizeof(pdir), "%s/%s", patch_base, rel);
+    snprintf(adir, sizeof(adir), "%s/%s", app_base, rel);
+  } else {
+    snprintf(pdir, sizeof(pdir), "%s", patch_base);
+    snprintf(adir, sizeof(adir), "%s", app_base);
+  }
+
+  /* Pass 1: emit all entries from -patch0 first (highest priority). */
+  DIR *dp = opendir(pdir);
+  int patch_has_dir = (dp != NULL);
+  if (dp) {
+    struct dirent *ent;
+    while ((ent = readdir(dp)) != NULL) {
+      if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+        continue;
+      char nrel[HUB_MAX_PATH], pfull[HUB_MAX_PATH];
+      if (rel[0]) snprintf(nrel, sizeof(nrel), "%s/%s", rel, ent->d_name);
+      else snprintf(nrel, sizeof(nrel), "%s", ent->d_name);
+      snprintf(pfull, sizeof(pfull), "%s/%s", patch_base, nrel);
+      struct stat pst;
+      if (stat(pfull, &pst) != 0) continue;
+      if (!(*first)) hub_sb_append(sb, ",");
+      *first = 0;
+      char num[64];
+      hub_sb_append(sb, "{\"p\":");
+      hub_sb_json_esc(sb, nrel);
+      if (S_ISDIR(pst.st_mode)) {
+        hub_sb_append(sb, ",\"d\":true,\"s\":0}");
+        hub_walk_merged_json(patch_base, app_base, nrel, sb, first);
+      } else {
+        snprintf(num, sizeof(num), ",\"d\":false,\"s\":%lld}", (long long)pst.st_size);
+        hub_sb_append(sb, num);
+      }
+    }
+    closedir(dp);
+  }
+
+  /* Pass 2: emit entries from -app0 that do NOT exist in -patch0. */
+  DIR *da = opendir(adir);
+  if (!da) return;
+  struct dirent *ent;
+  while ((ent = readdir(da)) != NULL) {
+    if (strcmp(ent->d_name, ".") == 0 || strcmp(ent->d_name, "..") == 0)
+      continue;
+    char nrel[HUB_MAX_PATH], afull[HUB_MAX_PATH];
+    if (rel[0]) snprintf(nrel, sizeof(nrel), "%s/%s", rel, ent->d_name);
+    else snprintf(nrel, sizeof(nrel), "%s", ent->d_name);
+    if (patch_has_dir) {
+      char pcheck[HUB_MAX_PATH];
+      struct stat pst;
+      snprintf(pcheck, sizeof(pcheck), "%s/%s", patch_base, nrel);
+      if (stat(pcheck, &pst) == 0) continue; /* shadowed by -patch0 */
+    }
+    snprintf(afull, sizeof(afull), "%s/%s", app_base, nrel);
+    struct stat ast;
+    if (stat(afull, &ast) != 0) continue;
+    if (!(*first)) hub_sb_append(sb, ",");
+    *first = 0;
+    char num[64];
+    hub_sb_append(sb, "{\"p\":");
+    hub_sb_json_esc(sb, nrel);
+    if (S_ISDIR(ast.st_mode)) {
+      hub_sb_append(sb, ",\"d\":true,\"s\":0}");
+      hub_walk_dir_json(app_base, nrel, sb, first);
+    } else {
+      snprintf(num, sizeof(num), ",\"d\":false,\"s\":%lld}", (long long)ast.st_size);
+      hub_sb_append(sb, num);
+    }
+  }
+  closedir(da);
 }
 
 static int hub_rm_rf(const char *dir_path, int remove_self) {
@@ -1046,6 +1167,10 @@ static void *hub_bridge_thread(void *arg) {
                          g_active_app0, sizeof(g_active_app0))) {
       snprintf(g_active_title, sizeof(g_active_title), "IDLE");
       g_active_app0[0] = '\0';
+      g_active_patch0[0] = '\0';
+    } else {
+      (void)hub_detect_patch0(g_active_title, g_active_patch0,
+                              sizeof(g_active_patch0));
     }
 
     struct sockaddr_in sa;
@@ -1108,8 +1233,9 @@ static void *hub_bridge_thread(void *arg) {
       hub_sleep_ms(3000);
       continue;
     }
-    hub_log("[BRIDGE] connected to %s:%d (title=%s)",
-            g_tunnel_host, g_tunnel_port, g_active_title);
+    hub_log("[BRIDGE] connected to %s:%d (title=%s patch0=%s)",
+            g_tunnel_host, g_tunnel_port, g_active_title,
+            g_active_patch0[0] ? g_active_patch0 : "none");
 
     time_t last_rx = time(NULL);
     uint64_t last_idle_ms = 0;
@@ -1156,7 +1282,7 @@ static void *hub_bridge_thread(void *arg) {
         hub_sb_append(&sb, "[");
         int first = 1;
         if (g_active_app0[0])
-          hub_walk_dir_json(g_active_app0, "", &sb, &first);
+          hub_walk_merged_json(g_active_patch0, g_active_app0, "", &sb, &first);
         hub_sb_append(&sb, "]");
         char hdr[128];
         snprintf(hdr, sizeof(hdr), "{\"ok\":true,\"bin_len\":%zu}\n", sb.len);
@@ -1173,12 +1299,13 @@ static void *hub_bridge_thread(void *arg) {
         ssize_t got = 0;
         if (g_active_app0[0] && hub_is_safe_rel_path(rel)) {
           char full[HUB_MAX_PATH];
-          snprintf(full, sizeof(full), "%s/%s", g_active_app0, rel);
-          int fd = open(full, O_RDONLY);
-          if (fd >= 0 && rlen > 0) {
-            got = pread(fd, io_buf, (size_t)rlen, (off_t)off);
-            if (got < 0) got = 0;
-            close(fd);
+          if (hub_resolve_active_file(rel, full, sizeof(full))) {
+            int fd = open(full, O_RDONLY);
+            if (fd >= 0 && rlen > 0) {
+              got = pread(fd, io_buf, (size_t)rlen, (off_t)off);
+              if (got < 0) got = 0;
+              close(fd);
+            }
           }
         }
         char hdr[128];
@@ -1196,11 +1323,12 @@ static void *hub_bridge_thread(void *arg) {
         struct stat st;
         if (g_active_app0[0] && p_rel[0] && !strstr(p_rel, "..") && off >= 0) {
           char full[HUB_MAX_PATH];
-          snprintf(full, sizeof(full), "%s/%s", g_active_app0, p_rel);
-          fd = open(full, O_RDONLY);
-          if (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
-              (off == 0 || lseek(fd, (off_t)off, SEEK_SET) == (off_t)off))
-            open_ok = 1;
+          if (hub_resolve_active_file(p_rel, full, sizeof(full))) {
+            fd = open(full, O_RDONLY);
+            if (fd >= 0 && fstat(fd, &st) == 0 && S_ISREG(st.st_mode) &&
+                (off == 0 || lseek(fd, (off_t)off, SEEK_SET) == (off_t)off))
+              open_ok = 1;
+          }
         }
         if (!open_ok) {
           if (fd >= 0) close(fd);
@@ -1675,7 +1803,7 @@ static void *hub_bridge_thread(void *arg) {
           unsigned long long sent = 0;
           if (ip[0] && host[0] && rpath[0] && p_rel[0] && !strstr(p_rel, "..") && off >= 0) {
             if (!tkind[0] || strcmp(tkind, "app0") == 0) {
-              if (g_active_app0[0]) { snprintf(fp, HUB_MAX_PATH, "%s/%s", g_active_app0, p_rel); pok = 1; }
+              if (hub_resolve_active_file(p_rel, fp, HUB_MAX_PATH)) pok = 1;
             } else if (hub_is_safe_name(tid) && hub_resolve_target_root(tkind, root, 128)) {
               snprintf(fp, HUB_MAX_PATH, "%s/%s/%s", root, tid, p_rel); pok = 1;
             }
